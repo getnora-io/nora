@@ -293,6 +293,14 @@ pub(crate) fn retry_after_secs(value: Option<&[u8]>) -> u64 {
         .clamp(1, RATE_LIMIT_MAX_SECS)
 }
 
+/// Seconds a client is told to wait for a window that ends at `until`: what is left of it at `now`,
+/// rounded up, in `1..=RATE_LIMIT_MAX_SECS` (a window that ran out still asks for the minimum: the
+/// request was not served) (#1339).
+pub(crate) fn secs_left(until: tokio::time::Instant, now: tokio::time::Instant) -> u64 {
+    let left = until.saturating_duration_since(now);
+    (left.as_secs() + u64::from(left.subsec_nanos() > 0)).clamp(1, RATE_LIMIT_MAX_SECS)
+}
+
 /// Upstreams that answered 429, each with the instant it may be asked again (#1191). Until then
 /// a request for it is answered from here, without contacting it: clients that retry a 429 at
 /// once (containerd, BuildKit) would otherwise multiply the load on an upstream that is already
@@ -308,22 +316,20 @@ impl RateLimits {
     /// `Err(RateLimited)` with the seconds left while `key` is inside its window.
     pub(crate) fn check(&self, key: &str) -> Result<(), ProxyError> {
         let now = tokio::time::Instant::now();
-        let left = match self.until.read().get(key) {
-            Some(until) => until.saturating_duration_since(now),
-            None => return Ok(()),
+        let until = match self.until.read().get(key) {
+            Some(until) if *until > now => *until,
+            _ => return Ok(()),
         };
-        if left.is_zero() {
-            return Ok(());
-        }
-        let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
         Err(ProxyError::RateLimited {
             key: key.to_string(),
-            retry_after: secs.min(RATE_LIMIT_MAX_SECS),
+            retry_after: secs_left(until, now),
+            until,
         })
     }
 
     /// Record that `key` answered 429 with `retry_after` (the raw header), and return the
-    /// error for it. A later deadline already recorded is kept.
+    /// error for it. A later deadline already recorded is kept, and the error carries that one:
+    /// the upstream is closed until then, whatever this 429 asked for (#1339).
     pub(crate) fn limited(&self, key: &str, retry_after: Option<&[u8]>) -> ProxyError {
         let secs = retry_after_secs(retry_after);
         let now = tokio::time::Instant::now();
@@ -332,14 +338,19 @@ impl RateLimits {
         map.retain(|_, t| *t > now);
         let entry = map.entry(key.to_string()).or_insert(until);
         *entry = (*entry).max(until);
+        let until = *entry;
+        drop(map);
+        let left = secs_left(until, now);
         tracing::warn!(
             upstream = key,
             retry_after = secs,
+            window_left = left,
             "upstream rate-limited NORA, not asking it until Retry-After"
         );
         ProxyError::RateLimited {
             key: key.to_string(),
-            retry_after: secs,
+            retry_after: left,
+            until,
         }
     }
 

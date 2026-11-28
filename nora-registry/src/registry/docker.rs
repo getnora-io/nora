@@ -854,9 +854,10 @@ fn docker_miss_response(miss: &UpstreamMiss, missed: Missed<'_>) -> Response {
         Missed::Blob { name, digest } => format!("{name}@{digest}"),
         Missed::Tags { name } => name.to_string(),
     };
-    let response = miss.response("docker", &path);
+    let limited = miss.rate_limited();
+    let response = miss.response_with("docker", &path, limited);
     let status = response.status();
-    let (code, message, detail) = if let Some((_key, secs)) = miss.rate_limited() {
+    let (code, message, detail) = if let Some((_key, secs)) = limited {
         (
             "TOOMANYREQUESTS",
             crate::registry::rate_limited_body(secs),
