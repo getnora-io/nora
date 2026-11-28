@@ -35,6 +35,12 @@ pub struct NugetConfig {
     pub search_service: String,
     #[serde(default = "default_nuget_autocomplete")]
     pub autocomplete: String,
+    /// Package ids NORA hosts (#1210), as patterns like `curation.internal_namespaces`
+    /// (`corp.**`, `corp*`, an exact id), case-insensitive. Such an id is NORA's own before
+    /// anything of it is stored: no upstream is asked for it, by downloads, metadata, search or
+    /// autocomplete. Read at startup only: a SIGHUP does not change it.
+    #[serde(default)]
+    pub hosted_ids: Vec<String>,
 }
 
 fn default_nuget_proxy() -> Option<String> {
@@ -66,6 +72,7 @@ impl Default for NugetConfig {
             revalidate: true,
             search_service: default_nuget_search(),
             autocomplete: default_nuget_autocomplete(),
+            hosted_ids: Vec::new(),
         }
     }
 }
@@ -103,6 +110,14 @@ impl NugetConfig {
         }
         if let Ok(val) = env::var("NORA_NUGET_REVALIDATE") {
             self.revalidate = !matches!(val.as_str(), "false" | "0");
+        }
+        if let Ok(val) = env::var("NORA_NUGET_HOSTED_IDS") {
+            self.hosted_ids = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
         }
         if let Ok(val) = env::var("NORA_NUGET_SEARCH_SERVICE") {
             if !val.is_empty() {

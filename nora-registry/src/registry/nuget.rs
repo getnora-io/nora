@@ -132,12 +132,43 @@ fn names_internal_namespace(state: &AppState, terms: &[Option<&str>]) -> bool {
         .flatten()
         .filter(|t| !t.is_empty())
         .any(|term| {
-            crate::curation::is_internal_namespace(
-                &curation.curation_engine,
-                crate::curation::RegistryType::Nuget,
-                term,
-            )
+            reserved_id(state, term)
+                || crate::curation::is_internal_namespace(
+                    &curation.curation_engine,
+                    crate::curation::RegistryType::Nuget,
+                    term,
+                )
         })
+}
+
+/// Whether any of `terms` names a package NORA keeps to itself: an internal namespace, a reserved
+/// id, or — exactly — a package NORA hosts by its records (an imported one). Such a request is answered
+/// from NORA's own records and never sent to a host. `None` when the records could not be listed:
+/// then nothing may be sent either.
+async fn names_nora_own(state: &AppState, terms: &[Option<&str>]) -> Option<bool> {
+    if names_internal_namespace(state, terms) {
+        return Some(true);
+    }
+    let hosted = state.repo_index.nuget_hosted(&state.storage).await?;
+    Some(
+        terms
+            .iter()
+            .flatten()
+            .map(|t| t.trim().to_lowercase())
+            .any(|t| !t.is_empty() && hosted.contains_key(&t)),
+    )
+}
+
+/// Whether `id` (in any case) is one `nuget.hosted_ids` names: NORA's own before anything of it
+/// is stored (#1210).
+fn reserved_id(state: &AppState, id: &str) -> bool {
+    let id = id.to_lowercase();
+    state
+        .config
+        .nuget
+        .hosted_ids
+        .iter()
+        .any(|pattern| crate::curation::glob_match(&pattern.to_lowercase(), &id))
 }
 
 /// Storage prefix and file suffix for repo index scanning.
@@ -335,15 +366,21 @@ async fn search_query(
     }
 
     // #68 namespace isolation: never forward a search term that matches an internal
-    // namespace upstream (dependency confusion) — serve local results only.
-    if names_internal_namespace(
+    // namespace, a reserved id or the exact id of a package NORA hosts (dependency confusion) —
+    // serve local results only.
+    let own = names_nora_own(
         &state,
         &[
             Some(&query),
             params.package_type.as_deref(),
             params.framework.as_deref(),
         ],
-    ) {
+    )
+    .await;
+    if own != Some(false) {
+        if own.is_none() {
+            return records_unavailable();
+        }
         let data = local_search_results(
             &state,
             &query,
@@ -460,7 +497,7 @@ async fn autocomplete_query(
     // The versions of a hosted package are its own records, as its registration is: the upstream
     // is not asked, and the stored index (which may hold a stale upstream listing) is not read.
     if let Some(id_lower) = id.map(str::to_lowercase) {
-        match hosted_versions(&state.storage, &id_lower).await {
+        match hosted_versions(&state, &id_lower).await {
             None => {
                 return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower))
             }
@@ -495,7 +532,7 @@ async fn autocomplete_query(
     // checked: the versions form names the package in `id`, the package-ID form in `q`, and the
     // whole query string goes upstream, so a request carrying both stays local when either names
     // an internal namespace (#1329).
-    if names_internal_namespace(
+    let own = names_nora_own(
         &state,
         &[
             id,
@@ -503,7 +540,12 @@ async fn autocomplete_query(
             params.package_type.as_deref(),
             params.framework.as_deref(),
         ],
-    ) {
+    )
+    .await;
+    if own != Some(false) {
+        if own.is_none() {
+            return records_unavailable();
+        }
         let data = local_autocomplete_results(
             &state,
             &query,
@@ -656,9 +698,9 @@ async fn registration_index(
     let storage_key = format!("nuget/registration/{}/index.json", id_lower);
 
     // A hosted package's registration is built from its records; the upstream is not asked.
-    match hosted_versions(&state.storage, &id_lower).await {
+    match hosted_versions(&state, &id_lower).await {
         Some(versions) if versions.hosted() => {
-            return hosted_registration(&state, &id_lower, versions.listed()).await
+            return hosted_registration(&state, &id_lower, &versions).await
         }
         Some(_) => {}
         None => return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower)),
@@ -867,7 +909,7 @@ async fn registration_page(
 
     // A hosted package's registration lists every version inline: it has no pages, and the
     // upstream is not asked for one.
-    match hosted_versions(&state.storage, &id_lower).await {
+    match hosted_versions(&state, &id_lower).await {
         Some(versions) if versions.hosted() => return StatusCode::NOT_FOUND.into_response(),
         Some(_) => {}
         None => return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower)),
@@ -1020,7 +1062,7 @@ async fn version_list(state: AppState, id: &str) -> Response {
     let storage_key = format!("nuget/flatcontainer/{}/index.json", id_lower);
 
     // A hosted package's versions are its records — before any list an upstream gave for the id.
-    match hosted_versions(&state.storage, &id_lower).await {
+    match hosted_versions(&state, &id_lower).await {
         Some(versions) if versions.hosted() => {
             state.metrics.record_download("nuget");
             return with_json(
@@ -1214,11 +1256,11 @@ async fn flatcontainer_download(
         &id_lower,
     );
 
-    let storage_key = format!("nuget/flatcontainer/{}", path.to_lowercase());
+    let mut storage_key = format!("nuget/flatcontainer/{}", path.to_lowercase());
 
     // A hosted package serves the versions it has records of and nothing else: a version without
     // one is no version of it, whatever an upstream served under the id before it was imported.
-    let Some(versions) = hosted_versions(&state.storage, &id_lower).await else {
+    let Some(versions) = hosted_versions(&state, &id_lower).await else {
         return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower));
     };
     let hosted = match versions.version(&ver.to_lowercase()) {
@@ -1226,6 +1268,13 @@ async fn flatcontainer_download(
         hosted::Version::Foreign => return StatusCode::NOT_FOUND.into_response(),
         hosted::Version::Proxied => false,
     };
+    if hosted {
+        // Its own two files, from where they are stored, and nothing else (#1210).
+        match hosted_file_key(&versions, &id_lower, &ver.to_lowercase(), filename) {
+            Some(key) => storage_key = key,
+            None => return StatusCode::NOT_FOUND.into_response(),
+        }
+    }
 
     // Hoisted to function scope for the digest-quarantine serve gate (#750).
     let mut publish_date: Option<i64> = None;
@@ -1298,8 +1347,9 @@ async fn flatcontainer_download(
             "CACHE",
         ));
 
-        // Track last download time for .nupkg files
-        if ends_with_ci(filename, ".nupkg") {
+        // Track last download time for .nupkg files — of proxied packages only: a hosted one writes
+        // nothing under the proxy's flat-container prefix.
+        if ends_with_ci(filename, ".nupkg") && !hosted {
             let storage = state.storage.clone();
             let meta_key = format!("nuget/flatcontainer/{}/.nora-meta.json", id_lower);
             state.cache_writes.spawn("nuget", async move {
@@ -2178,6 +2228,10 @@ async fn local_search_entry(
     pkg: &crate::repo_index::RepoInfo,
     shown: SearchFilter<'_>,
 ) -> Option<serde_json::Value> {
+    // A reserved id with no records has no version of its own: none from an old proxy listing.
+    if reserved_id(state, &pkg.name) && !hosted.contains_key(&pkg.name.to_lowercase()) {
+        return None;
+    }
     let versions: Vec<String> = get_cached_versions(&state.storage, hosted, &pkg.name)
         .await
         .into_iter()
@@ -2420,6 +2474,7 @@ async fn read_search_host(
                 continue;
             }
             let nora_own = hosted.contains_key(&id)
+                || reserved_id(state, &id)
                 || crate::curation::is_internal_namespace(
                     engine,
                     crate::curation::RegistryType::Nuget,
@@ -2782,7 +2837,7 @@ async fn registration_leaf(
     // A hosted package is its own: only its listed versions have a leaf, and no upstream is asked.
     // Records that cannot be listed decide nothing: 503, and the upstream is not asked (it may name
     // another package under this id), as the registration index does.
-    let Some(hosted) = hosted_versions(&state.storage, &id_lower).await else {
+    let Some(hosted) = hosted_versions(state, &id_lower).await else {
         return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower));
     };
     if hosted.hosted() {
@@ -2954,26 +3009,60 @@ pub(crate) fn package_key(id: &str, version: &str) -> Option<String> {
     let id = id.to_lowercase();
     let version = crate::curation::nuget_version_key(version)?;
     (is_valid_package_id(&id) && is_valid_version(&version))
-        .then(|| format!("nuget/flatcontainer/{id}/{version}/{id}.{version}.nupkg"))
+        .then(|| format!("{}{version}/{id}.{version}.nupkg", hosted_prefix(&id)))
 }
 
 /// The id and version (lowercase, normalized) a [`package_key`] names.
 fn package_key_parts(key: &str) -> Option<(&str, &str)> {
-    let (id, rest) = key.strip_prefix("nuget/flatcontainer/")?.split_once('/')?;
+    let (id, rest) = key.strip_prefix("nuget/hosted/")?.split_once('/')?;
     let (version, file) = rest.split_once('/')?;
     (file == format!("{id}.{version}.nupkg")).then_some((id, version))
 }
 
 fn nuspec_key(id_lower: &str, version: &str) -> String {
-    format!("nuget/flatcontainer/{id_lower}/{version}/{id_lower}.nuspec")
+    format!("{}{version}/{id_lower}.nuspec", hosted_prefix(id_lower))
 }
 
 fn hosted_prefix(id_lower: &str) -> String {
     format!("nuget/hosted/{id_lower}/")
 }
 
+/// The record of a version stored under the package's own prefix: beside its files, where an
+/// older NORA, which reads `<version>.json` records only, does not see it (after a rollback the
+/// version is not served rather than served from the flat-container keys).
 fn hosted_record_key(id_lower: &str, version: &str) -> String {
-    format!("{}{version}.json", hosted_prefix(id_lower))
+    format!("{}{version}/record.json", hosted_prefix(id_lower))
+}
+
+/// Where the record of hosted version `version` is: beside its files, or, imported before,
+/// `<version>.json`.
+fn record_key_of(versions: &hosted::Versions, id_lower: &str, version: &str) -> String {
+    if versions.in_own_keys(version) {
+        hosted_record_key(id_lower, version)
+    } else {
+        format!("{}{version}.json", hosted_prefix(id_lower))
+    }
+}
+
+/// The key a file of hosted version `version` is stored under: its own two files only — the
+/// .nupkg and the .nuspec — under the package's prefix, or, imported before, under the
+/// flat-container keys. `None` for any other file: it is no file of the version.
+fn hosted_file_key(
+    versions: &hosted::Versions,
+    id_lower: &str,
+    version: &str,
+    filename: &str,
+) -> Option<String> {
+    let filename = filename.to_lowercase();
+    if filename != format!("{id_lower}.{version}.nupkg") && filename != format!("{id_lower}.nuspec")
+    {
+        return None;
+    }
+    Some(if versions.in_own_keys(version) {
+        format!("{}{version}/{filename}", hosted_prefix(id_lower))
+    } else {
+        format!("nuget/flatcontainer/{id_lower}/{version}/{filename}")
+    })
 }
 
 /// The marker that makes package `id_lower` hosted: `nora import` writes it before it stores
@@ -3005,7 +3094,12 @@ mod hosted {
     /// in NuGet's order.
     pub(super) struct Versions {
         marker: bool,
+        reserved: bool,
         listed: Vec<String>,
+        /// The versions whose record is `<version>/record.json`: their files are under the
+        /// package's own prefix, where the proxy never writes (#1210). The others were imported
+        /// before, under the flat-container keys, with a `<version>.json` record.
+        own_keys: Vec<String>,
     }
 
     impl Versions {
@@ -3013,8 +3107,16 @@ mod hosted {
         pub(super) fn none() -> Self {
             Self {
                 marker: false,
+                reserved: false,
                 listed: Vec::new(),
+                own_keys: Vec::new(),
             }
+        }
+        /// The package as `nuget.hosted_ids` has it: a reserved id is hosted before anything of
+        /// it is stored.
+        pub(super) fn reserved(mut self, reserved: bool) -> Self {
+            self.reserved = reserved;
+            self
         }
 
         /// The records `names` name: the keys under the package's prefix, without it. The marker
@@ -3023,20 +3125,38 @@ mod hosted {
         pub(super) fn from_listing<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
             let names: Vec<&str> = names.into_iter().collect();
             let marker = names.contains(&"imported");
-            let mut listed: Vec<String> = names
-                .into_iter()
-                .filter_map(|name| name.strip_suffix(".json"))
-                .filter(|v| !v.is_empty() && !v.contains('/'))
+            let version = |v: &str| !v.is_empty() && !v.contains('/');
+            let own_keys: Vec<String> = names
+                .iter()
+                .filter_map(|name| name.strip_suffix("/record.json"))
+                .filter(|v| version(v))
                 .map(str::to_string)
                 .collect();
+            let mut listed: Vec<String> = names
+                .iter()
+                .filter_map(|name| name.strip_suffix(".json"))
+                .filter(|v| version(v))
+                .map(str::to_string)
+                .chain(own_keys.iter().cloned())
+                .collect();
             listed.sort_by(|a, b| super::nuget_version_order(a, b).unwrap_or_else(|| a.cmp(b)));
-            Self { marker, listed }
+            listed.dedup();
+            Self {
+                marker,
+                reserved: false,
+                listed,
+                own_keys,
+            }
         }
 
         /// Whether the package is hosted: its versions and registration are built from its
         /// records, and its id is not asked of an upstream.
         pub(super) fn hosted(&self) -> bool {
-            self.marker || !self.listed.is_empty()
+            self.reserved || self.marker || !self.listed.is_empty()
+        }
+        /// Whether version `version` of the package is stored under the package's own prefix.
+        pub(super) fn in_own_keys(&self, version: &str) -> bool {
+            self.own_keys.iter().any(|v| v == version)
         }
 
         /// The versions a hosted package serves: those it has records of, and no other.
@@ -3057,18 +3177,17 @@ mod hosted {
 
 /// The records of package `id_lower`, or `None` when the listing failed: nothing is decided on a
 /// guess.
-async fn hosted_versions(
-    storage: &crate::storage::Storage,
-    id_lower: &str,
-) -> Option<hosted::Versions> {
+async fn hosted_versions(state: &AppState, id_lower: &str) -> Option<hosted::Versions> {
+    let reserved = reserved_id(state, id_lower);
     let prefix = hosted_prefix(id_lower);
     if crate::validation::validate_storage_key(crate::validation::listing_key(&prefix)).is_err() {
-        return Some(hosted::Versions::none());
+        return Some(hosted::Versions::none().reserved(reserved));
     }
-    match storage.list(&prefix).await {
-        Ok(keys) => Some(hosted::Versions::from_listing(
-            keys.iter().filter_map(|k| k.strip_prefix(&prefix)),
-        )),
+    match state.storage.list(&prefix).await {
+        Ok(keys) => Some(
+            hosted::Versions::from_listing(keys.iter().filter_map(|k| k.strip_prefix(&prefix)))
+                .reserved(reserved),
+        ),
         Err(e) => {
             tracing::warn!(registry = "nuget", package = %id_lower, error = %e, "nuget: hosted records not listed");
             None
@@ -3431,13 +3550,18 @@ fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
 
 /// The registration of a hosted package, built from its records: one inline page that lists every
 /// version with its .nupkg in NORA's flat container and its dependency groups.
-async fn hosted_registration(state: &AppState, id_lower: &str, versions: &[String]) -> Response {
+async fn hosted_registration(
+    state: &AppState,
+    id_lower: &str,
+    hosted: &hosted::Versions,
+) -> Response {
+    let versions = hosted.listed();
     let nuget = format!("{}/nuget/v3", nora_base_url(state).trim_end_matches('/'));
     let registration = format!("{nuget}/registration/{id_lower}/index.json");
     let mut leaves = Vec::with_capacity(versions.len());
     let mut range: Option<(String, String)> = None;
     for version in versions {
-        let key = hosted_record_key(id_lower, version);
+        let key = record_key_of(hosted, id_lower, version);
         let record: HostedRecord = match state.storage.get(&key).await {
             Ok(data) => match serde_json::from_slice(&data) {
                 Ok(record) => record,
@@ -4075,13 +4199,13 @@ mod integration_tests {
         }
     }
 
-    /// The flat-container key of a package is the one a client asks for: id and normalized
-    /// version in lowercase.
+    /// The key an imported package is stored under is its package's own (#1210), named as a client
+    /// asks for it: id and normalized version in lowercase.
     #[test]
     fn a_package_key_is_the_one_a_client_asks_for() {
         assert_eq!(
             super::package_key("Corp.Lib", "01.2-RC.1+sha.5").as_deref(),
-            Some("nuget/flatcontainer/corp.lib/1.2.0-rc.1/corp.lib.1.2.0-rc.1.nupkg")
+            Some("nuget/hosted/corp.lib/1.2.0-rc.1/corp.lib.1.2.0-rc.1.nupkg")
         );
         assert_eq!(super::package_key("a/b", "1.0"), None);
         assert_eq!(super::package_key("Corp.Lib", "latest"), None);

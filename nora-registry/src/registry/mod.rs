@@ -4155,7 +4155,7 @@ mod release_date_read {
             let reloaded = {
                 let _lock = crate::test_env::env_lock();
                 let held = crate::HeldQuarantine::of(&ctx.state.config.curation);
-                crate::reload_curation(&ctx.state.reloadable, &held, Some(file))
+                crate::reload_curation(&ctx.state.reloadable, &held, &[], Some(file))
             };
             assert_eq!(
                 reloaded.is_err(),

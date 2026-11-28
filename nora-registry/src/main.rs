@@ -3966,15 +3966,16 @@ async fn run_server(
     {
         let slot = state.reloadable.clone();
         let held = Arc::new(HeldQuarantine::of(&state.config.curation));
+        let hosted_ids = Arc::new(state.config.nuget.hosted_ids.clone());
         state.tasks.spawn("sighup", move || {
-            let (slot, held) = (slot.clone(), held.clone());
+            let (slot, held, hosted_ids) = (slot.clone(), held.clone(), hosted_ids.clone());
             async move {
                 let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
                     .expect("Failed to install SIGHUP handler");
                 loop {
                     sighup.recv().await;
                     info!("SIGHUP received — reloading curation policy");
-                    match reload_curation(&slot, &held, Config::path_from_env()) {
+                    match reload_curation(&slot, &held, &hosted_ids, Config::path_from_env()) {
                         Ok(()) => info!("Curation policy reloaded successfully"),
                         Err(e) => {
                             error!(error = %e, "Curation policy reload failed, keeping previous config")
@@ -5353,9 +5354,19 @@ impl HeldQuarantine {
 fn reload_curation(
     slot: &ArcSwap<ReloadableConfig>,
     held: &HeldQuarantine,
+    hosted_ids: &[String],
     path: Option<String>,
 ) -> Result<(), String> {
     let config = Config::try_load_from(path)?;
+    // `nuget.hosted_ids` is read at startup only (#1210): a reload that finds it changed says so,
+    // or an operator could take a newly listed id for protected.
+    if config.nuget.hosted_ids != hosted_ids {
+        warn!(
+            running = ?hosted_ids,
+            in_file = ?config.nuget.hosted_ids,
+            "nuget.hosted_ids changed in the configuration; a reload does not apply it, a restart does"
+        );
+    }
 
     // Fail-closed: `build_curation_engine` returns Err in enforce mode if any
     // filter no longer parses, so a broken allowlist surfaces here and the
@@ -6107,7 +6118,7 @@ mod curation_reload_tests {
             ),
         ] {
             std::fs::write(&path, text).unwrap();
-            let reloaded = super::reload_curation(&slot, &held, file.clone());
+            let reloaded = super::reload_curation(&slot, &held, &[], file.clone());
             assert_eq!(reloaded.is_ok(), loads, "{why}: {reloaded:?}");
             assert_eq!(reads(&slot), want, "{why}");
         }
