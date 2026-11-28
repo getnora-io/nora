@@ -409,18 +409,7 @@ impl UpstreamMiss {
 
     /// The response for the miss, logging a gateway failure for the operator.
     pub(crate) fn response(&self, registry: &str, path: &str) -> Response {
-        self.response_with(registry, path, self.rate_limited())
-    }
-
-    /// [`Self::response`] with the rate limit already read, for a caller that also puts the
-    /// seconds in its body: header and body then say the same.
-    pub(crate) fn response_with(
-        &self,
-        registry: &str,
-        path: &str,
-        limited: Option<(&str, u64)>,
-    ) -> Response {
-        if let Some((key, secs)) = limited {
+        if let Some((key, secs)) = self.rate_limited() {
             tracing::warn!(
                 registry,
                 path,

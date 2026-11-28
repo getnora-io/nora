@@ -854,10 +854,14 @@ fn docker_miss_response(miss: &UpstreamMiss, missed: Missed<'_>) -> Response {
         Missed::Blob { name, digest } => format!("{name}@{digest}"),
         Missed::Tags { name } => name.to_string(),
     };
-    let limited = miss.rate_limited();
-    let response = miss.response_with("docker", &path, limited);
+    let response = miss.response("docker", &path);
     let status = response.status();
-    let (code, message, detail) = if let Some((_key, secs)) = limited {
+    // The wait is read once, by `response`: the body says what its Retry-After says (#1339).
+    let limited = (status == StatusCode::TOO_MANY_REQUESTS)
+        .then(|| response.headers().get(header::RETRY_AFTER))
+        .flatten()
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let (code, message, detail) = if let Some(secs) = limited {
         (
             "TOOMANYREQUESTS",
             crate::registry::rate_limited_body(secs),
