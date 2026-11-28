@@ -1121,7 +1121,8 @@ async fn docker_v2_dispatch(
                 Method::DELETE => {
                     cancel_upload(state, Path((name.to_string(), after.to_string()))).await
                 }
-                _ => method_not_allowed("PATCH, PUT, DELETE"),
+                Method::GET => upload_status(state, name, after),
+                _ => method_not_allowed("GET, PATCH, PUT, DELETE"),
             }
         };
     }
@@ -1915,6 +1916,66 @@ async fn patch_blob(
             (header::LOCATION, location),
             (header::RANGE, range),
             (HeaderName::from_static("docker-upload-uuid"), uuid),
+        ],
+    )
+        .into_response()
+}
+
+/// GET handler: how far an upload session got (OCI end-13, #1347). An active session answers
+/// 204 with its `Location` and the `Range` received so far, as a PATCH does; an unknown,
+/// expired or finished session, or one asked for under another repository, answers 404
+/// `BLOB_UPLOAD_UNKNOWN`, so an existing uuid is not told apart from a missing one. Neither
+/// answer may be cached: the next PATCH changes it. Reading does not extend the session.
+fn upload_status(State(state): State<AppState>, name: &str, uuid: &str) -> Response {
+    let no_store = (header::CACHE_CONTROL, "no-store");
+    let unknown = || {
+        (
+            StatusCode::NOT_FOUND,
+            [no_store],
+            Json(json!({
+                "errors": [{
+                    "code": "BLOB_UPLOAD_UNKNOWN",
+                    "message": "blob upload unknown to registry",
+                    "detail": { "uuid": uuid }
+                }]
+            })),
+        )
+            .into_response()
+    };
+    let c = canonicalize(name, &state.config.docker);
+    if let Some(r) = c.denied_response() {
+        return r;
+    }
+    if let Err(e) = validate_docker_name(&c.name) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    if let Err(e) = validate_upload_uuid(uuid) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
+    let size = {
+        let sessions = state.upload_sessions.read();
+        match sessions.get(uuid) {
+            Some(s) if s.name == c.local && s.created_at.elapsed() < SESSION_TTL => s.size,
+            _ => return unknown(),
+        }
+    };
+    let location = format!(
+        "/v2/{}/blobs/uploads/{}",
+        repository_of_local(&c.local),
+        uuid
+    );
+    // As a PATCH answers: bytes 0 to size-1 received, "0-0" for an empty session (as Distribution).
+    let range = format!("0-{}", size.saturating_sub(1));
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::LOCATION, location),
+            (header::RANGE, range),
+            (
+                HeaderName::from_static("docker-upload-uuid"),
+                uuid.to_string(),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
         ],
     )
         .into_response()
