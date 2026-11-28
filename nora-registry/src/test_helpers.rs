@@ -1754,7 +1754,7 @@ pub fn reload_curation(ctx: &TestContext, customize: impl FnOnce(&mut Config)) {
     // The reload applies the env overrides, so no other test may change them meanwhile.
     let _lock = crate::test_env::env_lock();
     let held = crate::HeldQuarantine::of(&ctx.state.config.curation);
-    crate::reload_curation(&ctx.state.reloadable, &held, Some(file))
+    crate::reload_curation(&ctx.state.reloadable, &held, &[], Some(file))
         .expect("the reloaded curation builds");
 }
 

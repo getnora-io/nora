@@ -2184,6 +2184,153 @@ mod integration_tests {
         assert_eq!(names["data"], json!(["corp.lib", "corp.old"]), "{names}");
     }
 
+    /// #1210 review: what PR1a keeps to NORA beyond its keys. The exact id of a package NORA hosts
+    /// by its records is not sent to a search host (search or autocomplete); a reserved id with no
+    /// records shows no version from an old proxy listing; a hosted download writes nothing under
+    /// the proxy's flat-container prefix. An import over a copy the proxy served under the same id
+    /// and version goes ahead, as in main: the operator claims the id (an upstream may squat it).
+    #[tokio::test]
+    async fn a_hosted_package_stays_nora_own_beyond_its_keys() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "totalHits": 1,
+                "data": [{"id": "Other.Lib", "version": "1.0.0", "versions": [{"version": "1.0.0"}]}]
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.hosted_ids = vec!["corp.reserved".to_string()];
+        });
+        // What the proxy served before: Corp.Dup 1.0.0 (other bytes) and a listing for the reserved id.
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.dup/1.0.0/corp.dup.1.0.0.nupkg",
+                b"served by the proxy",
+            )
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.reserved/index.json",
+                br#"{"versions":["9.9.9"]}"#,
+            )
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.reserved/9.9.9/corp.reserved.9.9.9.nupkg",
+                b"proxied",
+            )
+            .await
+            .unwrap();
+        let same = nupkg("Corp.Same", "1.0");
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.same/1.0.0/corp.same.1.0.0.nupkg",
+                &same,
+            )
+            .await
+            .unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![
+                ("Corp.Lib.1.0.nupkg".into(), nupkg("Corp.Lib", "1.0")),
+                ("Corp.Dup.1.0.nupkg".into(), nupkg("Corp.Dup", "1.0")),
+                ("Corp.Same.1.0.nupkg".into(), same.clone()),
+            ],
+            state.path(),
+        )
+        .await;
+        let mut wrong = Vec::new();
+        if (res.imported, res.failed) != (3, 0) {
+            wrong.push(format!("import: {res:?}, want all three in"));
+        }
+        ctx.state.repo_index.invalidate("nuget");
+        let get = |path: &'static str| {
+            let app = ctx.app.clone();
+            async move {
+                let resp = send(&app, Method::GET, path, "").await;
+                (
+                    resp.status(),
+                    String::from_utf8_lossy(&body_bytes(resp).await).into_owned(),
+                )
+            }
+        };
+        for path in [
+            "/nuget/v3/query?q=corp.lib",
+            "/nuget/v3/query?q=Corp.Lib",
+            "/nuget/v3/autocomplete?q=corp.lib",
+        ] {
+            let (status, _) = get(path).await;
+            if status != StatusCode::OK {
+                wrong.push(format!("{path}: {status}"));
+            }
+        }
+        let sent: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|r| {
+                r.url
+                    .query_pairs()
+                    .map(|(_, v)| v.to_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| v.contains("corp.lib"))
+            .collect();
+        if !sent.is_empty() {
+            wrong.push(format!("an imported id sent to a search host: {sent:?}"));
+        }
+        let (_, body) = get("/nuget/v3/query?q=corp.reserved").await;
+        if body.contains("9.9.9") {
+            wrong.push(format!("a reserved id shows a proxy listing: {body}"));
+        }
+        let before = ctx
+            .state
+            .storage
+            .stat("nuget/flatcontainer/corp.lib/.nora-meta.json")
+            .await
+            .is_some();
+        let (status, _) = get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let after = ctx
+            .state
+            .storage
+            .stat("nuget/flatcontainer/corp.lib/.nora-meta.json")
+            .await
+            .is_some();
+        if status != StatusCode::OK || (!before && after) {
+            wrong.push(format!(
+                "hosted download: {status}, wrote flat-container meta: {}",
+                !before && after
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// #1210: an imported version lives under its own keys, `nuget/hosted/<id>/<version>/`, where
     /// the proxy never writes, with its record beside it: a copy an upstream served under the same
     /// id and version before the import is never what a client gets, and no file but the

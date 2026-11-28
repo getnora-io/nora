@@ -141,6 +141,24 @@ fn names_internal_namespace(state: &AppState, terms: &[Option<&str>]) -> bool {
         })
 }
 
+/// Whether any of `terms` names a package NORA keeps to itself: an internal namespace, a reserved
+/// id, or — exactly — a package NORA hosts by its records (an imported one). Such a request is answered
+/// from NORA's own records and never sent to a host. `None` when the records could not be listed:
+/// then nothing may be sent either.
+async fn names_nora_own(state: &AppState, terms: &[Option<&str>]) -> Option<bool> {
+    if names_internal_namespace(state, terms) {
+        return Some(true);
+    }
+    let hosted = state.repo_index.nuget_hosted(&state.storage).await?;
+    Some(
+        terms
+            .iter()
+            .flatten()
+            .map(|t| t.trim().to_lowercase())
+            .any(|t| !t.is_empty() && hosted.contains_key(&t)),
+    )
+}
+
 /// Whether `id` (in any case) is one `nuget.hosted_ids` names: NORA's own before anything of it
 /// is stored (#1210).
 fn reserved_id(state: &AppState, id: &str) -> bool {
@@ -348,15 +366,21 @@ async fn search_query(
     }
 
     // #68 namespace isolation: never forward a search term that matches an internal
-    // namespace upstream (dependency confusion) — serve local results only.
-    if names_internal_namespace(
+    // namespace, a reserved id or the exact id of a package NORA hosts (dependency confusion) —
+    // serve local results only.
+    let own = names_nora_own(
         &state,
         &[
             Some(&query),
             params.package_type.as_deref(),
             params.framework.as_deref(),
         ],
-    ) {
+    )
+    .await;
+    if own != Some(false) {
+        if own.is_none() {
+            return records_unavailable();
+        }
         let data = local_search_results(
             &state,
             &query,
@@ -508,7 +532,7 @@ async fn autocomplete_query(
     // checked: the versions form names the package in `id`, the package-ID form in `q`, and the
     // whole query string goes upstream, so a request carrying both stays local when either names
     // an internal namespace (#1329).
-    if names_internal_namespace(
+    let own = names_nora_own(
         &state,
         &[
             id,
@@ -516,7 +540,12 @@ async fn autocomplete_query(
             params.package_type.as_deref(),
             params.framework.as_deref(),
         ],
-    ) {
+    )
+    .await;
+    if own != Some(false) {
+        if own.is_none() {
+            return records_unavailable();
+        }
         let data = local_autocomplete_results(
             &state,
             &query,
@@ -1318,8 +1347,9 @@ async fn flatcontainer_download(
             "CACHE",
         ));
 
-        // Track last download time for .nupkg files
-        if ends_with_ci(filename, ".nupkg") {
+        // Track last download time for .nupkg files — of proxied packages only: a hosted one writes
+        // nothing under the proxy's flat-container prefix.
+        if ends_with_ci(filename, ".nupkg") && !hosted {
             let storage = state.storage.clone();
             let meta_key = format!("nuget/flatcontainer/{}/.nora-meta.json", id_lower);
             state.cache_writes.spawn("nuget", async move {
@@ -2198,6 +2228,10 @@ async fn local_search_entry(
     pkg: &crate::repo_index::RepoInfo,
     shown: SearchFilter<'_>,
 ) -> Option<serde_json::Value> {
+    // A reserved id with no records has no version of its own: none from an old proxy listing.
+    if reserved_id(state, &pkg.name) && !hosted.contains_key(&pkg.name.to_lowercase()) {
+        return None;
+    }
     let versions: Vec<String> = get_cached_versions(&state.storage, hosted, &pkg.name)
         .await
         .into_iter()
