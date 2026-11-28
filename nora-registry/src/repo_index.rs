@@ -209,7 +209,7 @@ impl RepoIndex {
                     // nor records beside an index of packages that was not built (search shows
                     // NORA's own packages from that index, and could not show them as held).
                     let hosted = crate::registry::nuget::hosted_index(storage).await;
-                    let data = build_generic_index(storage, p, s).await;
+                    let data = build_nuget_index(storage, p, s).await;
                     let built = hosted.is_some() && data.is_some();
                     *self.nuget_hosted.write() = hosted.filter(|_| built).map(Arc::new);
                     data.filter(|_| built)
@@ -565,6 +565,17 @@ async fn build_raw_index(storage: &Storage) -> Option<Vec<RepoInfo>> {
 
 /// Generic index builder: groups files under `prefix` by first path segment.
 /// Only counts files matching `suffix` (e.g. ".gem", ".nupkg", ".tar.gz").
+/// NuGet's packages: the .nupkg files under the flat-container keys (proxied, and imported before
+/// #1210) and under `nuget/hosted/` (imported since), counted per id over both.
+async fn build_nuget_index(storage: &Storage, prefix: &str, suffix: &str) -> Option<Vec<RepoInfo>> {
+    let mut packages: HashMap<String, (usize, u64, u64)> = HashMap::new();
+    for prefix in [prefix, "nuget/hosted/"] {
+        let keys = list_keys(storage, prefix).await?;
+        count_packages(&keys, prefix, suffix, &mut packages);
+    }
+    Some(to_sorted_vec(packages))
+}
+
 async fn build_generic_index(
     storage: &Storage,
     prefix: &str,
@@ -572,8 +583,19 @@ async fn build_generic_index(
 ) -> Option<Vec<RepoInfo>> {
     let keys = list_keys(storage, prefix).await?;
     let mut packages: HashMap<String, (usize, u64, u64)> = HashMap::new();
+    count_packages(&keys, prefix, suffix, &mut packages);
+    Some(to_sorted_vec(packages))
+}
 
-    for (key, meta) in &keys {
+/// Count the files `keys` holds under `prefix` with `suffix` into `packages`, by the name of the
+/// first path segment after the prefix: files, their bytes, the newest modification.
+fn count_packages(
+    keys: &[(String, FileMeta)],
+    prefix: &str,
+    suffix: &str,
+    packages: &mut HashMap<String, (usize, u64, u64)>,
+) {
+    for (key, meta) in keys {
         if !key.ends_with(suffix) {
             continue;
         }
@@ -590,8 +612,6 @@ async fn build_generic_index(
             }
         }
     }
-
-    Some(to_sorted_vec(packages))
 }
 
 /// Gems index: keys like gems/gems/{name}-{version}.gem

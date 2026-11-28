@@ -2184,6 +2184,199 @@ mod integration_tests {
         assert_eq!(names["data"], json!(["corp.lib", "corp.old"]), "{names}");
     }
 
+    /// #1210: an imported version lives under its own keys, `nuget/hosted/<id>/<version>/`, where
+    /// the proxy never writes, with its record beside it: a copy an upstream served under the same
+    /// id and version before the import is never what a client gets, and no file but the
+    /// version's own is served. A package imported before, under the flat-container keys with a
+    /// `<version>.json` record, is still served from there. An id in `nuget.hosted_ids` is NORA's
+    /// own before anything of it is imported: no upstream is asked for it, by downloads,
+    /// metadata, search or autocomplete.
+    #[tokio::test]
+    async fn an_imported_nupkg_lives_under_its_own_keys() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        // A search host that knows a package under a reserved id.
+        Mock::given(wiremock::matchers::path("/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "totalHits": 2,
+                "data": [
+                    {"id": "Corp.Reserved.App", "version": "9.9.9", "versions": [{"version": "9.9.9"}]},
+                    {"id": "Other.Lib", "version": "1.0.0", "versions": [{"version": "1.0.0"}]}
+                ]
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("from the upstream"))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.hosted_ids = vec!["Corp.Reserved*".to_string()];
+        });
+        let put = |key: &'static str, data: &'static [u8]| {
+            let storage = ctx.state.storage.clone();
+            async move { storage.put(key, data).await.unwrap() }
+        };
+        // What the proxy cached under the id and version before the import, and a stray file.
+        put(
+            "nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+            b"squatted",
+        )
+        .await;
+        put("nuget/flatcontainer/corp.lib/1.0.0/extra.nuspec", b"extra").await;
+        // A package imported by an earlier NORA: flat-container keys and a `<version>.json` record.
+        let old = nupkg("Corp.Old", "2.0.0");
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.old/2.0.0/corp.old.2.0.0.nupkg",
+                &old,
+            )
+            .await
+            .unwrap();
+        put("nuget/flatcontainer/corp.old/2.0.0/extra.nuspec", b"extra").await;
+        put("nuget/hosted/corp.old/imported", b"").await;
+        put(
+            "nuget/hosted/corp.old/2.0.0.json",
+            br#"{"id":"Corp.Old","version":"2.0.0"}"#,
+        )
+        .await;
+
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.nupkg".into(), nupkg("Corp.Lib", "1.0"))],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        ctx.state.repo_index.invalidate("nuget");
+
+        let mut wrong = Vec::new();
+        let held = |key: &'static str| {
+            let storage = ctx.state.storage.clone();
+            async move { storage.get(key).await.ok() }
+        };
+        let own = held("nuget/hosted/corp.lib/1.0.0/corp.lib.1.0.0.nupkg").await;
+        for key in [
+            "nuget/hosted/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+            "nuget/hosted/corp.lib/1.0.0/corp.lib.nuspec",
+            "nuget/hosted/corp.lib/1.0.0/record.json",
+        ] {
+            if held(key).await.is_none() {
+                wrong.push(format!("not stored: {key}"));
+            }
+        }
+        if held("nuget/hosted/corp.lib/1.0.0.json").await.is_some() {
+            wrong.push("a <version>.json record, which an older NORA would read".into());
+        }
+        let get = |path: &'static str| {
+            let app = ctx.app.clone();
+            async move {
+                let resp = send(&app, Method::GET, path, "").await;
+                (resp.status(), body_bytes(resp).await.to_vec())
+            }
+        };
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg").await;
+        if status != StatusCode::OK || Some(&body[..]) != own.as_deref() || body == b"squatted" {
+            wrong.push(format!("new layout .nupkg: {status}, {} bytes", body.len()));
+        }
+        let (status, body) = get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.nuspec").await;
+        if status != StatusCode::OK || !String::from_utf8_lossy(&body).contains("<id>Corp.Lib</id>")
+        {
+            wrong.push(format!("new layout .nuspec: {status}"));
+        }
+        for stray in [
+            "/nuget/v3/flatcontainer/corp.lib/1.0.0/extra.nuspec",
+            "/nuget/v3/flatcontainer/corp.old/2.0.0/extra.nuspec",
+        ] {
+            let (status, _) = get(stray).await;
+            if status != StatusCode::NOT_FOUND {
+                wrong.push(format!("a stray file of the version, {stray}: {status}"));
+            }
+        }
+        for (path, version) in [
+            ("/nuget/v3/registration/corp.lib/index.json", "1.0.0"),
+            ("/nuget/v3/registration/corp.old/index.json", "2.0.0"),
+        ] {
+            let (status, body) = get(path).await;
+            let mut doc = String::new();
+            let _ = std::io::Read::read_to_string(
+                &mut flate2::read::GzDecoder::new(&body[..]),
+                &mut doc,
+            );
+            if status != StatusCode::OK || !doc.contains(version) {
+                wrong.push(format!("{path}: {status} {doc}"));
+            }
+        }
+        // A broad search: the host's package under a reserved id is not shown as the host has it.
+        let (status, body) = get("/nuget/v3/query?q=lib").await;
+        let body = String::from_utf8_lossy(&body).to_lowercase();
+        if status != StatusCode::OK
+            || body.contains("corp.reserved.app")
+            || !body.contains("other.lib")
+        {
+            wrong.push(format!("broad search: {status} {body}"));
+        }
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.old/2.0.0/corp.old.2.0.0.nupkg").await;
+        if status != StatusCode::OK || body != old {
+            wrong.push(format!("old layout .nupkg: {status}"));
+        }
+        let (status, body) = get("/nuget/v3/flatcontainer/corp.lib/index.json").await;
+        if status != StatusCode::OK || !String::from_utf8_lossy(&body).contains("1.0.0") {
+            wrong.push(format!("new layout index: {status}"));
+        }
+        // A reserved id: nothing imported, and no upstream is asked.
+        for path in [
+            "/nuget/v3/flatcontainer/corp.reserved.app/index.json",
+            "/nuget/v3/flatcontainer/corp.reserved.app/1.0.0/corp.reserved.app.1.0.0.nupkg",
+            "/nuget/v3/registration/corp.reserved.app/index.json",
+            "/nuget/v3/query?q=corp.reserved.app",
+            "/nuget/v3/autocomplete?id=corp.reserved.app",
+            "/nuget/v3/autocomplete?q=corp.reserved.app",
+        ] {
+            let (status, body) = get(path).await;
+            if String::from_utf8_lossy(&body).contains("from the upstream") {
+                wrong.push(format!("{path}: the upstream's answer ({status})"));
+            }
+        }
+        let asked = asked(&upstream).await;
+        let leaked: Vec<&String> = asked
+            .iter()
+            .filter(|p| {
+                p.contains("corp.lib") || p.contains("corp.old") || p.contains("corp.reserved")
+            })
+            .collect();
+        if !leaked.is_empty() {
+            wrong.push(format!("asked of the upstream: {leaked:?}"));
+        }
+        let queries: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.url.query().map(str::to_string))
+            .filter(|q| q.to_lowercase().contains("corp.reserved"))
+            .collect();
+        if !queries.is_empty() {
+            wrong.push(format!("a reserved id sent to a search host: {queries:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A search repeated over imported packages reads their versions from the index NORA keeps,
     /// not by listing every package's records again: the records are listed when the index is
     /// rebuilt, after a write or a reindex, once for the whole repository.
@@ -3278,7 +3471,7 @@ mod integration_tests {
         // A hosted version whose package is gone is not found, and not asked of the upstream.
         ctx.state
             .storage
-            .delete("nuget/flatcontainer/corp.lib/2.0.0-beta.1/corp.lib.2.0.0-beta.1.nupkg")
+            .delete("nuget/hosted/corp.lib/2.0.0-beta.1/corp.lib.2.0.0-beta.1.nupkg")
             .await
             .unwrap();
         let gone = send(
@@ -3548,7 +3741,7 @@ mod integration_tests {
         fn fails(&self, key: &str) -> bool {
             self.armed.load(std::sync::atomic::Ordering::SeqCst)
                 && ((key.starts_with("pypi/") && key.ends_with(".whl"))
-                    || (key.starts_with("nuget/flatcontainer/") && key.ends_with(".nupkg")))
+                    || (key.starts_with("nuget/") && key.ends_with(".nupkg")))
         }
     }
 
@@ -3982,7 +4175,7 @@ mod integration_tests {
             .is_some());
         assert!(h
             .storage
-            .stat("nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg")
+            .stat("nuget/hosted/corp.lib/1.0.0/corp.lib.1.0.0.nupkg")
             .await
             .is_some());
         // The npm repository's marker is kept: its tarball is not transferred.

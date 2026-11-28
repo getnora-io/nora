@@ -693,13 +693,15 @@ mod tests {
     }
 
     #[test]
-    fn nupkg_maps_to_the_flat_container_key_a_client_reads() {
+    /// An imported .nupkg goes under its package's own prefix (#1210), the key the handler serves
+    /// a hosted version from: id and normalized version in lowercase.
+    fn nupkg_maps_to_the_hosted_key_the_handler_serves() {
         assert_eq!(
             map_artifact(
                 RegistryType::Nuget,
                 &art("nuget-local", "Corp.Lib/Corp.Lib.1.0.nupkg")
             ),
-            Mapping::Key("nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg".to_string())
+            Mapping::Key("nuget/hosted/corp.lib/1.0.0/corp.lib.1.0.0.nupkg".to_string())
         );
         assert_eq!(
             map_artifact(
@@ -707,13 +709,13 @@ mod tests {
                 &art("nuget-local", "Foo.2D.Bar.01.2.3-RC.1+git.nupkg")
             ),
             Mapping::Key(
-                "nuget/flatcontainer/foo.2d.bar/1.2.3-rc.1/foo.2d.bar.1.2.3-rc.1.nupkg".to_string()
+                "nuget/hosted/foo.2d.bar/1.2.3-rc.1/foo.2d.bar.1.2.3-rc.1.nupkg".to_string()
             )
         );
         // The directory that names the id decides where an id ends in digits.
         assert_eq!(
             map_artifact(RegistryType::Nuget, &art("r", "Lib.2/Lib.2.1.0.0.nupkg")),
-            Mapping::Key("nuget/flatcontainer/lib.2/1.0.0/lib.2.1.0.0.nupkg".to_string())
+            Mapping::Key("nuget/hosted/lib.2/1.0.0/lib.2.1.0.0.nupkg".to_string())
         );
         for skipped in ["Corp.Lib/Corp.Lib.1.0.0.snupkg", "Corp.Lib/Corp.Lib.nuspec"] {
             assert!(
