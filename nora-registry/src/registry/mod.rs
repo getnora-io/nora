@@ -1582,7 +1582,7 @@ mod tests {
     /// 404 only when an upstream said "not found"; 502 when upstreams were asked and every
     /// one failed; 404 with no upstream at all.
     /// #1335: a 429 or 503 a client gets never names the upstream; its address is the operator's.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_answer_to_a_client_names_no_upstream() {
         let key = "maven:https://mirror.internal.example/maven2";
         let body = |r: Response| async move {
@@ -1836,8 +1836,9 @@ mod tests {
     /// failure — as a 429 with the shortest wait among the limited upstreams, folded or not.
     /// Clients retry a 429 and not a 5xx (measured), and the limited upstream is the only one
     /// whose answer can change soon.
-    #[test]
-    fn a_rate_limit_decides_the_miss() {
+    // Paused time: the waits are deadlines from now, a slow runner must not shorten them (#1339).
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_decides_the_miss() {
         use axum::http::StatusCode;
         let asked = |answers: &[ProxyError]| {
             let mut m = UpstreamMiss::default();

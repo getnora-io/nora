@@ -3435,6 +3435,18 @@ async fn tags_from_upstream(
         ..listing
     })
     .await;
+    // Both names asked one upstream: when its window grew between the two answers (a parallel
+    // request), the later end is the one that holds (#1339).
+    let grown = matches!(
+        (&own, &official),
+        (
+            Err(ProxyError::RateLimited { key: a, until: first, .. }),
+            Err(ProxyError::RateLimited { key: b, until: then, .. }),
+        ) if a == b && then > first
+    );
+    if grown {
+        return official;
+    }
     match (own, official) {
         (Err(e), _) if is_upstream_failure(&e) => Err(e),
         (_, Err(e)) if is_upstream_failure(&e) => Err(e),

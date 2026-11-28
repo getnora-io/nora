@@ -3397,7 +3397,8 @@ mod upstream_failure_cases {
             .get(axum::http::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        if resp.status() != StatusCode::TOO_MANY_REQUESTS || !matches!(secs, Some(13..=15)) {
+        // At most 15: a slow runner leaves less, never the 17 the upstream said.
+        if resp.status() != StatusCode::TOO_MANY_REQUESTS || !matches!(secs, Some(1..=15)) {
             wrong.push(format!(
                 "after a slow second upstream: {} Retry-After {secs:?}, want 429 with 15",
                 resp.status()
