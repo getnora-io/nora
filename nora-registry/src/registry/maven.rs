@@ -3297,9 +3297,10 @@ mod upstream_failure_cases {
         use wiremock::matchers::path as at;
         let jar = "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar";
         let upstream_jar = "/com/example/lib/1.0.0/lib-1.0.0.jar";
+        // 17, not the 30 NORA uses when the header is missing: a lost header must show.
         let limited = || {
             ResponseTemplate::new(429)
-                .insert_header("Retry-After", "30")
+                .insert_header("Retry-After", "17")
                 .set_body_string("You have been rate limited by mirror.internal.example")
         };
         let mut wrong = Vec::new();
@@ -3356,7 +3357,7 @@ mod upstream_failure_cases {
                 }
                 if want == StatusCode::TOO_MANY_REQUESTS {
                     match retry_after {
-                        Some(secs) if (1..=30).contains(&secs) => {
+                        Some(secs) if (1..=17).contains(&secs) => {
                             if body != crate::registry::rate_limited_body(secs) {
                                 wrong.push(format!("{row} ({attempt}): body {body:?}"));
                             }
@@ -3371,6 +3372,36 @@ mod upstream_failure_cases {
                     "{row}: the limited upstream was asked {sent} times, want 1"
                 ));
             }
+        }
+
+        // #1339: the Retry-After is what is left of the window when NORA answers: a second
+        // upstream that takes 2 s to say 404 leaves 15 of the first one's 17.
+        let first = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(limited())
+            .mount(&first)
+            .await;
+        let slow = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404).set_delay(std::time::Duration::from_secs(2)))
+            .mount(&slow)
+            .await;
+        let proxies = vec![
+            MavenProxyEntry::Simple(first.uri()),
+            MavenProxyEntry::Simple(slow.uri()),
+        ];
+        let ctx = create_test_context_with_config(move |c| c.maven.proxies = proxies);
+        let resp = send(&ctx.app, Method::GET, jar, "").await;
+        let secs = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if resp.status() != StatusCode::TOO_MANY_REQUESTS || !matches!(secs, Some(13..=15)) {
+            wrong.push(format!(
+                "after a slow second upstream: {} Retry-After {secs:?}, want 429 with 15",
+                resp.status()
+            ));
         }
 
         // A request waiting to retry a 5xx does not send its second attempt into a window that

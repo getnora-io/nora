@@ -724,6 +724,26 @@ mod tests {
         }
     }
 
+    /// #1339: a later 429 asking for less than the window already held answers what is left of
+    /// that window, and its deadline: the upstream is closed until then, whatever this 429 said.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_shorter_429_answers_what_is_left_of_the_window() {
+        use std::time::Duration;
+        let limits = RateLimits::default();
+        let key = "maven:http://mirror";
+        limits.limited(key, Some(b"7"));
+        tokio::time::advance(Duration::from_millis(2500)).await;
+        match limits.limited(key, Some(b"1")) {
+            ProxyError::RateLimited { retry_after, .. } => {
+                assert_eq!(
+                    retry_after, 5,
+                    "the 429 said 1, the window holds 5 more seconds"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// #1191: inside its window an upstream is refused with what is left of it, rounded up;
     /// after it, asked again; a later 429 never shortens a window already held.
     #[tokio::test(start_paused = true)]

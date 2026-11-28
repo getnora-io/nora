@@ -1707,6 +1707,71 @@ mod tests {
         }
     }
 
+    /// #1339: the `Retry-After` of a rate-limited miss is what is left of the window when NORA
+    /// answers, not what the upstream said when it was asked: asking the other upstreams takes
+    /// time. Several upstreams: the one whose window ends first decides, by deadline, not by the
+    /// seconds each said. A miss folded in later (Docker's per-upstream misses) keeps its
+    /// deadline. A window that ran out before the answer is still a 429, with the 1 s minimum.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_miss_answers_what_is_left_of_its_window() {
+        use crate::circuit_breaker::RateLimits;
+        use std::time::Duration;
+        let limits = RateLimits::default();
+        let left = |miss: &UpstreamMiss| {
+            miss.rate_limited()
+                .map(|(key, secs)| (key.to_string(), secs))
+        };
+        let mut wrong = Vec::new();
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://a", Some(b"30")));
+        tokio::time::advance(Duration::from_secs(12)).await;
+        if left(&miss) != Some(("maven:http://a".into(), 18)) {
+            wrong.push(format!(
+                "12 s after a 30 s window: {:?}, want 18",
+                left(&miss)
+            ));
+        }
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://b", Some(b"7")));
+        tokio::time::advance(Duration::from_secs(4)).await;
+        miss.record(&limits.limited("maven:http://c", Some(b"5")));
+        if left(&miss) != Some(("maven:http://b".into(), 3)) {
+            wrong.push(format!(
+                "7 s at t=0 and 5 s at t=4: {:?}, want b with 3",
+                left(&miss)
+            ));
+        }
+
+        let asked = UpstreamMiss::of(&limits.limited("docker:http://d", Some(b"40")));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let mut miss = UpstreamMiss::default();
+        miss.record_upstream(&asked);
+        if left(&miss) != Some(("docker:http://d".into(), 30)) {
+            wrong.push(format!("folded in 10 s later: {:?}, want 30", left(&miss)));
+        }
+        if left(&miss.for_listing()) != Some(("docker:http://d".into(), 30)) {
+            wrong.push(format!(
+                "for a listing: {:?}, want 30",
+                left(&miss.for_listing())
+            ));
+        }
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://e", Some(b"1")));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        if miss.status() != StatusCode::TOO_MANY_REQUESTS || left(&miss).map(|(_, s)| s) != Some(1)
+        {
+            wrong.push(format!(
+                "run out before the answer: {} {:?}",
+                miss.status(),
+                left(&miss)
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// #1191: an upstream that rate-limited NORA said nothing about the artifact: alone it is a
     /// 429, never 404, and an upstream asked under two names that answered 404 to one and 429
     /// to the other did not say "not found" either. A real 404 stays 404.
