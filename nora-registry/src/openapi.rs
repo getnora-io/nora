@@ -1666,6 +1666,47 @@ mod tests {
     use super::{ApiDoc, MintedTokenResponse};
     use utoipa::OpenApi;
 
+    /// #1348: what a token route answers to a body it cannot read is in the spec. Each route is
+    /// sent `{}` as JSON, with auth off and with auth on and no credentials; every status it
+    /// answers must be one the spec lists for that path and method (a client generated from the
+    /// spec handles only those).
+    #[tokio::test]
+    async fn a_token_route_answers_only_documented_codes() {
+        use crate::test_helpers::{
+            create_test_context, create_test_context_with_auth, send_with_headers,
+        };
+        use axum::http::Method;
+
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize openapi");
+        let mut wrong = Vec::new();
+        for (label, ctx) in [
+            ("auth off", create_test_context()),
+            (
+                "auth on",
+                create_test_context_with_auth(&[("admin", "secret")]),
+            ),
+        ] {
+            for path in ["/api/tokens", "/api/tokens/revoke", "/api/v1/admin/tokens"] {
+                let resp = send_with_headers(
+                    &ctx.app,
+                    Method::POST,
+                    path,
+                    vec![("Content-Type", "application/json")],
+                    "{}",
+                )
+                .await;
+                let code = resp.status().as_u16().to_string();
+                let documented = doc["paths"][path]["post"]["responses"].get(&code).is_some();
+                if !documented {
+                    wrong.push(format!(
+                        "{label}: POST {path} {{}} -> {code}, not in the spec"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Swagger UI comes from the files in `ui/static/swagger-ui/`, embedded in the binary,
     /// as `utoipa-swagger-ui` served them before: `/api-docs` redirects to the page, each
     /// file has its content type and its bytes, the spec is the document, and a name the
