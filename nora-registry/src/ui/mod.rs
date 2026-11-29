@@ -3158,3 +3158,33 @@ mod docker_tag_filter {
         assert!(html.contains("Tags (2 total)"), "{html}");
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tokens_without_auth_tests {
+    //! With authentication off there are no tokens to manage: the token pages answer as a disabled
+    //! feature does, and never an internal error that names a type.
+    use crate::test_helpers::{body_bytes, create_test_context, send};
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+
+    #[tokio::test]
+    async fn token_routes_answer_as_disabled_when_auth_is_off() {
+        let ctx = create_test_context();
+        for (method, path) in [
+            (Method::GET, "/ui/tokens"),
+            (Method::GET, "/api/ui/tokens/list"),
+            (Method::POST, "/api/ui/tokens/create"),
+            (Method::POST, "/api/ui/tokens/abc/revoke"),
+        ] {
+            let resp = send(&ctx.app, method.clone(), path, Body::empty()).await;
+            let status = resp.status();
+            let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+            assert!(
+                !body.contains("AuthenticatedRole") && !body.contains("Extension"),
+                "{method} {path}: {body}"
+            );
+        }
+    }
+}
