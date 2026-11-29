@@ -1126,7 +1126,8 @@ async fn docker_v2_dispatch(
                 Method::DELETE => {
                     cancel_upload(state, Path((name.to_string(), after.to_string()))).await
                 }
-                _ => method_not_allowed("PATCH, PUT, DELETE"),
+                Method::GET => upload_status(state, name, after).await,
+                _ => method_not_allowed("GET, PATCH, PUT, DELETE"),
             }
         };
     }
@@ -1920,6 +1921,73 @@ async fn patch_blob(
             (header::LOCATION, location),
             (header::RANGE, range),
             (HeaderName::from_static("docker-upload-uuid"), uuid),
+        ],
+    )
+        .into_response()
+}
+
+/// GET handler: how far an upload session got (OCI end-13, #1347). An active session answers
+/// 204 with its `Location` and the `Range` received so far, as a PATCH does; an unknown,
+/// expired or finished session, or one asked for under another repository, answers 404
+/// `BLOB_UPLOAD_UNKNOWN`, so an existing uuid is not told apart from a missing one. Neither
+/// answer may be cached: the next PATCH changes it. Reading does not extend the session. A
+/// session whose temp file is gone (a PATCH cancelled while it streamed, #1351) cannot go on
+/// and answers 404 too.
+async fn upload_status(State(state): State<AppState>, name: &str, uuid: &str) -> Response {
+    let no_store = (header::CACHE_CONTROL, "no-store");
+    let unknown = || {
+        (
+            StatusCode::NOT_FOUND,
+            [no_store],
+            Json(json!({
+                "errors": [{
+                    "code": "BLOB_UPLOAD_UNKNOWN",
+                    "message": "blob upload unknown to registry",
+                    "detail": { "uuid": uuid }
+                }]
+            })),
+        )
+            .into_response()
+    };
+    let c = canonicalize(name, &state.config.docker);
+    if let Some(r) = c.denied_response() {
+        return r;
+    }
+    if let Err(e) = validate_docker_name(&c.name) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    if let Err(e) = validate_upload_uuid(uuid) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
+    let (size, temp_path) = {
+        let sessions = state.upload_sessions.read();
+        match sessions.get(uuid) {
+            Some(s) if s.name == c.local && s.created_at.elapsed() < SESSION_TTL => {
+                (s.size, s.temp_path.clone())
+            }
+            _ => return unknown(),
+        }
+    }; // lock released before file I/O
+    if tokio::fs::metadata(&temp_path).await.is_err() {
+        return unknown();
+    }
+    let location = format!(
+        "/v2/{}/blobs/uploads/{}",
+        repository_of_local(&c.local),
+        uuid
+    );
+    // As a PATCH answers: bytes 0 to size-1 received, "0-0" for an empty session (as Distribution).
+    let range = format!("0-{}", size.saturating_sub(1));
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::LOCATION, location),
+            (header::RANGE, range),
+            (
+                HeaderName::from_static("docker-upload-uuid"),
+                uuid.to_string(),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
         ],
     )
         .into_response()
@@ -5810,6 +5878,150 @@ mod tests {
         let max = max_upload_sessions();
         assert!(max > 0);
         assert_eq!(max, DEFAULT_MAX_UPLOAD_SESSIONS);
+    }
+
+    /// #1347 (OCI end-13): a GET on an active upload session answers 204 with Location and
+    /// the Range received so far; an unknown or finished one, or one asked for under another
+    /// repository, answers 404 BLOB_UPLOAD_UNKNOWN (an existing uuid is not told apart); neither
+    /// answer may be cached.
+    #[tokio::test]
+    async fn an_upload_session_reports_how_far_it_got() {
+        use crate::test_helpers::{body_bytes, create_test_context, send};
+        use sha2::Digest;
+
+        let ctx = create_test_context();
+        let mut wrong = Vec::new();
+        let resp = send(
+            &ctx.app,
+            Method::POST,
+            "/v2/alpine/blobs/uploads/",
+            Body::empty(),
+        )
+        .await;
+        let location = resp.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let status = |resp: &Response| {
+            (
+                resp.status(),
+                resp.headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+                resp.headers()
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+            )
+        };
+
+        let got = status(&send(&ctx.app, Method::GET, &location, Body::empty()).await);
+        if got
+            != (
+                StatusCode::NO_CONTENT,
+                Some(location.clone()),
+                Some("0-0".into()),
+            )
+        {
+            wrong.push(format!("fresh session: {got:?}"));
+        }
+        let resp = send(&ctx.app, Method::PATCH, &location, Body::from("hello")).await;
+        if resp.status() != StatusCode::ACCEPTED {
+            wrong.push(format!("PATCH: {}", resp.status()));
+        }
+        let resp = send(&ctx.app, Method::GET, &location, Body::empty()).await;
+        if resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            != Some("no-store")
+        {
+            wrong.push("the status of a session may be cached".into());
+        }
+        let uuid = resp
+            .headers()
+            .get("docker-upload-uuid")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let got = status(&resp);
+        if got
+            != (
+                StatusCode::NO_CONTENT,
+                Some(location.clone()),
+                Some("0-4".into()),
+            )
+            || uuid.as_deref() != location.rsplit('/').next()
+        {
+            wrong.push(format!("after 5 bytes: {got:?} uuid {uuid:?}"));
+        }
+
+        let other = location.replace("/v2/alpine/", "/v2/other/");
+        let got = send(&ctx.app, Method::GET, &other, Body::empty())
+            .await
+            .status();
+        if got != StatusCode::NOT_FOUND {
+            wrong.push(format!("another repository's session: {got}"));
+        }
+        let unknown = "/v2/alpine/blobs/uploads/00000000-0000-4000-8000-000000000000";
+        let resp = send(&ctx.app, Method::GET, unknown, Body::empty()).await;
+        let code = resp.status();
+        if resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            != Some("no-store")
+        {
+            wrong.push("an unknown session's 404 may be cached".into());
+        }
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        if code != StatusCode::NOT_FOUND || !body.contains("BLOB_UPLOAD_UNKNOWN") {
+            wrong.push(format!("unknown session: {code} {body}"));
+        }
+
+        // A session whose temp file is gone (a PATCH cancelled mid-stream, #1351) cannot go on:
+        // it is unknown, not active.
+        let resp = send(
+            &ctx.app,
+            Method::POST,
+            "/v2/alpine/blobs/uploads/",
+            Body::empty(),
+        )
+        .await;
+        let lost = resp.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lost_uuid = lost.rsplit('/').next().unwrap().to_string();
+        let temp = ctx.state.upload_sessions.read()[&lost_uuid]
+            .temp_path
+            .clone();
+        std::fs::remove_file(&temp).unwrap();
+        let got = send(&ctx.app, Method::GET, &lost, Body::empty())
+            .await
+            .status();
+        if got != StatusCode::NOT_FOUND {
+            wrong.push(format!("a session without its temp file: {got}"));
+        }
+
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(b"hello")));
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("{location}?digest={digest}"),
+            Body::empty(),
+        )
+        .await;
+        if resp.status() != StatusCode::CREATED {
+            wrong.push(format!("PUT: {}", resp.status()));
+        }
+        let got = send(&ctx.app, Method::GET, &location, Body::empty())
+            .await
+            .status();
+        if got != StatusCode::NOT_FOUND {
+            wrong.push(format!("finished session: {got}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[tokio::test]
