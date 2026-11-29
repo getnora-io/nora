@@ -153,8 +153,7 @@ async fn download(
                             "raw",
                             &key,
                             &headers,
-                            len,
-                            pin,
+                            (len, pin),
                             content_type,
                             &extra,
                         )

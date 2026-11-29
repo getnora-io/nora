@@ -157,8 +157,7 @@ pub(crate) async fn verified_range_response(
     registry: &str,
     key: &str,
     headers: &HeaderMap,
-    size: u64,
-    pin: &str,
+    (size, pin): (u64, &str),
     content_type: &str,
     extra: &[(HeaderName, String)],
 ) -> Option<Response> {

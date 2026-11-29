@@ -370,6 +370,16 @@ pub fn reader_stream_body<R: VerifiedByteReader>(reader: R) -> axum::body::Body 
     axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(reader))
 }
 
+/// What a streamed pin mismatch does beside the log and the aborted body: the binary registers the
+/// count of its integrity-failure metric here (this crate has no metrics of its own). Set once.
+static ON_STREAMED_MISMATCH: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Register what a streamed pin mismatch also does (see [`ON_STREAMED_MISMATCH`]); a second call
+/// is ignored.
+pub fn on_streamed_mismatch(hook: fn()) {
+    let _ = ON_STREAMED_MISMATCH.set(hook);
+}
+
 /// Frame stream that hashes every frame and, when an integrity pin is
 /// present, withholds the FINAL frame until the digest has been checked at
 /// EOF — a mismatch aborts the body one frame short of completion, so a
@@ -424,6 +434,11 @@ impl futures::Stream for VerifyingStream {
                     if let Some((expected, hasher)) = self.hashing.take() {
                         let computed = hex::encode(hasher.finalize());
                         if computed != expected {
+                            // Counted by the binary as its buffered read counts it, so the operator
+                            // sees a streamed mismatch in the metric too (GHSA-x5jx §2).
+                            if let Some(hook) = ON_STREAMED_MISMATCH.get() {
+                                hook();
+                            }
                             tracing::error!(
                                 key = %self.key,
                                 expected = %expected,
