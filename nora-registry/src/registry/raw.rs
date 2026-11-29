@@ -142,17 +142,39 @@ async fn download(
                 if let Some(tag) = etag {
                     extra.push((header::ETAG, tag));
                 }
-                if let Some(response) = crate::registry::range::range_response_of(
-                    &state.storage,
-                    &[&key],
-                    &headers,
-                    len,
-                    pin.as_deref(),
-                    content_type,
-                    &extra,
-                )
-                .await
-                {
+                // A raw client checks no digest of its own, so a range of a pinned file is cut from
+                // bytes that passed the pin (GHSA-x5jx §2). A pinned file above the size limit is not
+                // read whole for a range: the range is ignored and the full response streams through
+                // the pin check below.
+                let ranged = match pin.as_deref() {
+                    Some(pin) if len <= state.config.raw.max_file_size => {
+                        crate::registry::range::verified_range_response(
+                            &state.storage,
+                            "raw",
+                            &key,
+                            &headers,
+                            len,
+                            pin,
+                            content_type,
+                            &extra,
+                        )
+                        .await
+                    }
+                    Some(_) => None,
+                    None => {
+                        crate::registry::range::range_response_of(
+                            &state.storage,
+                            &[&key],
+                            &headers,
+                            len,
+                            None,
+                            content_type,
+                            &extra,
+                        )
+                        .await
+                    }
+                };
+                if let Some(response) = ranged {
                     if response.status() == StatusCode::PARTIAL_CONTENT {
                         state.metrics.record_download("raw");
                     }
@@ -1778,7 +1800,14 @@ mod integration_tests {
             async fn put(&self, k: &str, d: &[u8], s: &str) -> SResult<()> {
                 self.0.put(k, d, s).await
             }
+            // The ranged read of a pinned raw file is a whole, checked read (GHSA-x5jx §2): the
+            // replacement lands just before it as it lands before a `get_range`.
             async fn get(&self, k: &str) -> SResult<(Bytes, Option<String>)> {
+                if self.1.swap(false, Ordering::SeqCst) {
+                    let next = self.2.lock().unwrap().clone();
+                    let sha = hex::encode(sha2::Sha256::digest(&next));
+                    self.0.put(k, &next, &sha).await?;
+                }
                 self.0.get(k).await
             }
             async fn pin(&self, k: &str) -> Option<String> {
