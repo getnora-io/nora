@@ -652,7 +652,21 @@ async fn download_file(
                 let project = normalized.clone();
                 let file_name = filename.clone();
                 let repo_index = Arc::clone(&state.repo_index);
+                let publish_locks = state.publish_locks.clone();
                 state.cache_writes.spawn("pypi", async move {
+                    // The cache is a second writer of the project's files. Under the lock an upload
+                    // of the same file holds, it reads again who owns the project: it writes nothing
+                    // into a hosted project, nothing over a stored file, and nothing when the
+                    // records cannot be read.
+                    let lock = crate::acquire_publish_lock(&publish_locks, &key_clone);
+                    let _guard = lock.lock().await;
+                    match own_records(&storage, &project).await {
+                        Some(records) if !records.hosted() => {}
+                        _ => return,
+                    }
+                    if storage.stat(&key_clone).await.is_some() {
+                        return;
+                    }
                     if storage.put(&key_clone, &data_clone).await.is_ok() {
                         let _ = storage
                             .put(&format!("{}.sha256", key_clone), hash.as_bytes())
@@ -815,6 +829,14 @@ async fn upload(
     let file_key = storage_key(&normalized, &filename);
     let lock = state.publish_lock(&file_key);
     let _guard = lock.lock().await;
+
+    // An upload makes the project NORA's own before its first file is stored, as an import does:
+    // from here on its index, its dates and its downloads come from its own files only, and no
+    // upstream is asked for the name. A claim that cannot be written stores nothing.
+    if let Err(e) = claim_imported_project(&state.storage, &normalized).await {
+        tracing::error!(error = %e, project = %normalized, "pypi: failed to claim an uploaded project");
+        return crate::registry::storage_unavailable("pypi", &own_prefix(&normalized));
+    }
 
     // Check immutability (same filename = already exists). In a hosted project a file NORA holds
     // without a record is not one of its files — an upstream served it before the import — and
