@@ -1121,7 +1121,7 @@ async fn docker_v2_dispatch(
                 Method::DELETE => {
                     cancel_upload(state, Path((name.to_string(), after.to_string()))).await
                 }
-                Method::GET => upload_status(state, name, after),
+                Method::GET => upload_status(state, name, after).await,
                 _ => method_not_allowed("GET, PATCH, PUT, DELETE"),
             }
         };
@@ -1925,8 +1925,10 @@ async fn patch_blob(
 /// 204 with its `Location` and the `Range` received so far, as a PATCH does; an unknown,
 /// expired or finished session, or one asked for under another repository, answers 404
 /// `BLOB_UPLOAD_UNKNOWN`, so an existing uuid is not told apart from a missing one. Neither
-/// answer may be cached: the next PATCH changes it. Reading does not extend the session.
-fn upload_status(State(state): State<AppState>, name: &str, uuid: &str) -> Response {
+/// answer may be cached: the next PATCH changes it. Reading does not extend the session. A
+/// session whose temp file is gone (a PATCH cancelled while it streamed, #1351) cannot go on
+/// and answers 404 too.
+async fn upload_status(State(state): State<AppState>, name: &str, uuid: &str) -> Response {
     let no_store = (header::CACHE_CONTROL, "no-store");
     let unknown = || {
         (
@@ -1952,13 +1954,18 @@ fn upload_status(State(state): State<AppState>, name: &str, uuid: &str) -> Respo
     if let Err(e) = validate_upload_uuid(uuid) {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
-    let size = {
+    let (size, temp_path) = {
         let sessions = state.upload_sessions.read();
         match sessions.get(uuid) {
-            Some(s) if s.name == c.local && s.created_at.elapsed() < SESSION_TTL => s.size,
+            Some(s) if s.name == c.local && s.created_at.elapsed() < SESSION_TTL => {
+                (s.size, s.temp_path.clone())
+            }
             _ => return unknown(),
         }
-    };
+    }; // lock released before file I/O
+    if tokio::fs::metadata(&temp_path).await.is_err() {
+        return unknown();
+    }
     let location = format!(
         "/v2/{}/blobs/uploads/{}",
         repository_of_local(&c.local),
