@@ -823,6 +823,12 @@ pub(crate) fn request_layers(router: Router<AppState>, state: &AppState) -> Rout
         // Outermost of these, so a panic in auth, a middleware or a handler answers 500
         // (counted by the metrics layer outside) and the panic message goes to the log only.
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
+        // Outside all of them, so it judges the final response — the handler's, auth's 401, a
+        // limiter's 429, a store's 503 or the panic guard's 500 — before it leaves (GHSA-x5jx §7).
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            shared_cache::shared_cache_policy,
+        ))
 }
 
 #[cfg(test)]
