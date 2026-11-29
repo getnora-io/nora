@@ -1004,8 +1004,8 @@ mod panic_strategy_tests {
     /// What can turn a feature on without `--features` is held to the forms listed here, and
     /// anything else fails: no package of the workspace has a build script (`build.rs`, or
     /// `package.build`), which could print `cargo:rustc-cfg=feature="…"`; no directory of the
-    /// repository has a Cargo config (`.cargo/`), whose `rustflags` or `[env]` would reach every
-    /// build run under it; the features are [`FEATURES`]; the manifests hold only the listed
+    /// repository has a Cargo config (`.cargo/config.toml`, or any file of `.cargo/` but the
+    /// `audit.toml` cargo audit reads), whose `rustflags` or `[env]` would reach every build run under it; the features are [`FEATURES`]; the manifests hold only the listed
     /// tables and profile keys.
     #[test]
     fn the_build_inputs_are_the_listed_ones() {
@@ -1035,8 +1035,17 @@ mod panic_strategy_tests {
         let mut dirs = Vec::new();
         repository_dirs(root, &mut dirs);
         assert!(dirs.contains(&root.join("nora-registry/src")));
+        // A `.cargo/` may hold only `audit.toml`, which cargo audit reads and no build does (RustSec
+        // ignores with their reasons); a `config.toml` or `config` there, or anything else, fails.
         for dir in dirs {
-            assert!(!dir.join(".cargo").exists(), "{}/.cargo", dir.display());
+            let cargo_dir = dir.join(".cargo");
+            if !cargo_dir.exists() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&cargo_dir).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert_eq!(name, "audit.toml", "{}/.cargo/{name:?}", dir.display());
+            }
         }
 
         let manifest = read(root.join("nora-registry/Cargo.toml"));
