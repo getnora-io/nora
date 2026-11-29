@@ -5547,6 +5547,62 @@ mod uploaded_project_owned_tests {
         );
     }
 
+    /// A proxy-cache write of another file that started before the upload writes nothing into the
+    /// project once it is hosted (the cache re-reads ownership under the lock).
+    #[tokio::test]
+    async fn a_cache_write_in_flight_writes_nothing_into_a_project_an_upload_claimed() {
+        let other = "corp_lib-0.9.0-py3-none-any.whl";
+        let upstream = MockServer::start().await;
+        let file_url = format!("{}/files/{other}", upstream.uri());
+        Mock::given(method("GET"))
+            .and(path("/corp-lib/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body><a href=\"{file_url}\">{other}</a></body></html>"
+            )))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/files/{other}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"upstream".to_vec())
+                    .set_delay(Duration::from_millis(800)),
+            )
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| cfg.pypi.proxy = Some(uri));
+
+        let app = ctx.app.clone();
+        let get = tokio::spawn(async move {
+            send_with_headers(
+                &app,
+                Method::GET,
+                &format!("/simple/corp-lib/{other}"),
+                vec![],
+                Vec::new(),
+            )
+            .await
+            .status()
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
+            StatusCode::OK
+        );
+        let _ = get.await.unwrap();
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+        assert!(
+            ctx.state
+                .storage
+                .stat(&format!("pypi/corp-lib/{other}"))
+                .await
+                .is_none(),
+            "the cache wrote an upstream file into a project the upload made hosted"
+        );
+    }
+
     /// A proxy-cache write that started before the upload must not land on the uploaded file.
     #[tokio::test]
     async fn a_cache_write_in_flight_does_not_replace_an_uploaded_file() {
