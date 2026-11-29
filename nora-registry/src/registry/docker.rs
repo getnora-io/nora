@@ -856,7 +856,12 @@ fn docker_miss_response(miss: &UpstreamMiss, missed: Missed<'_>) -> Response {
     };
     let response = miss.response("docker", &path);
     let status = response.status();
-    let (code, message, detail) = if let Some((_key, secs)) = miss.rate_limited() {
+    // The wait is read once, by `response`: the body says what its Retry-After says (#1339).
+    let limited = (status == StatusCode::TOO_MANY_REQUESTS)
+        .then(|| response.headers().get(header::RETRY_AFTER))
+        .flatten()
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let (code, message, detail) = if let Some(secs) = limited {
         (
             "TOOMANYREQUESTS",
             crate::registry::rate_limited_body(secs),
@@ -3434,6 +3439,18 @@ async fn tags_from_upstream(
         ..listing
     })
     .await;
+    // Both names asked one upstream: when its window grew between the two answers (a parallel
+    // request), the later end is the one that holds (#1339).
+    let grown = matches!(
+        (&own, &official),
+        (
+            Err(ProxyError::RateLimited { key: a, until: first, .. }),
+            Err(ProxyError::RateLimited { key: b, until: then, .. }),
+        ) if a == b && then > first
+    );
+    if grown {
+        return official;
+    }
     match (own, official) {
         (Err(e), _) if is_upstream_failure(&e) => Err(e),
         (_, Err(e)) if is_upstream_failure(&e) => Err(e),

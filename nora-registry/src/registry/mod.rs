@@ -213,10 +213,12 @@ pub(crate) enum ProxyError {
     /// for it, or asked for one and none is configured (#1196). Alive, not down.
     CredentialsRefused,
     /// The upstream answered 429, or is still inside the window of an earlier 429: alive, said
-    /// nothing about the artifact, and may be asked again in `retry_after` seconds (#1191).
+    /// nothing about the artifact, and may be asked again at `until`, `retry_after` seconds from
+    /// when the error was made (#1191). A miss answers from `until` (#1339).
     RateLimited {
         key: String,
         retry_after: u64,
+        until: tokio::time::Instant,
     },
 }
 
@@ -253,8 +255,9 @@ pub(crate) struct UpstreamMiss {
     refused: bool,
     /// The breaker key of the first upstream skipped for its open breaker.
     open: Option<String>,
-    /// The rate-limited upstream that may be asked again soonest: its key and seconds to wait.
-    limited: Option<(String, u64)>,
+    /// The rate-limited upstreams and the end of each one's window (the latest seen for a key);
+    /// the miss answers with the one that ends first, at the time it answers (#1339).
+    limited: Vec<(String, tokio::time::Instant)>,
 }
 
 impl UpstreamMiss {
@@ -277,14 +280,15 @@ impl UpstreamMiss {
             ProxyError::CircuitOpen(key) => {
                 self.open.get_or_insert_with(|| key.clone());
             }
-            ProxyError::RateLimited { key, retry_after } => self.limit(key, *retry_after),
+            ProxyError::RateLimited { key, until, .. } => self.limit(key, *until),
         }
     }
 
-    /// Keep the rate-limited upstream that may be asked again soonest.
-    fn limit(&mut self, key: &str, retry_after: u64) {
-        if self.limited.as_ref().is_none_or(|(_, s)| retry_after < *s) {
-            self.limited = Some((key.to_string(), retry_after));
+    /// Record the end of `key`'s window: for one upstream the latest (a window only grows).
+    fn limit(&mut self, key: &str, until: tokio::time::Instant) {
+        match self.limited.iter_mut().find(|(k, _)| k == key) {
+            Some((_, held)) => *held = (*held).max(until),
+            None => self.limited.push((key.to_string(), until)),
         }
     }
 
@@ -298,8 +302,8 @@ impl UpstreamMiss {
     /// under none of them, since a 4xx for one name says nothing about the other.
     pub(crate) fn record_upstream(&mut self, asked: &UpstreamMiss) {
         // A rate limit under one name is no "not found" for the other either (#1191).
-        if let Some((key, retry_after)) = &asked.limited {
-            self.limit(key, *retry_after);
+        for (key, until) in &asked.limited {
+            self.limit(key, *until);
         }
         if asked.failed || asked.refused || asked.open.is_some() {
             self.failed |= asked.failed;
@@ -307,7 +311,7 @@ impl UpstreamMiss {
             if self.open.is_none() {
                 self.open.clone_from(&asked.open);
             }
-        } else if asked.not_found && asked.limited.is_none() {
+        } else if asked.not_found && asked.limited.is_empty() {
             self.not_found = true;
         }
     }
@@ -315,7 +319,7 @@ impl UpstreamMiss {
     /// Whether an upstream failed to answer a listing, so the listing may be missing its tags.
     /// A 4xx is an answer (the upstream does not hold the name); a failure is not.
     pub(crate) fn listing_failed(&self) -> bool {
-        self.failed || self.refused || self.open.is_some() || self.limited.is_some()
+        self.failed || self.refused || self.open.is_some() || !self.limited.is_empty()
     }
 
     /// The same miss without its "not found" answers, for a listing that failed on one upstream
@@ -335,7 +339,7 @@ impl UpstreamMiss {
     /// upstream said "not found" or none was asked; otherwise 503 when one was skipped for its
     /// open breaker, 502 when every one failed or refused NORA's credentials.
     pub(crate) fn status(&self) -> StatusCode {
-        if self.limited.is_some() {
+        if !self.limited.is_empty() {
             StatusCode::TOO_MANY_REQUESTS
         } else if self.not_found {
             StatusCode::NOT_FOUND
@@ -355,14 +359,14 @@ impl UpstreamMiss {
         (self.failed || self.open.is_some())
             && !self.not_found
             && !self.refused
-            && self.limited.is_none()
+            && self.limited.is_empty()
     }
 
     /// Whether an upstream rate-limited NORA and every other one asked said "not found": none
     /// failed, was skipped for its open breaker or refused NORA's credentials (#1332). Such a
     /// miss is a rate limit alone, which no other kind of failure hides.
     pub(crate) fn only_rate_limited(&self) -> bool {
-        self.limited.is_some() && !self.failed && !self.refused && self.open.is_none()
+        !self.limited.is_empty() && !self.failed && !self.refused && self.open.is_none()
     }
 
     /// Whether every upstream asked said "not found", and none failed, was skipped for its open
@@ -373,7 +377,7 @@ impl UpstreamMiss {
             && !self.failed
             && !self.refused
             && self.open.is_none()
-            && self.limited.is_none()
+            && self.limited.is_empty()
     }
 
     /// The breaker key of the first upstream skipped for its open breaker, when that made the
@@ -389,12 +393,18 @@ impl UpstreamMiss {
         self.refused && self.status() == StatusCode::BAD_GATEWAY
     }
 
-    /// The rate-limited upstream that made the miss a 429, and the seconds to wait for it.
+    /// The rate-limited upstream that made the miss a 429, and the seconds left of its window
+    /// now: of several, the one whose window ends first (#1339). Read once per answer: two reads
+    /// across a second boundary differ.
     pub(crate) fn rate_limited(&self) -> Option<(&str, u64)> {
+        if self.status() != StatusCode::TOO_MANY_REQUESTS {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
         self.limited
-            .as_ref()
-            .filter(|_| self.status() == StatusCode::TOO_MANY_REQUESTS)
-            .map(|(key, secs)| (key.as_str(), *secs))
+            .iter()
+            .min_by_key(|(_, until)| *until)
+            .map(|(key, until)| (key.as_str(), crate::circuit_breaker::secs_left(*until, now)))
     }
 
     /// The response for the miss, logging a gateway failure for the operator.
@@ -1561,7 +1571,7 @@ mod tests {
     /// 404 only when an upstream said "not found"; 502 when upstreams were asked and every
     /// one failed; 404 with no upstream at all.
     /// #1335: a 429 or 503 a client gets never names the upstream; its address is the operator's.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_answer_to_a_client_names_no_upstream() {
         let key = "maven:https://mirror.internal.example/maven2";
         let body = |r: Response| async move {
@@ -1577,6 +1587,7 @@ mod tests {
         limited.record(&ProxyError::RateLimited {
             key: key.into(),
             retry_after: 7,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(7),
         });
         let r = limited.response("maven", "com/example/x.jar");
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1669,6 +1680,7 @@ mod tests {
         let limited = || ProxyError::RateLimited {
             key: "docker".into(),
             retry_after: 7,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(7),
         };
         for answers in [
             vec![down()],
@@ -1704,7 +1716,85 @@ mod tests {
         ProxyError::RateLimited {
             key: format!("docker:http://limited-{retry_after}"),
             retry_after,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(retry_after),
         }
+    }
+
+    /// #1339: the `Retry-After` of a rate-limited miss is what is left of the window when NORA
+    /// answers, not what the upstream said when it was asked: asking the other upstreams takes
+    /// time. Several upstreams: the one whose window ends first decides, by deadline, not by the
+    /// seconds each said. A miss folded in later (Docker's per-upstream misses) keeps its
+    /// deadline. A window that ran out before the answer is still a 429, with the 1 s minimum.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_miss_answers_what_is_left_of_its_window() {
+        use crate::circuit_breaker::RateLimits;
+        use std::time::Duration;
+        let limits = RateLimits::default();
+        let left = |miss: &UpstreamMiss| {
+            miss.rate_limited()
+                .map(|(key, secs)| (key.to_string(), secs))
+        };
+        let mut wrong = Vec::new();
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://a", Some(b"30")));
+        tokio::time::advance(Duration::from_secs(12)).await;
+        if left(&miss) != Some(("maven:http://a".into(), 18)) {
+            wrong.push(format!(
+                "12 s after a 30 s window: {:?}, want 18",
+                left(&miss)
+            ));
+        }
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://b", Some(b"7")));
+        tokio::time::advance(Duration::from_secs(4)).await;
+        miss.record(&limits.limited("maven:http://c", Some(b"5")));
+        if left(&miss) != Some(("maven:http://b".into(), 3)) {
+            wrong.push(format!(
+                "7 s at t=0 and 5 s at t=4: {:?}, want b with 3",
+                left(&miss)
+            ));
+        }
+
+        // One upstream twice in a miss, its window grown meanwhile: the other one now ends first.
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://f", Some(b"5")));
+        miss.record(&limits.limited("maven:http://g", Some(b"20")));
+        miss.record(&limits.limited("maven:http://f", Some(b"60")));
+        if left(&miss) != Some(("maven:http://g".into(), 20)) {
+            wrong.push(format!(
+                "a grown window and another: {:?}, want g with 20",
+                left(&miss)
+            ));
+        }
+
+        let asked = UpstreamMiss::of(&limits.limited("docker:http://d", Some(b"40")));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let mut miss = UpstreamMiss::default();
+        miss.record_upstream(&asked);
+        if left(&miss) != Some(("docker:http://d".into(), 30)) {
+            wrong.push(format!("folded in 10 s later: {:?}, want 30", left(&miss)));
+        }
+        if left(&miss.for_listing()) != Some(("docker:http://d".into(), 30)) {
+            wrong.push(format!(
+                "for a listing: {:?}, want 30",
+                left(&miss.for_listing())
+            ));
+        }
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://e", Some(b"1")));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        if miss.status() != StatusCode::TOO_MANY_REQUESTS || left(&miss).map(|(_, s)| s) != Some(1)
+        {
+            wrong.push(format!(
+                "run out before the answer: {} {:?}",
+                miss.status(),
+                left(&miss)
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// #1191: an upstream that rate-limited NORA said nothing about the artifact: alone it is a
@@ -1735,8 +1825,9 @@ mod tests {
     /// failure — as a 429 with the shortest wait among the limited upstreams, folded or not.
     /// Clients retry a 429 and not a 5xx (measured), and the limited upstream is the only one
     /// whose answer can change soon.
-    #[test]
-    fn a_rate_limit_decides_the_miss() {
+    // Paused time: the waits are deadlines from now, a slow runner must not shorten them (#1339).
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_decides_the_miss() {
         use axum::http::StatusCode;
         let asked = |answers: &[ProxyError]| {
             let mut m = UpstreamMiss::default();
