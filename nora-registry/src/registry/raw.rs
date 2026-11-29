@@ -2250,3 +2250,66 @@ mod integration_tests {
         assert!(ctx.state.storage.get("raw/releases/x.bin").await.is_err());
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod ranged_read_checks_pin_tests {
+    //! A raw client (curl, wget) has no digest of its own to check: a ranged read of a stored file
+    //! whose bytes fail their pin sends no byte of it.
+    use crate::test_helpers::{body_bytes, create_test_context, send, send_with_headers};
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+
+    #[tokio::test]
+    async fn a_ranged_read_of_a_file_that_fails_its_pin_sends_no_byte() {
+        let ctx = create_test_context();
+        let content = vec![b'a'; 300_000];
+        let put = send(
+            &ctx.app,
+            Method::PUT,
+            "/raw/team/big.bin",
+            Body::from(content.clone()),
+        )
+        .await;
+        assert!(put.status().is_success(), "upload: {}", put.status());
+
+        // Intact: a range is served from the stored bytes.
+        let ok = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/team/big.bin",
+            vec![("range", "bytes=0-7")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(ok).await[..], b"aaaaaaaa");
+
+        // Damaged outside the requested interval.
+        let file = std::path::Path::new(&ctx.state.config.storage.path).join("raw/team/big.bin");
+        let mut damaged = content.clone();
+        damaged[250_000] = b'X';
+        std::fs::write(&file, &damaged).unwrap();
+        for range in ["bytes=0-7", "bytes=8-", "bytes=-8"] {
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                "/raw/team/big.bin",
+                vec![("range", range)],
+                Vec::new(),
+            )
+            .await;
+            let status = resp.status();
+            let body = body_bytes(resp).await;
+            assert_ne!(
+                status,
+                StatusCode::PARTIAL_CONTENT,
+                "{range}: a damaged file is not served as a range"
+            );
+            assert!(
+                !body.windows(8).any(|w| w == b"aaaaaaaa"),
+                "{range}: no byte of the file is sent"
+            );
+        }
+    }
+}
