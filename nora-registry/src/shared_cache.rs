@@ -198,6 +198,24 @@ mod tests {
         assert!(cc.contains("max-age=60"), "{cc}");
     }
 
+    /// A response of an authenticated deployment that the auth middleware did not serve to an
+    /// anonymous reader is private even without credentials on the request (its 401, here).
+    #[tokio::test]
+    async fn a_closed_feed_marks_a_response_without_credentials_private() {
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "alicepass")], |_| {});
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/team/file.bin",
+            vec![],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let cc = cache_control(&resp).to_ascii_lowercase();
+        assert!(cc.contains("private"), "{cc}");
+    }
+
     /// An open feed: an anonymous read keeps its header; the same read with credentials or with a
     /// curation bypass token is `private`.
     #[tokio::test]
