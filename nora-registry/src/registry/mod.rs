@@ -890,12 +890,11 @@ pub(crate) async fn proxy_fetch_on_429(
 pub(crate) async fn proxy_fetch_text_with_retry(
     client: &reqwest::Client,
     url: &str,
-    timeout: Duration,
+    (timeout, retry): (Duration, Retry),
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
     cb: &CircuitBreakerRegistry,
     scope: impl Into<BreakerScope<'_>>,
-    retry: Retry,
 ) -> Result<String, ProxyError> {
     proxy_fetch_core_with(
         client,
@@ -4446,12 +4445,11 @@ mod retry_choice {
                     proxy_fetch_text_with_retry(
                         &client,
                         &url,
-                        timeout,
+                        (timeout, retry),
                         None,
                         None,
                         &cb,
                         RegistryType::Maven,
-                        retry,
                     )
                     .await
                 }

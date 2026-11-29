@@ -1239,12 +1239,11 @@ async fn fetch_upstream_texts(
         crate::registry::proxy_fetch_text_with_retry(
             &state.http_client,
             &url,
-            left,
+            (left, crate::registry::Retry::Never),
             up.auth().map(UpstreamAuth::Basic),
             Some(("Accept", accept)),
             &state.circuit_breaker,
             BreakerScope::upstream(RegistryType::PyPI, up.url()),
-            crate::registry::Retry::Never,
         )
         .await
     }))
