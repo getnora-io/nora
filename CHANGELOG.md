@@ -1,6 +1,20 @@
 # Changelog
 ## [Unreleased]
 
+## [1.4.10] - 2026-11-29
+
+### Added
+- `nuget.hosted_ids` (`NORA_NUGET_HOSTED_IDS`, patterns like `curation.internal_namespaces`) reserves NuGet package ids as NORA's own before anything of them is stored: no upstream is asked for such an id, by downloads, metadata, search or autocomplete, and a search host's package under it is not shown. Read at startup only. (#1210)
+- **Docker: `GET` on an upload session answers how far it got (#1347)** — the OCI Distribution endpoint for the status of a chunked upload answered `405`. An active session now answers `204` with its `Location`, the `Range` received so far and `Docker-Upload-UUID`; an unknown, expired or finished session, one asked for under another repository, or one whose temporary file is gone answers `404 BLOB_UPLOAD_UNKNOWN`. Neither answer may be cached.
+- A package `nora import` brings in is now stored under its own keys, `nuget/hosted/<id>/<version>/`, with its record beside its files, where the proxy never writes: a copy an upstream served under the same id and version before the import is never served in its place, and no file but the version's `.nupkg` and `.nuspec` is. Packages imported by an earlier NORA stay where they are and are served as before. After a rollback to an earlier NORA, a version imported with this one is not served (it is not served from the proxy's keys either). The exact id of a package NORA hosts is no longer sent to a search or autocomplete host, and a hosted download writes nothing under the proxy flat-container keys. (#1210)
+
+### Fixed
+- **`Retry-After` is what is left of the rate-limit window (#1339)** — when NORA answered `429` because an upstream rate-limited it, `Retry-After` was what the upstream said when it was asked: a later, shorter `429` shortened it while the upstream stayed closed longer, and with several upstreams the time spent asking the others was added to it. It is now what is left of the window when NORA answers, rounded up and at least 1 second, of the upstream whose window ends first; a Docker error body says what its header says.
+- The OpenAPI document lists the `422` that `POST /api/tokens/revoke` answers to a body it cannot read, and documents `POST /api/v1/admin/tokens`, the admin route that mints a token of any role, which was missing from it (#1348).
+
+### Security
+- **The release SBOM files are signed (#1344)** — the four SBOMs a release carries (`nora-<tag>.sbom.{amd64,arm64}.{spdx,cdx}.json`) were attached unsigned: `cosign sign-blob` covered the binaries only, so an SBOM replaced next to an authentic binary could not be told from the release's own. Each SBOM is now signed by the release workflow (keyless Sigstore) and its `.bundle` attached beside it; every signature, binaries' included, is verified against the release workflow's identity before the release is published, and the post-release gate verifies the SBOM signatures. Verify one with `cosign verify-blob --bundle nora-<tag>.sbom.amd64.cdx.json.bundle --certificate-identity https://github.com/getnora-io/nora/.github/workflows/release.yml@refs/tags/<tag> --certificate-oidc-issuer https://token.actions.githubusercontent.com nora-<tag>.sbom.amd64.cdx.json`.
+
 ## [1.4.9] - 2026-11-28
 
 ### Fixed
