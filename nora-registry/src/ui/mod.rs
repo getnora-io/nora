@@ -157,12 +157,16 @@ pub fn routes() -> Router<AppState> {
         .route("/ui/hf/{*name}", get(hf_detail))
         .route("/ui/gems/{name}", get(generic_registry_detail))
         .route("/ui/terraform/{name}", get(generic_registry_detail))
-        // Token management UI (protected by auth middleware)
-        .route("/ui/tokens", get(tokens_page))
-        // Token management API (HTMX endpoints)
-        .route("/api/ui/tokens/create", post(tokens_create))
-        .route("/api/ui/tokens/list", get(tokens_list))
-        .route("/api/ui/tokens/{file_id}/revoke", post(tokens_revoke))
+        // Token management UI and its HTMX API (protected by auth middleware): one router, so the
+        // one check below covers every token route.
+        .merge(
+            Router::new()
+                .route("/ui/tokens", get(tokens_page))
+                .route("/api/ui/tokens/create", post(tokens_create))
+                .route("/api/ui/tokens/list", get(tokens_list))
+                .route("/api/ui/tokens/{file_id}/revoke", post(tokens_revoke))
+                .route_layer(axum::middleware::from_fn(tokens_need_auth)),
+        )
         // Static assets (embedded)
         .route(
             "/ui/static/tailwind.css",
@@ -1020,6 +1024,19 @@ async fn ansible_browse(
 }
 
 // ==================== Token Management Handlers ====================
+
+/// With authentication off there are no tokens to manage (the auth middleware sets no role): the
+/// token routes answer as a disabled feature does — 404 — and not a 500 that names an internal type
+/// (GHSA-x5jx §5).
+async fn tokens_need_auth(
+    request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.extensions().get::<AuthenticatedRole>().is_none() {
+        return (StatusCode::NOT_FOUND, "authentication is disabled").into_response();
+    }
+    next.run(request).await
+}
 
 /// Token management page (GET /ui/tokens)
 async fn tokens_page(
