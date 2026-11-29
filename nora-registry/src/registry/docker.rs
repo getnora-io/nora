@@ -6456,6 +6456,125 @@ mod integration_tests {
         );
     }
 
+    /// Completing an upload under another repository leaves the session as it was: the
+    /// session's own repository still completes it (GHSA-x5jx §4). Until 1.4.11 the session was
+    /// taken out before the check, and its temp file deleted on the mismatch.
+    #[tokio::test]
+    async fn completing_an_upload_under_another_repository_leaves_the_session() {
+        let ctx = create_test_context();
+        let open = send(
+            &ctx.app,
+            Method::POST,
+            "/v2/team/app/blobs/uploads/",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(open.status(), StatusCode::ACCEPTED);
+        let location = open.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let uuid = location
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
+        let data = b"layer bytes".to_vec();
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data)));
+        let patch = send(
+            &ctx.app,
+            Method::PATCH,
+            &format!("/v2/team/app/blobs/uploads/{uuid}"),
+            Body::from(data.clone()),
+        )
+        .await;
+        assert_eq!(patch.status(), StatusCode::ACCEPTED);
+
+        let foreign = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v2/other/app/blobs/uploads/{uuid}?digest={digest}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            foreign.status(),
+            StatusCode::NOT_FOUND,
+            "another repository does not complete it"
+        );
+
+        let own = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v2/team/app/blobs/uploads/{uuid}?digest={digest}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            own.status(),
+            StatusCode::CREATED,
+            "the session's repository still completes it"
+        );
+    }
+
+    /// A digest algorithm the upload cannot verify is refused before the session is touched.
+    #[tokio::test]
+    async fn an_unsupported_digest_on_completion_leaves_the_session() {
+        let ctx = create_test_context();
+        let open = send(
+            &ctx.app,
+            Method::POST,
+            "/v2/team/app/blobs/uploads/",
+            Body::empty(),
+        )
+        .await;
+        let location = open.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let uuid = location
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
+        let data = b"layer bytes".to_vec();
+        let _ = send(
+            &ctx.app,
+            Method::PATCH,
+            &format!("/v2/team/app/blobs/uploads/{uuid}"),
+            Body::from(data.clone()),
+        )
+        .await;
+        let sha512 = format!("sha512:{}", "a".repeat(128));
+        let refused = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v2/team/app/blobs/uploads/{uuid}?digest={sha512}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data)));
+        let own = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v2/team/app/blobs/uploads/{uuid}?digest={digest}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            own.status(),
+            StatusCode::CREATED,
+            "the session survives a refused completion"
+        );
+    }
+
     #[tokio::test]
     async fn test_docker_v2_check() {
         let ctx = create_test_context();
