@@ -157,6 +157,23 @@ fn qualified_local(raw_name: &str) -> String {
 }
 
 /// The name a client addresses a stored repository by: `local` without [`QUALIFIED_ROOT`].
+/// Whether the namespace scope admits a write to `name`: both the name as written and the repository
+/// the write lands in (`repository_of_local` of its canonical `local`). A name and its alias are one
+/// repository (`docker.io/team/app` is stored as `team/app`), so a scope is not widened by spelling a
+/// name another way. Reads are never judged here.
+fn write_scope_allows(
+    authority: &NamespaceAuthority,
+    name: &str,
+    docker: &crate::config::DockerConfig,
+) -> bool {
+    if enforce_namespace_scope(authority, name).is_err() {
+        return false;
+    }
+    let canonical = canonicalize(name, docker);
+    let repository = repository_of_local(&canonical.local);
+    repository == name || enforce_namespace_scope(authority, repository).is_ok()
+}
+
 pub(crate) fn repository_of_local(local: &str) -> &str {
     local
         .strip_prefix(QUALIFIED_ROOT)
@@ -1066,7 +1083,7 @@ async fn docker_v2_dispatch(
         if validate_docker_name(name).is_err() {
             return (StatusCode::BAD_REQUEST, "Invalid image name").into_response();
         }
-        if is_write && enforce_namespace_scope(&authority, name).is_err() {
+        if is_write && !write_scope_allows(&authority, name, &state.0.config.docker) {
             return StatusCode::FORBIDDEN.into_response();
         }
         // Fast-reject oversized uploads before reading a byte: docker clients send
@@ -1140,7 +1157,7 @@ async fn docker_v2_dispatch(
         if validate_docker_name(name).is_err() {
             return (StatusCode::BAD_REQUEST, "Invalid image name").into_response();
         }
-        if is_write && enforce_namespace_scope(&authority, name).is_err() {
+        if is_write && !write_scope_allows(&authority, name, &state.0.config.docker) {
             return StatusCode::FORBIDDEN.into_response();
         }
         return match method {
@@ -1163,7 +1180,7 @@ async fn docker_v2_dispatch(
         if validate_docker_name(name).is_err() {
             return (StatusCode::BAD_REQUEST, "Invalid image name").into_response();
         }
-        if is_write && enforce_namespace_scope(&authority, name).is_err() {
+        if is_write && !write_scope_allows(&authority, name, &state.0.config.docker) {
             return StatusCode::FORBIDDEN.into_response();
         }
         return match method {
