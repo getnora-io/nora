@@ -5955,6 +5955,31 @@ mod tests {
             wrong.push(format!("unknown session: {code} {body}"));
         }
 
+        // A session whose temp file is gone (a PATCH cancelled mid-stream, #1351) cannot go on:
+        // it is unknown, not active.
+        let resp = send(
+            &ctx.app,
+            Method::POST,
+            "/v2/alpine/blobs/uploads/",
+            Body::empty(),
+        )
+        .await;
+        let lost = resp.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let lost_uuid = lost.rsplit('/').next().unwrap().to_string();
+        let temp = ctx.state.upload_sessions.read()[&lost_uuid]
+            .temp_path
+            .clone();
+        std::fs::remove_file(&temp).unwrap();
+        let got = send(&ctx.app, Method::GET, &lost, Body::empty())
+            .await
+            .status();
+        if got != StatusCode::NOT_FOUND {
+            wrong.push(format!("a session without its temp file: {got}"));
+        }
+
         let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(b"hello")));
         let resp = send(
             &ctx.app,
