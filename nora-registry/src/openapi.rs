@@ -155,6 +155,7 @@ use crate::AppState;
         crate::openapi::revoke_token,
         // Admin
         crate::openapi::admin_reindex,
+        crate::openapi::admin_create_token,
     ),
     components(
         schemas(
@@ -170,6 +171,7 @@ use crate::AppState;
             DockerCatalog,
             DockerTags,
             TokenRequest,
+            AdminTokenRequest,
             MintedTokenResponse,
             TokenListResponse,
             TokenListItem,
@@ -249,6 +251,19 @@ pub struct TokenRequest {
     pub ttl_days: u32,
     /// Optional description
     pub description: Option<String>,
+}
+
+/// Body of `POST /api/v1/admin/tokens` (#746): an admin mints a token for any subject.
+#[derive(Deserialize, ToSchema)]
+pub struct AdminTokenRequest {
+    /// Subject the token is minted for (a service or user identity; no password is checked)
+    pub username: String,
+    /// Token TTL in days (default: 30)
+    pub ttl_days: Option<u64>,
+    /// Optional description
+    pub description: Option<String>,
+    /// Role of the token: read (default), write or admin
+    pub role: Option<String>,
 }
 
 fn default_ttl() -> u32 {
@@ -1541,10 +1556,33 @@ pub async fn list_tokens() {}
         (status = 401, description = "Invalid credentials", body = ErrorResponse),
         (status = 404, description = "Token not found", body = ErrorResponse),
         (status = 415, description = "Unsupported Content-Type"),
+        (status = 422, description = "Invalid request body", body = ErrorResponse),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
 pub async fn revoke_token() {}
+
+/// Mint an API token of any role (admin only)
+///
+/// Requires an `Admin`-role token; a namespace-scoped identity is refused, since the minted
+/// token is not namespace-scoped (#746).
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/tokens",
+    tag = "admin",
+    request_body = AdminTokenRequest,
+    responses(
+        (status = 200, description = "Token created", body = MintedTokenResponse),
+        (status = 400, description = "Invalid role or ttl_days"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Not an admin, a namespace-scoped identity, or an expired credential"),
+        (status = 415, description = "Unsupported Content-Type"),
+        (status = 422, description = "Invalid request body", body = ErrorResponse),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time"),
+        (status = 503, description = "Token storage not configured")
+    )
+)]
+pub async fn admin_create_token() {}
 
 /// Trigger an in-memory index rebuild from storage (admin only)
 ///
@@ -1665,6 +1703,47 @@ pub fn routes() -> Router<AppState> {
 mod tests {
     use super::{ApiDoc, MintedTokenResponse};
     use utoipa::OpenApi;
+
+    /// #1348: what a token route answers to a body it cannot read is in the spec. Each route is
+    /// sent `{}` as JSON, with auth off and with auth on and no credentials; every status it
+    /// answers must be one the spec lists for that path and method (a client generated from the
+    /// spec handles only those).
+    #[tokio::test]
+    async fn a_token_route_answers_only_documented_codes() {
+        use crate::test_helpers::{
+            create_test_context, create_test_context_with_auth, send_with_headers,
+        };
+        use axum::http::Method;
+
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize openapi");
+        let mut wrong = Vec::new();
+        for (label, ctx) in [
+            ("auth off", create_test_context()),
+            (
+                "auth on",
+                create_test_context_with_auth(&[("admin", "secret")]),
+            ),
+        ] {
+            for path in ["/api/tokens", "/api/tokens/revoke", "/api/v1/admin/tokens"] {
+                let resp = send_with_headers(
+                    &ctx.app,
+                    Method::POST,
+                    path,
+                    vec![("Content-Type", "application/json")],
+                    "{}",
+                )
+                .await;
+                let code = resp.status().as_u16().to_string();
+                let documented = doc["paths"][path]["post"]["responses"].get(&code).is_some();
+                if !documented {
+                    wrong.push(format!(
+                        "{label}: POST {path} {{}} -> {code}, not in the spec"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     /// Swagger UI comes from the files in `ui/static/swagger-ui/`, embedded in the binary,
     /// as `utoipa-swagger-ui` served them before: `/api-docs` redirects to the page, each
