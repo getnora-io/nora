@@ -2101,13 +2101,8 @@ async fn upload_blob(
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
-    // Remove session from map under brief lock, then do file I/O outside
-    let session_opt = {
-        let mut sessions = state.upload_sessions.write();
-        sessions.remove(&uuid)
-    }; // lock released before file I/O
-
-    // Only sha256 digests are supported for verification
+    // Only sha256 digests are supported for verification: refused before the session is touched,
+    // so a completion the upload cannot verify does not cost it its progress.
     if !digest.starts_with("sha256:") {
         return (
             StatusCode::BAD_REQUEST,
@@ -2115,6 +2110,29 @@ async fn upload_blob(
         )
             .into_response();
     }
+
+    // Take the session out only for its own repository, under the one lock, as a cancel does: a
+    // completion under another repository leaves the session and its temp file as they were
+    // (GHSA-x5jx §4). `map` yields an owned bool so no borrow of `sessions` outlives the match.
+    let session_opt = {
+        let mut sessions = state.upload_sessions.write();
+        match sessions.get(&uuid).map(|s| s.name == local) {
+            None => None,
+            Some(false) => {
+                tracing::warn!(
+                    request_name = %local,
+                    uuid = %uuid,
+                    "SECURITY: upload completion name mismatch — possible session fixation"
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Session does not belong to this repository",
+                )
+                    .into_response();
+            }
+            Some(true) => sessions.remove(&uuid),
+        }
+    }; // lock released before file I/O
 
     let cap = effective_upload_cap(state.config.server.body_limit_mb);
 
@@ -6502,8 +6520,8 @@ mod integration_tests {
         .await;
         assert_eq!(
             foreign.status(),
-            StatusCode::NOT_FOUND,
-            "another repository does not complete it"
+            StatusCode::BAD_REQUEST,
+            "another repository does not complete it (as a cancel answers)"
         );
 
         let own = send(
