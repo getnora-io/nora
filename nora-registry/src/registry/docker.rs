@@ -6378,6 +6378,67 @@ mod integration_tests {
         assert_ne!(resp.status(), StatusCode::FORBIDDEN);
     }
 
+    /// A write is allowed only when the scope admits both the name as written and the repository the
+    /// write lands in: an alias (`docker.io/<repo>`) stored under `<repo>` was judged on the URL name
+    /// alone, so a scope admitting `docker.io/**` let a push land in `prod/app`, which it refuses.
+    #[tokio::test]
+    async fn a_write_is_judged_on_the_name_and_on_the_repository_it_lands_in() {
+        use crate::auth::NamespaceAuthority;
+        use crate::config::ScopeEnforcement;
+        use axum::extract::{Path, State};
+        use axum::http::Uri;
+        use axum::Extension;
+
+        let ctx = create_test_context();
+        let dispatch = |scope: &str, method: Method, rest: &str| {
+            let state = ctx.state.clone();
+            let scoped = NamespaceAuthority::from_oidc_scope(
+                "ci",
+                &[scope.to_string()],
+                ScopeEnforcement::Enforce,
+            );
+            let rest = rest.to_string();
+            async move {
+                super::docker_v2_dispatch(
+                    State(state),
+                    method,
+                    Path(rest.clone()),
+                    Extension(scoped),
+                    format!("/v2/{rest}").parse::<Uri>().unwrap(),
+                    axum::http::HeaderMap::new(),
+                    Body::empty(),
+                )
+                .await
+                .status()
+            }
+        };
+
+        // The alias lands in `prod/app`, which `docker.io/**` does not admit.
+        for (method, rest) in [
+            (Method::POST, "docker.io/prod/app/blobs/uploads/"),
+            (Method::PUT, "docker.io/prod/app/manifests/v1"),
+            (Method::DELETE, "docker.io/prod/app/manifests/v1"),
+            (Method::DELETE, "docker.io/prod/app/blobs/sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+        ] {
+            assert_eq!(
+                dispatch("docker.io/**", method.clone(), rest).await,
+                StatusCode::FORBIDDEN,
+                "{method} {rest} under docker.io/** lands in prod/app"
+            );
+        }
+        // The repository's own scope admits the canonical name ...
+        assert_ne!(
+            dispatch("prod/**", Method::POST, "prod/app/blobs/uploads/").await,
+            StatusCode::FORBIDDEN
+        );
+        // ... and both checks hold for the alias, so it is refused where the name as written falls
+        // outside the scope.
+        assert_eq!(
+            dispatch("prod/**", Method::POST, "docker.io/prod/app/blobs/uploads/").await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn test_docker_v2_check() {
         let ctx = create_test_context();
