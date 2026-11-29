@@ -2289,6 +2289,42 @@ mod ranged_read_checks_pin_tests {
     use axum::body::Body;
     use axum::http::{Method, StatusCode};
 
+    /// A full read that streams a file whose bytes fail their pin is counted as an integrity
+    /// failure, as a buffered read is: the operator sees it in the metric, not in the log only.
+    #[tokio::test]
+    async fn a_streamed_read_that_fails_its_pin_is_counted() {
+        let ctx = create_test_context();
+        let content = vec![b'a'; 300_000];
+        let put = send(
+            &ctx.app,
+            Method::PUT,
+            "/raw/team/counted.bin",
+            Body::from(content.clone()),
+        )
+        .await;
+        assert!(put.status().is_success());
+        let file =
+            std::path::Path::new(&ctx.state.config.storage.path).join("raw/team/counted.bin");
+        let mut damaged = content;
+        damaged[10] = b'X';
+        std::fs::write(&file, &damaged).unwrap();
+        let counter =
+            crate::metrics::STORAGE_OPERATIONS.with_label_values(&["get", "integrity_fail"]);
+        let before = counter.get();
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/raw/team/counted.bin",
+            Body::empty(),
+        )
+        .await;
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+        assert!(
+            counter.get() > before,
+            "the streamed pin mismatch is counted"
+        );
+    }
+
     #[tokio::test]
     async fn a_ranged_read_of_a_file_that_fails_its_pin_sends_no_byte() {
         let ctx = create_test_context();
