@@ -533,7 +533,7 @@ async fn download(
     // Read the cached artifact eagerly — kept for the freshness check and the stale-on-error fallback.
     let (cached, read_failure) = crate::registry::cached_read(state.storage.get(&key).await);
     // A stored copy whose bytes fail their pin is not a cache miss: it is answered fail-closed, no
-    // upstream is asked and the copy is not replaced by upstream bytes (GHSA-x5jx §1).
+    // upstream is asked and the copy is not replaced by upstream bytes (GHSA-x5jx-6r5j-hjj9).
     if let Some(e @ crate::storage::StorageError::IntegrityViolation) = &read_failure {
         return crate::registry::local_copy_unreadable("maven", &key, e);
     }

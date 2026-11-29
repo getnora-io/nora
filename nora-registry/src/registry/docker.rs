@@ -2113,7 +2113,7 @@ async fn upload_blob(
 
     // Take the session out only for its own repository, under the one lock, as a cancel does: a
     // completion under another repository leaves the session and its temp file as they were
-    // (GHSA-x5jx §4). `map` yields an owned bool so no borrow of `sessions` outlives the match.
+    // (GHSA-x5jx-6r5j-hjj9). `map` yields an owned bool so no borrow of `sessions` outlives the match.
     let session_opt = {
         let mut sessions = state.upload_sessions.write();
         match sessions.get(&uuid).map(|s| s.name == local) {
@@ -6475,7 +6475,7 @@ mod integration_tests {
     }
 
     /// Completing an upload under another repository leaves the session as it was: the
-    /// session's own repository still completes it (GHSA-x5jx §4). Until 1.4.11 the session was
+    /// session's own repository still completes it (GHSA-x5jx-6r5j-hjj9). Until 1.4.11 the session was
     /// taken out before the check, and its temp file deleted on the mismatch.
     #[tokio::test]
     async fn completing_an_upload_under_another_repository_leaves_the_session() {

@@ -286,7 +286,7 @@ pub struct Storage {
 }
 
 /// Counts a streamed pin mismatch in the integrity-failure metric, as a buffered read counts it
-/// (registered with the verifying stream on the first storage built; GHSA-x5jx §2).
+/// (registered with the verifying stream on the first storage built; GHSA-x5jx-6r5j-hjj9).
 fn count_streamed_mismatch() {
     STORAGE_OPERATIONS
         .with_label_values(&["get", "integrity_fail"])

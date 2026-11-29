@@ -435,7 +435,7 @@ impl futures::Stream for VerifyingStream {
                         let computed = hex::encode(hasher.finalize());
                         if computed != expected {
                             // Counted by the binary as its buffered read counts it, so the operator
-                            // sees a streamed mismatch in the metric too (GHSA-x5jx §2).
+                            // sees a streamed mismatch in the metric too (GHSA-x5jx-6r5j-hjj9).
                             if let Some(hook) = ON_STREAMED_MISMATCH.get() {
                                 hook();
                             }

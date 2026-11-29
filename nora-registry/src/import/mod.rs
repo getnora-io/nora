@@ -2044,7 +2044,7 @@ mod integration_tests {
     /// An upload makes a project NORA's own, as an import does: its index lists the upload only,
     /// a file it does not hold is not fetched from the upstream, and the upstream is not asked for
     /// the name. (Until 1.4.11 the upload was merged with the upstream's files of the same name, so
-    /// a higher version upstream was installed in place of the operator's — GHSA-x5jx §6.)
+    /// a higher version upstream was installed in place of the operator's — GHSA-x5jx-6r5j-hjj9.)
     #[tokio::test]
     async fn an_upload_makes_a_project_own_as_an_import_does() {
         use crate::test_helpers::{create_test_context_with_config, send};

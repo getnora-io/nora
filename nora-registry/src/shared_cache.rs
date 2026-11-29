@@ -1,4 +1,4 @@
-//! What a shared cache may keep (GHSA-x5jx §7).
+//! What a shared cache may keep (GHSA-x5jx-6r5j-hjj9).
 //!
 //! A response that depended on anything but its URL — the caller's credentials, a curation bypass
 //! token, or access a feed grants only with credentials — must not be kept by a shared cache in

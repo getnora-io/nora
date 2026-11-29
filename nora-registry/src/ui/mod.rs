@@ -1027,7 +1027,7 @@ async fn ansible_browse(
 
 /// With authentication off there are no tokens to manage (the auth middleware sets no role): the
 /// token routes answer as a disabled feature does — 404 — and not a 500 that names an internal type
-/// (GHSA-x5jx §5).
+/// (GHSA-x5jx-6r5j-hjj9).
 async fn tokens_need_auth(
     request: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
