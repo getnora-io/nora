@@ -1870,11 +1870,11 @@ async fn fetch_metadata(
     proxy_fetch_text_with_retry(
         &state.http_client,
         url,
-        timeout,
+        (timeout, Retry::unless_fallback(fallback)),
         expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
+        None,
         &state.circuit_breaker,
         RegistryType::Terraform,
-        Retry::unless_fallback(fallback),
     )
     .await
 }

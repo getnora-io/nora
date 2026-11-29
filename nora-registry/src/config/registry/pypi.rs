@@ -22,6 +22,15 @@ pub struct PypiConfig {
     pub proxies: Vec<PypiProxyEntry>,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
+    /// How long a request NORA can answer from its own files waits for the upstreams, in seconds
+    /// (#1356): a cached index or a cached download answers within this (capped by
+    /// `proxy_timeout`) however the upstreams behave. Below the 15 s of pip and the 30 s of uv.
+    #[serde(default = "default_cached_index_wait")]
+    pub cached_index_wait: u64,
+}
+
+fn default_cached_index_wait() -> u64 {
+    10
 }
 
 /// PyPI upstream proxy configuration (mirrors `MavenProxyEntry`).
@@ -78,6 +87,7 @@ impl Default for PypiConfig {
             proxy_auth: None,
             proxies: Vec::new(),
             proxy_timeout: 30,
+            cached_index_wait: default_cached_index_wait(),
         }
     }
 }
@@ -141,6 +151,13 @@ impl PypiConfig {
         }
         if let Ok(val) = env::var("NORA_PYPI_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_PYPI_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
+        }
+        if let Ok(val) = env::var("NORA_PYPI_CACHED_INDEX_WAIT") {
+            super::super::parse_env_warn(
+                "NORA_PYPI_CACHED_INDEX_WAIT",
+                &val,
+                &mut self.cached_index_wait,
+            );
         }
     }
 }

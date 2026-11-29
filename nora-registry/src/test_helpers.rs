@@ -232,6 +232,7 @@ fn build_context_full(
             proxy_auth: None,
             proxies: Vec::new(),
             proxy_timeout: 5,
+            cached_index_wait: 10,
         },
         go: GoConfig {
             enabled: true,

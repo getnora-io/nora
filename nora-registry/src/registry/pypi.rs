@@ -33,6 +33,7 @@ use sha2::Digest;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 /// PEP 691 JSON content type
 const PEP691_JSON: &str = "application/vnd.pypi.simple.v1+json";
@@ -157,16 +158,6 @@ async fn package_versions(
     };
     let hosted = records.hosted();
 
-    // #896: for JSON (Renovate) clients, ensure upstream PEP 700 upload-times are cached
-    // so the index can surface them. No-op if already cached / internal / no upstream.
-    // The map is read ONCE here and threaded through to [`pep700_meta`] — re-reading
-    // `dates.json` per response was a second round-trip on the hot path (#969).
-    let dates = if wants_json(&headers) && !hosted {
-        ensure_pypi_dates_cached(&state, &normalized).await
-    } else {
-        serde_json::Map::new()
-    };
-
     // Collect local files with their hashes and sizes. `list_with_meta` carries the
     // size from the listing itself; a per-key `stat()` is a HEAD per file on S3 and
     // must never appear on this path (#738, regressed on the JSON index by #969).
@@ -252,6 +243,22 @@ async fn package_versions(
         state.cache_writes.spawn("pypi", task);
     }
 
+    // With files of its own to answer with, the index answers within `cached_wait` however
+    // the upstreams behave (#1356): the dates and the index share one deadline, every upstream is
+    // asked at once and once. Without them it waits for the upstreams as before.
+    let budget =
+        (!local_files.is_empty()).then(|| Instant::now() + cached_wait(&state.config.pypi));
+
+    // #896: for JSON (Renovate) clients, ensure upstream PEP 700 upload-times are cached
+    // so the index can surface them. No-op if already cached / internal / no upstream.
+    // The map is read ONCE here and threaded through to [`pep700_meta`] — re-reading
+    // `dates.json` per response was a second round-trip on the hot path (#969).
+    let dates = if wants_json(&headers) && !hosted {
+        ensure_pypi_dates_cached(&state, &normalized, budget).await
+    } else {
+        serde_json::Map::new()
+    };
+
     // When proxy is configured, fetch upstream index and merge with local files.
     // This fixes the case where a cp314 wheel is cached but pip 3.10 needs to
     // see the full upstream file list to find a compatible cp310 wheel.
@@ -263,19 +270,9 @@ async fn package_versions(
     let mut miss = UpstreamMiss::default();
     if !is_internal && !hosted && !upstreams.is_empty() {
         let mut upstream_files: Vec<FileEntry> = Vec::new();
-        for up in &upstreams {
-            let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
-            match proxy_fetch_text(
-                &state.http_client,
-                &url,
-                Duration::from_secs(state.config.pypi.proxy_timeout),
-                up.auth().map(UpstreamAuth::Basic),
-                Some(("Accept", "text/html")),
-                &state.circuit_breaker,
-                BreakerScope::upstream(RegistryType::PyPI, up.url()),
-            )
-            .await
-            {
+        let texts = fetch_upstream_texts(&state, &normalized, "text/html", budget).await;
+        for (up, text) in upstreams.iter().zip(texts) {
+            match text {
                 Ok(html) => {
                     miss.answered();
                     upstream_files.extend(parse_upstream_files(&html));
@@ -1087,14 +1084,19 @@ async fn pypi_publish_date(
     let dates_key = format!("pypi/{}/dates.json", normalized);
     let dates = match state.storage.get(&dates_key).await {
         Ok(data) => serde_json::from_slice(&data).unwrap_or_default(),
-        Err(_) if trust => ensure_pypi_dates_cached(state, normalized).await,
+        // A cached file waits no longer than `cached_wait` for its date (#1356).
+        Err(_) if trust => {
+            let cached = state.storage.stat(artifact_key).await.is_some();
+            let budget = cached.then(|| Instant::now() + cached_wait(&state.config.pypi));
+            ensure_pypi_dates_cached(state, normalized, budget).await
+        }
         // Without trusted dates the listing is asked for only when a release-age rule reads
         // the date: otherwise nothing uses it, and the download asks the upstream nothing more.
         Err(_)
             if crate::registry::release_date_read(state, RegistryType::PyPI)
                 && state.storage.stat(artifact_key).await.is_none() =>
         {
-            ensure_pypi_dates_cached(state, normalized).await
+            ensure_pypi_dates_cached(state, normalized, None).await
         }
         Err(_) => return None,
     };
@@ -1121,6 +1123,7 @@ async fn pypi_publish_date(
 async fn ensure_pypi_dates_cached(
     state: &AppState,
     normalized: &str,
+    budget: Option<Instant>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let key = format!("pypi/{}/dates.json", normalized);
     if let Ok(data) = state.storage.get(&key).await {
@@ -1140,19 +1143,12 @@ async fn ensure_pypi_dates_cached(
     }
     let mut map = serde_json::Map::new();
     let mut upstream_answered = false;
-    for up in &state.config.pypi.upstreams() {
-        let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
-        let Ok(text) = proxy_fetch_text(
-            &state.http_client,
-            &url,
-            Duration::from_secs(state.config.pypi.proxy_timeout),
-            up.auth().map(UpstreamAuth::Basic),
-            Some(("Accept", PEP691_JSON)),
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::PyPI, up.url()),
-        )
-        .await
-        else {
+    // Within a budget a map is written only when every upstream it consulted answered: one that
+    // did not answer in time may hold the dates, and a map without them would be kept for good.
+    let mut every_answered = true;
+    for text in fetch_upstream_texts(state, normalized, PEP691_JSON, budget).await {
+        let Ok(text) = text else {
+            every_answered = false;
             continue;
         };
         upstream_answered = true;
@@ -1189,7 +1185,8 @@ async fn ensure_pypi_dates_cached(
     }
     // A map without dates is still worth persisting once an upstream has actually
     // answered: it spares every later request the full upstream JSON download (#969).
-    if !map.is_empty() || upstream_answered {
+    let complete = budget.is_none() || every_answered;
+    if complete && (!map.is_empty() || upstream_answered) {
         // Serialize from a reference — the map is returned to the caller and can hold
         // tens of thousands of entries for a large project, so do not clone it.
         if let Ok(bytes) = serde_json::to_vec(&map) {
@@ -1197,6 +1194,65 @@ async fn ensure_pypi_dates_cached(
         }
     }
     map
+}
+
+/// How long a request NORA can answer from its own files waits for the upstreams:
+/// `cached_index_wait`, never longer than `proxy_timeout` (#1356).
+fn cached_wait(pypi: &crate::config::PypiConfig) -> Duration {
+    Duration::from_secs(pypi.cached_index_wait.min(pypi.proxy_timeout))
+}
+
+/// The text each configured upstream answers for project `normalized`, in the order of the
+/// upstreams. Without a budget the upstreams are asked one after another, each with its timeout and
+/// its retry, as before. With one (the request has files of its own to answer with, #1356) they are
+/// asked at once, each once and no longer than what is left of the budget: a silent upstream costs
+/// the request at most the budget, and one that answers is not held back by it.
+async fn fetch_upstream_texts(
+    state: &AppState,
+    normalized: &str,
+    accept: &str,
+    budget: Option<Instant>,
+) -> Vec<Result<String, crate::registry::ProxyError>> {
+    let upstreams = state.config.pypi.upstreams();
+    let Some(deadline) = budget else {
+        let mut texts = Vec::with_capacity(upstreams.len());
+        for up in &upstreams {
+            let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
+            texts.push(
+                proxy_fetch_text(
+                    &state.http_client,
+                    &url,
+                    Duration::from_secs(state.config.pypi.proxy_timeout),
+                    up.auth().map(UpstreamAuth::Basic),
+                    Some(("Accept", accept)),
+                    &state.circuit_breaker,
+                    BreakerScope::upstream(RegistryType::PyPI, up.url()),
+                )
+                .await,
+            );
+        }
+        return texts;
+    };
+    futures::future::join_all(upstreams.iter().map(|up| async move {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(crate::registry::ProxyError::Network(
+                "no time left of the request's budget".to_string(),
+            ));
+        }
+        let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
+        crate::registry::proxy_fetch_text_with_retry(
+            &state.http_client,
+            &url,
+            (left, crate::registry::Retry::Never),
+            up.auth().map(UpstreamAuth::Basic),
+            Some(("Accept", accept)),
+            &state.circuit_breaker,
+            BreakerScope::upstream(RegistryType::PyPI, up.url()),
+        )
+        .await
+    }))
+    .await
 }
 
 /// Normalize package name according to PEP 503 — the one normalization curation also uses
@@ -5223,5 +5279,159 @@ Content-Type: application/octet-stream\r\n\r\nx\r\n--{b}--\r\n"
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK, "legitimate upload refused");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cached_index_one_timeout_tests {
+    //! #1356: with files of its own to answer with, `/simple/<name>/` and the download of a cached
+    //! file answer within one proxy_timeout however the upstreams behave; uv gives up after 30 s.
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send_with_headers};
+    use axum::http::{Method, StatusCode};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CACHED: &str = "six-1.16.0-py2.py3-none-any.whl";
+
+    async fn silent() -> MockServer {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&s)
+            .await;
+        s
+    }
+
+    async fn cache_proxied(ctx: &crate::test_helpers::TestContext) {
+        ctx.state
+            .storage
+            .put(&format!("pypi/six/{CACHED}"), b"wheel")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cached_index_answers_within_one_timeout_when_the_upstream_is_silent() {
+        let up = silent().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxy = Some(uri);
+            cfg.pypi.proxy_timeout = 2;
+        });
+        cache_proxied(&ctx).await;
+        for accept in ["text/html", "application/vnd.pypi.simple.v1+json"] {
+            let start = Instant::now();
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                "/simple/six/",
+                vec![("accept", accept)],
+                Vec::new(),
+            )
+            .await;
+            let took = start.elapsed();
+            assert_eq!(resp.status(), StatusCode::OK, "{accept}");
+            let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+            assert!(body.contains(CACHED), "{accept}: {body}");
+            assert!(
+                took < Duration::from_secs(3),
+                "{accept}: answered after {took:?}"
+            );
+        }
+    }
+
+    /// `cached_index_wait` bounds the wait, not `proxy_timeout`: the default 30 s timeout equals
+    /// uv's own, so waiting for it would still fail the client.
+    #[tokio::test]
+    async fn the_cached_wait_bounds_the_answer_below_proxy_timeout() {
+        let up = silent().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxy = Some(uri);
+            cfg.pypi.proxy_timeout = 30;
+            cfg.pypi.cached_index_wait = 1;
+        });
+        cache_proxied(&ctx).await;
+        let start = Instant::now();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/simple/six/",
+            vec![("accept", "text/html")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "answered after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_cached_wait_defaults_to_ten_seconds() {
+        assert_eq!(crate::config::PypiConfig::default().cached_index_wait, 10);
+    }
+
+    #[tokio::test]
+    async fn a_silent_mirror_does_not_hold_back_one_that_answers() {
+        let a = silent().await;
+        let b = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/six/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<html><body><a href=\"https://b.invalid/six-1.17.0-py2.py3-none-any.whl\">six-1.17.0-py2.py3-none-any.whl</a></body></html>",
+            ))
+            .mount(&b)
+            .await;
+        let (ua, ub) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxies = serde_json::from_value(serde_json::json!([ua, ub])).unwrap();
+            cfg.pypi.proxy_timeout = 2;
+        });
+        cache_proxied(&ctx).await;
+        let start = Instant::now();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/simple/six/",
+            vec![("accept", "text/html")],
+            Vec::new(),
+        )
+        .await;
+        let took = start.elapsed();
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(
+            body.contains("six-1.17.0-py2.py3-none-any.whl"),
+            "the answering mirror is merged: {body}"
+        );
+        assert!(took < Duration::from_secs(3), "answered after {took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cached_file_with_trusted_dates_downloads_within_one_timeout() {
+        let up = silent().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxy = Some(uri);
+            cfg.pypi.proxy_timeout = 2;
+            cfg.server.trust_upstream_dates = true;
+        });
+        cache_proxied(&ctx).await;
+        let start = Instant::now();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            &format!("/simple/six/{CACHED}"),
+            vec![],
+            Vec::new(),
+        )
+        .await;
+        let took = start.elapsed();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(took < Duration::from_secs(3), "downloaded after {took:?}");
     }
 }
