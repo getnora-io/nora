@@ -1872,6 +1872,7 @@ async fn fetch_metadata(
         url,
         timeout,
         expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
+        None,
         &state.circuit_breaker,
         RegistryType::Terraform,
         Retry::unless_fallback(fallback),
