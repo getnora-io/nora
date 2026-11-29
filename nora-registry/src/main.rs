@@ -70,6 +70,7 @@ mod request_id;
 mod retention;
 mod secrets;
 mod server_conn;
+mod shared_cache;
 mod signing;
 mod storage;
 mod store_answer;
