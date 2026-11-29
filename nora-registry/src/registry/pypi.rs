@@ -5488,6 +5488,19 @@ mod uploaded_project_owned_tests {
         .status()
     }
 
+    /// Wait until the upstream has been asked for `file`: the download has then decided the file
+    /// is proxied and waits for its bytes (no timing guess).
+    async fn file_asked(upstream: &MockServer, file: &str) {
+        for _ in 0..200 {
+            let asked = upstream.received_requests().await.unwrap_or_default();
+            if asked.iter().any(|r| r.url.path().ends_with(file)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the download never asked the upstream for {file}");
+    }
+
     async fn name_requests(upstream: &MockServer) -> usize {
         upstream
             .received_requests()
@@ -5585,7 +5598,7 @@ mod uploaded_project_owned_tests {
             .await
             .status()
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        file_asked(&upstream, other).await;
         assert_eq!(
             upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
             StatusCode::OK
@@ -5640,7 +5653,7 @@ mod uploaded_project_owned_tests {
             .status()
         });
         // The download has decided the file is proxied and waits for the upstream's bytes.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        file_asked(&upstream, OPERATOR_WHEEL).await;
         assert_eq!(
             upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
             StatusCode::OK
