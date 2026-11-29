@@ -243,11 +243,11 @@ async fn package_versions(
         state.cache_writes.spawn("pypi", task);
     }
 
-    // With files of its own to answer with, the index answers within one proxy_timeout however
+    // With files of its own to answer with, the index answers within `cached_wait` however
     // the upstreams behave (#1356): the dates and the index share one deadline, every upstream is
     // asked at once and once. Without them it waits for the upstreams as before.
-    let budget = (!local_files.is_empty())
-        .then(|| Instant::now() + Duration::from_secs(state.config.pypi.proxy_timeout));
+    let budget =
+        (!local_files.is_empty()).then(|| Instant::now() + cached_wait(&state.config.pypi));
 
     // #896: for JSON (Renovate) clients, ensure upstream PEP 700 upload-times are cached
     // so the index can surface them. No-op if already cached / internal / no upstream.
@@ -1084,11 +1084,10 @@ async fn pypi_publish_date(
     let dates_key = format!("pypi/{}/dates.json", normalized);
     let dates = match state.storage.get(&dates_key).await {
         Ok(data) => serde_json::from_slice(&data).unwrap_or_default(),
-        // A cached file waits no longer than one proxy_timeout for its date (#1356).
+        // A cached file waits no longer than `cached_wait` for its date (#1356).
         Err(_) if trust => {
             let cached = state.storage.stat(artifact_key).await.is_some();
-            let budget = cached
-                .then(|| Instant::now() + Duration::from_secs(state.config.pypi.proxy_timeout));
+            let budget = cached.then(|| Instant::now() + cached_wait(&state.config.pypi));
             ensure_pypi_dates_cached(state, normalized, budget).await
         }
         // Without trusted dates the listing is asked for only when a release-age rule reads
@@ -1195,6 +1194,12 @@ async fn ensure_pypi_dates_cached(
         }
     }
     map
+}
+
+/// How long a request NORA can answer from its own files waits for the upstreams:
+/// `cached_index_wait`, never longer than `proxy_timeout` (#1356).
+fn cached_wait(pypi: &crate::config::PypiConfig) -> Duration {
+    Duration::from_secs(pypi.cached_index_wait.min(pypi.proxy_timeout))
 }
 
 /// The text each configured upstream answers for project `normalized`, in the order of the
@@ -5335,6 +5340,40 @@ mod cached_index_one_timeout_tests {
                 "{accept}: answered after {took:?}"
             );
         }
+    }
+
+    /// `cached_index_wait` bounds the wait, not `proxy_timeout`: the default 30 s timeout equals
+    /// uv's own, so waiting for it would still fail the client.
+    #[tokio::test]
+    async fn the_cached_wait_bounds_the_answer_below_proxy_timeout() {
+        let up = silent().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pypi.proxy = Some(uri);
+            cfg.pypi.proxy_timeout = 30;
+            cfg.pypi.cached_index_wait = 1;
+        });
+        cache_proxied(&ctx).await;
+        let start = Instant::now();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/simple/six/",
+            vec![("accept", "text/html")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "answered after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_cached_wait_defaults_to_ten_seconds() {
+        assert_eq!(crate::config::PypiConfig::default().cached_index_wait, 10);
     }
 
     #[tokio::test]
