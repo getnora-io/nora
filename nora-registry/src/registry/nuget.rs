@@ -4776,6 +4776,13 @@ mod integration_tests {
         assert!(entry["versions"].is_array());
         assert_eq!(entry["version"].as_str().unwrap(), "2.0.0");
         assert_eq!(entry["versions"].as_array().unwrap().len(), 2);
+
+        // A query that names the package by its id field finds it locally (#1330).
+        for q in ["packageid:testpkg", "PackageId:%22TestPkg%22", "id:testpkg"] {
+            let resp = send(&ctx.app, Method::GET, &format!("/nuget/v3/query?q={q}"), "").await;
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["data"][0]["version"], "2.0.0", "{q}: {json}");
+        }
     }
 
     #[tokio::test]
