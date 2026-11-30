@@ -157,6 +157,23 @@ fn qualified_local(raw_name: &str) -> String {
 }
 
 /// The name a client addresses a stored repository by: `local` without [`QUALIFIED_ROOT`].
+/// Whether the namespace scope admits a write to `name`: both the name as written and the repository
+/// the write lands in (`repository_of_local` of its canonical `local`). A name and its alias are one
+/// repository (`docker.io/team/app` is stored as `team/app`), so a scope is not widened by spelling a
+/// name another way. Reads are never judged here.
+fn write_scope_allows(
+    authority: &NamespaceAuthority,
+    name: &str,
+    docker: &crate::config::DockerConfig,
+) -> bool {
+    if enforce_namespace_scope(authority, name).is_err() {
+        return false;
+    }
+    let canonical = canonicalize(name, docker);
+    let repository = repository_of_local(&canonical.local);
+    repository == name || enforce_namespace_scope(authority, repository).is_ok()
+}
+
 pub(crate) fn repository_of_local(local: &str) -> &str {
     local
         .strip_prefix(QUALIFIED_ROOT)
@@ -1066,7 +1083,7 @@ async fn docker_v2_dispatch(
         if validate_docker_name(name).is_err() {
             return (StatusCode::BAD_REQUEST, "Invalid image name").into_response();
         }
-        if is_write && enforce_namespace_scope(&authority, name).is_err() {
+        if is_write && !write_scope_allows(&authority, name, &state.0.config.docker) {
             return StatusCode::FORBIDDEN.into_response();
         }
         // Fast-reject oversized uploads before reading a byte: docker clients send
@@ -1140,7 +1157,7 @@ async fn docker_v2_dispatch(
         if validate_docker_name(name).is_err() {
             return (StatusCode::BAD_REQUEST, "Invalid image name").into_response();
         }
-        if is_write && enforce_namespace_scope(&authority, name).is_err() {
+        if is_write && !write_scope_allows(&authority, name, &state.0.config.docker) {
             return StatusCode::FORBIDDEN.into_response();
         }
         return match method {
@@ -1163,7 +1180,7 @@ async fn docker_v2_dispatch(
         if validate_docker_name(name).is_err() {
             return (StatusCode::BAD_REQUEST, "Invalid image name").into_response();
         }
-        if is_write && enforce_namespace_scope(&authority, name).is_err() {
+        if is_write && !write_scope_allows(&authority, name, &state.0.config.docker) {
             return StatusCode::FORBIDDEN.into_response();
         }
         return match method {
@@ -2084,13 +2101,8 @@ async fn upload_blob(
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
-    // Remove session from map under brief lock, then do file I/O outside
-    let session_opt = {
-        let mut sessions = state.upload_sessions.write();
-        sessions.remove(&uuid)
-    }; // lock released before file I/O
-
-    // Only sha256 digests are supported for verification
+    // Only sha256 digests are supported for verification: refused before the session is touched,
+    // so a completion the upload cannot verify does not cost it its progress.
     if !digest.starts_with("sha256:") {
         return (
             StatusCode::BAD_REQUEST,
@@ -2098,6 +2110,29 @@ async fn upload_blob(
         )
             .into_response();
     }
+
+    // Take the session out only for its own repository, under the one lock, as a cancel does: a
+    // completion under another repository leaves the session and its temp file as they were
+    // (GHSA-x5jx-6r5j-hjj9). `map` yields an owned bool so no borrow of `sessions` outlives the match.
+    let session_opt = {
+        let mut sessions = state.upload_sessions.write();
+        match sessions.get(&uuid).map(|s| s.name == local) {
+            None => None,
+            Some(false) => {
+                tracing::warn!(
+                    request_name = %local,
+                    uuid = %uuid,
+                    "SECURITY: upload completion name mismatch — possible session fixation"
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Session does not belong to this repository",
+                )
+                    .into_response();
+            }
+            Some(true) => sessions.remove(&uuid),
+        }
+    }; // lock released before file I/O
 
     let cap = effective_upload_cap(state.config.server.body_limit_mb);
 
@@ -6376,6 +6411,186 @@ mod integration_tests {
         )
         .await;
         assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A write is allowed only when the scope admits both the name as written and the repository the
+    /// write lands in: an alias (`docker.io/<repo>`) stored under `<repo>` was judged on the URL name
+    /// alone, so a scope admitting `docker.io/**` let a push land in `prod/app`, which it refuses.
+    #[tokio::test]
+    async fn a_write_is_judged_on_the_name_and_on_the_repository_it_lands_in() {
+        use crate::auth::NamespaceAuthority;
+        use crate::config::ScopeEnforcement;
+        use axum::extract::{Path, State};
+        use axum::http::Uri;
+        use axum::Extension;
+
+        let ctx = create_test_context();
+        let dispatch = |scope: &str, method: Method, rest: &str| {
+            let state = ctx.state.clone();
+            let scoped = NamespaceAuthority::from_oidc_scope(
+                "ci",
+                &[scope.to_string()],
+                ScopeEnforcement::Enforce,
+            );
+            let rest = rest.to_string();
+            async move {
+                super::docker_v2_dispatch(
+                    State(state),
+                    method,
+                    Path(rest.clone()),
+                    Extension(scoped),
+                    format!("/v2/{rest}").parse::<Uri>().unwrap(),
+                    axum::http::HeaderMap::new(),
+                    Body::empty(),
+                )
+                .await
+                .status()
+            }
+        };
+
+        // The alias lands in `prod/app`, which `docker.io/**` does not admit.
+        for (method, rest) in [
+            (Method::POST, "docker.io/prod/app/blobs/uploads/"),
+            (Method::PUT, "docker.io/prod/app/manifests/v1"),
+            (Method::DELETE, "docker.io/prod/app/manifests/v1"),
+            (Method::DELETE, "docker.io/prod/app/blobs/sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+        ] {
+            assert_eq!(
+                dispatch("docker.io/**", method.clone(), rest).await,
+                StatusCode::FORBIDDEN,
+                "{method} {rest} under docker.io/** lands in prod/app"
+            );
+        }
+        // The repository's own scope admits the canonical name ...
+        assert_ne!(
+            dispatch("prod/**", Method::POST, "prod/app/blobs/uploads/").await,
+            StatusCode::FORBIDDEN
+        );
+        // ... and both checks hold for the alias, so it is refused where the name as written falls
+        // outside the scope.
+        assert_eq!(
+            dispatch("prod/**", Method::POST, "docker.io/prod/app/blobs/uploads/").await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Completing an upload under another repository leaves the session as it was: the
+    /// session's own repository still completes it (GHSA-x5jx-6r5j-hjj9). Until 1.4.11 the session was
+    /// taken out before the check, and its temp file deleted on the mismatch.
+    #[tokio::test]
+    async fn completing_an_upload_under_another_repository_leaves_the_session() {
+        let ctx = create_test_context();
+        let open = send(
+            &ctx.app,
+            Method::POST,
+            "/v2/team/app/blobs/uploads/",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(open.status(), StatusCode::ACCEPTED);
+        let location = open.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let uuid = location
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
+        let data = b"layer bytes".to_vec();
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data)));
+        let patch = send(
+            &ctx.app,
+            Method::PATCH,
+            &format!("/v2/team/app/blobs/uploads/{uuid}"),
+            Body::from(data.clone()),
+        )
+        .await;
+        assert_eq!(patch.status(), StatusCode::ACCEPTED);
+
+        let foreign = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v2/other/app/blobs/uploads/{uuid}?digest={digest}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            foreign.status(),
+            StatusCode::BAD_REQUEST,
+            "another repository does not complete it (as a cancel answers)"
+        );
+
+        let own = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v2/team/app/blobs/uploads/{uuid}?digest={digest}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            own.status(),
+            StatusCode::CREATED,
+            "the session's repository still completes it"
+        );
+    }
+
+    /// A digest algorithm the upload cannot verify is refused before the session is touched.
+    #[tokio::test]
+    async fn an_unsupported_digest_on_completion_leaves_the_session() {
+        let ctx = create_test_context();
+        let open = send(
+            &ctx.app,
+            Method::POST,
+            "/v2/team/app/blobs/uploads/",
+            Body::empty(),
+        )
+        .await;
+        let location = open.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let uuid = location
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
+        let data = b"layer bytes".to_vec();
+        let _ = send(
+            &ctx.app,
+            Method::PATCH,
+            &format!("/v2/team/app/blobs/uploads/{uuid}"),
+            Body::from(data.clone()),
+        )
+        .await;
+        let sha512 = format!("sha512:{}", "a".repeat(128));
+        let refused = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v2/team/app/blobs/uploads/{uuid}?digest={sha512}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data)));
+        let own = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/v2/team/app/blobs/uploads/{uuid}?digest={digest}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            own.status(),
+            StatusCode::CREATED,
+            "the session survives a refused completion"
+        );
     }
 
     #[tokio::test]

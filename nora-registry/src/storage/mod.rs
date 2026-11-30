@@ -285,8 +285,17 @@ pub struct Storage {
     inner: Arc<dyn StorageBackend>,
 }
 
+/// Counts a streamed pin mismatch in the integrity-failure metric, as a buffered read counts it
+/// (registered with the verifying stream on the first storage built; GHSA-x5jx-6r5j-hjj9).
+fn count_streamed_mismatch() {
+    STORAGE_OPERATIONS
+        .with_label_values(&["get", "integrity_fail"])
+        .inc();
+}
+
 impl Storage {
     pub fn new_local(path: &str) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(LocalStorage::new(path)),
         }
@@ -301,6 +310,7 @@ impl Storage {
         virtual_hosted: bool,
         roots: &[RootCertificate],
     ) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(ObjectStorage::new(
                 s3_url,
@@ -320,6 +330,7 @@ impl Storage {
         base_url: Option<&str>,
         roots: &[RootCertificate],
     ) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(ObjectStorage::new_gcs(
                 bucket,
@@ -335,6 +346,7 @@ impl Storage {
     /// driving GC's fail-closed "age unknown → keep and count" branch (#610).
     #[cfg(test)]
     pub(crate) fn from_backend(inner: Arc<dyn StorageBackend>) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self { inner }
     }
 

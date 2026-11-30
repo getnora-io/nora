@@ -2041,10 +2041,12 @@ mod integration_tests {
         assert_eq!(asked(&upstream).await, Vec::<String>::new());
     }
 
-    /// An upload to a project nothing imported changes nothing for it: its index is still the
-    /// upload merged with the upstream's, and a file it does not hold is still the upstream's.
+    /// An upload makes a project NORA's own, as an import does: its index lists the upload only,
+    /// a file it does not hold is not fetched from the upstream, and the upstream is not asked for
+    /// the name. (Until 1.4.11 the upload was merged with the upstream's files of the same name, so
+    /// a higher version upstream was installed in place of the operator's — GHSA-x5jx-6r5j-hjj9.)
     #[tokio::test]
-    async fn an_upload_to_a_project_nothing_imported_still_merges_with_the_upstream() {
+    async fn an_upload_makes_a_project_own_as_an_import_does() {
         use crate::test_helpers::{create_test_context_with_config, send};
         use axum::http::{Method, StatusCode};
 
@@ -2073,19 +2075,16 @@ mod integration_tests {
         );
         let html = simple_index(&ctx.app, "otherpkg").await;
         assert!(html.contains("otherpkg-1.0.0.tar.gz"), "{html}");
-        assert!(html.contains("otherpkg-9.9.9-py3-none-any.whl"), "{html}");
-        send(
+        assert!(!html.contains("otherpkg-9.9.9-py3-none-any.whl"), "{html}");
+        let resp = send(
             &ctx.app,
             Method::GET,
             "/simple/otherpkg/otherpkg-9.9.9-py3-none-any.whl",
             "",
         )
         .await;
-        let asked = asked(&upstream).await;
-        assert!(
-            asked.contains(&"/files/otherpkg-9.9.9-py3-none-any.whl".to_string()),
-            "{asked:?}"
-        );
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(asked(&upstream).await, Vec::<String>::new());
     }
 
     /// An imported package is found by search and autocomplete with the versions its flat

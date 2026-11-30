@@ -334,8 +334,16 @@ async fn anonymous_read_passthrough(mut request: Request<Body>, next: Next) -> R
     request
         .extensions_mut()
         .insert(AuthenticatedRole(crate::tokens::Role::Read));
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.extensions_mut().insert(AnonymousRead);
+    response
 }
+
+/// Marks a response the auth middleware served to a reader without credentials (anonymous read,
+/// anonymous Docker pull, anonymous browse of an open path): the only responses of an
+/// authenticated deployment a shared cache may keep (`shared_cache::shared_cache_policy`).
+#[derive(Clone, Copy, Debug)]
+pub struct AnonymousRead;
 
 /// Auth middleware - supports Basic auth, Bearer tokens, and OIDC JWT
 pub async fn auth_middleware(
@@ -410,7 +418,9 @@ pub async fn auth_middleware(
             request
                 .extensions_mut()
                 .insert(AuthenticatedUser("anonymous".to_string()));
-            return next.run(request).await;
+            let mut response = next.run(request).await;
+            response.extensions_mut().insert(AnonymousRead);
+            return response;
         }
         // A gated web-surface request without credentials gets a Basic
         // challenge so browsers prompt instead of rendering a bare 401.
