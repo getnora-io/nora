@@ -589,17 +589,16 @@ async fn autocomplete_query(
     // whole query string goes upstream, so a request carrying both stays local when either names
     // an internal namespace (#1329).
     // `id` names one package: one that is not shaped as an id is not sent (#1330). Every part of
-    // `q` that could be a package id is checked, not only `q` whole.
-    let own = match (id, q_terms(&query)) {
-        (Some(id), _) if !is_valid_package_id(&id.to_lowercase()) => Some(true),
-        (_, None) => Some(true),
-        (_, Some(terms)) => {
+    // `q` and of `id` that could be a package id is checked, not only each whole: an id with a `.`
+    // at its end still names the id before it.
+    let id_terms = id.map(q_terms);
+    let own = match (id, q_terms(&query), id_terms) {
+        (Some(id), _, _) if !is_valid_package_id(&id.to_lowercase()) => Some(true),
+        (_, None, _) | (_, _, Some(None)) => Some(true),
+        (_, Some(terms), id_terms) => {
             let mut checked: Vec<Option<&str>> = terms.into_iter().map(Some).collect();
-            checked.extend([
-                id,
-                params.package_type.as_deref(),
-                params.framework.as_deref(),
-            ]);
+            checked.extend(id_terms.flatten().into_iter().flatten().map(Some));
+            checked.extend([params.package_type.as_deref(), params.framework.as_deref()]);
             names_nora_own(&state, &checked).await
         }
     };
