@@ -1,0 +1,66 @@
+# Regenerate: docker run --rm -v "$PWD/nora-registry/testdata/nuget/identity:/w" -w /tmp mcr.microsoft.com/dotnet/sdk:8.0 sh -c 'cp /w/Program.cs /w/NugetReads.csproj . && dotnet run -c Release -p:NuGetPackagingVersion=6.14.0 -- /w 2>/dev/null' > nora-registry/testdata/nuget/identity/expected.tsv
+# What NuGet.Packaging reads from each file (Program.cs). Measured with 5.11.6, 6.14.0 and 7.0.1 on .NET 8: the same output for every file.
+01-plain	[Corp.A]|1.0.0
+02-old-ns	[Corp.A]|1.0.0
+03-no-ns	[Corp.A]|1.0.0
+04-two-metadata	[Corp.A]|1.0.0
+05-two-id	[Corp.A]|1.0.0
+06-id-other-ns	[Corp.A]|1.0.0
+07-metadata-prefixed	ERROR NullReferenceException
+08-metadata-own-default-ns	[Corp.A]|1.0.0
+09-id-ws	[  Corp.A  ]|1.0.0
+10-other-root	[Corp.A]|1.0.0
+11-nested-metadata	[Corp.A]|1.0.0
+12-id-in-child	[Corp.A]|1.0.0
+13-version-four	[Corp.A]|1.0.0
+14-metadata-after-files	[Corp.A]|1.0.0
+15-cdata-id	[Corp.A]|1.0.0
+16-entity-id	[Corp.A]|1.0.0
+17-id-comment	[Corp.A]|1.0.0
+18-two-version	[Corp.A]|1.0.0
+19-metadata-other-ns-first	[Public.B]|9.9.9
+20-id-attr-ns	[Corp.A]|1.0.0-beta.1
+21-id-own-xmlns	[Corp.A]|1.0.0
+22-metadata-prefixed-default-same	[Corp.A]|1.0.0
+23-metadata-prefixed-root-default-other	[Corp.A]|1.0.0
+24-metadata-ns-empty	[Corp.A]|1.0.0
+25-version-newline	[Corp.A]|1.0.0
+26-id-entity-space	[ Corp.A]|1.0.0
+27-id-empty	[]|1.0.0
+28-Metadata-case	[Corp.A]|1.0.0
+29-ID-case	[Corp.A]|1.0.0
+30-metadata-after-xmetadata-ns-same	[Public.B]|9.9.9
+31-id-child-element	[CorpX.A]|1.0.0
+32-version-label-case	[Corp.A]|1.2.0-RC.1
+33-doctype	ERROR XmlException
+34-metadata-nested-only	ERROR PackagingException
+35-second-root	ERROR XmlException
+36-bad-comment	ERROR XmlException
+37-empty-other-metadata-first	ERROR NullReferenceException
+38-doctype-plain	ERROR XmlException
+39-other-metadata-after	[Corp.A]|1.0.0
+40-root-undeclared-prefix	ERROR XmlException
+z01-plain	[Corp.A]|1.0.0|Corp.A.nuspec
+z02-two-root	ERROR PackagingException: Package contains multiple nuspec files.
+z03-sub-and-root	[Corp.A]|1.0.0|Corp.A.nuspec
+z04-backslash-only	ERROR PackagingException: The package is missing the required nuspec file. 
+z05-backslash-and-root	[Corp.A]|1.0.0|Corp.A.nuspec
+z06-upper-ext	[Corp.A]|1.0.0|Corp.A.NUSPEC
+z07-leading-slash	ERROR PackagingException: The package is missing the required nuspec file. 
+z08-dot-slash	ERROR PackagingException: The package is missing the required nuspec file. 
+z09-percent	[Corp.A]|1.0.0|Corp.A.nuspec
+z10-other-name	[Corp.A]|1.0.0|whatever.nuspec
+z11-sub-only	ERROR PackagingException: The package is missing the required nuspec file. 
+z12-duplicate-name	ERROR PackagingException: Package contains multiple nuspec files.
+z13-percent-slash	[Corp.A]|1.0.0|Corp.A.nuspec
+z14-nuspec-dir-name	[Corp.A]|1.0.0|Corp.A.nuspec
+z15-stored	[Corp.A]|1.0.0|Corp.A.nuspec
+z16-local-name-differs	[Corp.A]|1.0.0|Corp.A.nuspec
+z17-percent-ext	[Corp.A]|1.0.0|Corp.A.nuspec
+z18-entries-fewer	ERROR InvalidDataException: Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.
+z19-entries-fewer-hides-second	ERROR InvalidDataException: Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.
+z20-directory-short-of-end	ERROR InvalidDataException: Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.
+z21-body-into-directory	[Corp.A]|1.0.0|Corp.A.nuspec
+z22-percent-upper-ext	ERROR PackagingException: Package contains multiple nuspec files.
+z23-entries-more	ERROR InvalidDataException: Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.
+z24-zip64-neighbour	[Corp.A]|1.0.0|Corp.A.nuspec
