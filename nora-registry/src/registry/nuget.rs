@@ -141,6 +141,61 @@ fn names_internal_namespace(state: &AppState, terms: &[Option<&str>]) -> bool {
         })
 }
 
+/// The most id-shaped runs, and segments in one run, a search term is split into: a longer `q`
+/// is answered locally rather than checked in part.
+const Q_TERMS_MAX: usize = 64;
+
+/// Every part of a search `q` that could name a package (#1330), or `None` when `q` has more than
+/// [`Q_TERMS_MAX`] of them. A NuGet id is made of ASCII letters, digits, `.`, `_` and `-`
+/// ([`is_valid_package_id`]), so any id written in `q` — after a field (`packageid:`, `id:`), in
+/// quotes, among other words, with punctuation around it — lies within a maximal run of those
+/// characters, as a sequence of its segments (split at `.`, `_`, `-`). The terms are `q` itself and
+/// every such sequence of every run: what `q` says is not parsed as NuGet search syntax, everything
+/// that could be a name in it is checked.
+fn q_terms(q: &str) -> Option<Vec<&str>> {
+    let mut terms = vec![q];
+    let runs: Vec<&str> = q
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .filter(|run| !run.is_empty())
+        .collect();
+    if runs.len() > Q_TERMS_MAX {
+        return None;
+    }
+    for run in runs {
+        // The byte ranges of the run's segments; separators are one byte each.
+        let mut segments = Vec::new();
+        let mut start = 0;
+        for (at, c) in run.char_indices() {
+            if matches!(c, '.' | '_' | '-') {
+                segments.push((start, at));
+                start = at + 1;
+            }
+        }
+        segments.push((start, run.len()));
+        if segments.len() > Q_TERMS_MAX {
+            return None;
+        }
+        for (first, &(from, _)) in segments.iter().enumerate() {
+            for &(_, to) in &segments[first..] {
+                if from < to {
+                    terms.push(&run[from..to]);
+                }
+            }
+        }
+    }
+    Some(terms)
+}
+
+/// What a local search matches ids against: the value of a leading `packageid:` or `id:` field
+/// when `q` is one, `q` itself otherwise — trimmed and without the quotes around it (#1330).
+fn local_query(q: &str) -> &str {
+    let trimmed = q.trim();
+    let value = trimmed.split_once(':').and_then(|(field, value)| {
+        matches!(field.to_ascii_lowercase().as_str(), "packageid" | "id").then_some(value)
+    });
+    value.map_or(trimmed, str::trim).trim_matches('"')
+}
+
 /// Whether any of `terms` names a package NORA keeps to itself: an internal namespace, a reserved
 /// id, or — exactly — a package NORA hosts by its records (an imported one). Such a request is answered
 /// from NORA's own records and never sent to a host. `None` when the records could not be listed:
@@ -368,15 +423,16 @@ async fn search_query(
     // #68 namespace isolation: never forward a search term that matches an internal
     // namespace, a reserved id or the exact id of a package NORA hosts (dependency confusion) —
     // serve local results only.
-    let own = names_nora_own(
-        &state,
-        &[
-            Some(&query),
-            params.package_type.as_deref(),
-            params.framework.as_deref(),
-        ],
-    )
-    .await;
+    // Every part of `q` that could be a package id is checked, not only `q` whole (#1330).
+    let own = match q_terms(&query) {
+        Some(terms) => {
+            let mut checked: Vec<Option<&str>> = terms.into_iter().map(Some).collect();
+            checked.push(params.package_type.as_deref());
+            checked.push(params.framework.as_deref());
+            names_nora_own(&state, &checked).await
+        }
+        None => Some(true),
+    };
     if own != Some(false) {
         if own.is_none() {
             return records_unavailable();
@@ -532,16 +588,20 @@ async fn autocomplete_query(
     // checked: the versions form names the package in `id`, the package-ID form in `q`, and the
     // whole query string goes upstream, so a request carrying both stays local when either names
     // an internal namespace (#1329).
-    let own = names_nora_own(
-        &state,
-        &[
-            id,
-            Some(&query),
-            params.package_type.as_deref(),
-            params.framework.as_deref(),
-        ],
-    )
-    .await;
+    // `id` names one package: one that is not shaped as an id is not sent (#1330). Every part of
+    // `q` and of `id` that could be a package id is checked, not only each whole: an id with a `.`
+    // at its end still names the id before it.
+    let id_terms = id.map(q_terms);
+    let own = match (id, q_terms(&query), id_terms) {
+        (Some(id), _, _) if !is_valid_package_id(&id.to_lowercase()) => Some(true),
+        (_, None, _) | (_, _, Some(None)) => Some(true),
+        (_, Some(terms), id_terms) => {
+            let mut checked: Vec<Option<&str>> = terms.into_iter().map(Some).collect();
+            checked.extend(id_terms.flatten().into_iter().flatten().map(Some));
+            checked.extend([params.package_type.as_deref(), params.framework.as_deref()]);
+            names_nora_own(&state, &checked).await
+        }
+    };
     if own != Some(false) {
         if own.is_none() {
             return records_unavailable();
@@ -2596,7 +2656,7 @@ async fn local_search_results(
     let hosted = state.repo_index.nuget_hosted(&state.storage).await?;
     let base_url = nora_base_url(state);
 
-    let query_lower = query.to_lowercase();
+    let query_lower = local_query(query).to_lowercase();
     let filtered: Vec<&crate::repo_index::RepoInfo> = packages
         .iter()
         .filter(|pkg| query_lower.is_empty() || pkg.name.to_lowercase().contains(&query_lower))
@@ -2687,7 +2747,7 @@ async fn local_autocomplete_results(
     let packages = state.repo_index.get("nuget", &state.storage).await;
     let hosted = state.repo_index.nuget_hosted(&state.storage).await?;
 
-    let query_lower = query.to_lowercase();
+    let query_lower = local_query(query).to_lowercase();
     let mut matched: Vec<&str> = Vec::new();
     for pkg in packages.iter() {
         if !query_lower.is_empty() && !pkg.name.to_lowercase().contains(&query_lower) {
@@ -4716,6 +4776,13 @@ mod integration_tests {
         assert!(entry["versions"].is_array());
         assert_eq!(entry["version"].as_str().unwrap(), "2.0.0");
         assert_eq!(entry["versions"].as_array().unwrap().len(), 2);
+
+        // A query that names the package by its id field finds it locally (#1330).
+        for q in ["packageid:testpkg", "PackageId:%22TestPkg%22", "id:testpkg"] {
+            let resp = send(&ctx.app, Method::GET, &format!("/nuget/v3/query?q={q}"), "").await;
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["data"][0]["version"], "2.0.0", "{q}: {json}");
+        }
     }
 
     #[tokio::test]
@@ -4852,6 +4919,193 @@ mod integration_tests {
             .query()
             .unwrap()
             .contains("semVerLevel=2.0.0"));
+    }
+
+    /// A search names a package in the ways NuGet's search syntax allows — a field, a quoted value,
+    /// one word among several — and every part of `q` that could be a package id is checked (#1330):
+    /// an internal name written in any of them is answered locally and never reaches the host. That
+    /// holds for a namespace pattern and for an exact reserved id, with punctuation around the name;
+    /// a query of public words is still asked of the host.
+    #[tokio::test]
+    async fn an_internal_name_anywhere_in_q_is_not_sent_to_the_host() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let upstream = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "totalHits": 0, "data": [] })),
+            )
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.curation.internal_namespaces = vec!["corp*".to_string()];
+            cfg.nuget.hosted_ids = vec!["acme.tools".to_string(), "kite.lib".to_string()];
+        });
+        let named = [
+            "packageid:Kite.Lib",
+            "KITE.LIB",
+            "packageid:corp.lib",
+            "id:corp.lib",
+            "PackageId:Corp.Lib",
+            "%22corp.lib%22",
+            "json%20corp.lib",
+            "corp.lib,json",
+            "tags:x%20corp.lib",
+            "(corp.lib)",
+            "acme.tools",
+            "acme.tools.",
+            "id:acme.tools.",
+            "_acme.tools",
+            "acme.tools.extra",
+            "my.acme.tools",
+            "json%20%22acme.tools%22",
+        ];
+        for q in named {
+            for endpoint in ["query", "autocomplete"] {
+                let path = format!("/nuget/v3/{endpoint}?q={q}");
+                let resp = send(&ctx.app, Method::GET, &path, "").await;
+                assert_eq!(resp.status(), StatusCode::OK, "{path}");
+                let asked = upstream.received_requests().await.unwrap_or_default();
+                assert!(asked.is_empty(), "{path} asked the host: {asked:?}");
+            }
+        }
+        // A `q` with more parts than are checked is not sent at all.
+        let long = vec!["w"; super::Q_TERMS_MAX + 1].join("%20");
+        for endpoint in ["query", "autocomplete"] {
+            let path = format!("/nuget/v3/{endpoint}?q={long}");
+            let resp = send(&ctx.app, Method::GET, &path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{endpoint}");
+            let asked = upstream.received_requests().await.unwrap_or_default();
+            assert!(asked.is_empty(), "a long q asked the host: {asked:?}");
+        }
+        // The versions form names one package: an id that is not one is not sent either.
+        for id in [
+            "%22corp.lib%22",
+            "acme.tools.",
+            "x%20acme.tools",
+            "public%20pkg",
+        ] {
+            let path = format!("/nuget/v3/autocomplete?id={id}");
+            let resp = send(&ctx.app, Method::GET, &path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let asked = upstream.received_requests().await.unwrap_or_default();
+            assert!(asked.is_empty(), "{path} asked the host: {asked:?}");
+        }
+        for path in [
+            "/nuget/v3/query?q=json",
+            "/nuget/v3/query?q=newtonsoft.json%20packageid:serilog",
+            "/nuget/v3/autocomplete?q=serilog",
+            "/nuget/v3/autocomplete?id=serilog",
+        ] {
+            let before = upstream.received_requests().await.unwrap_or_default().len();
+            let resp = send(&ctx.app, Method::GET, path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let after = upstream.received_requests().await.unwrap_or_default().len();
+            assert_eq!(
+                after,
+                before + 1,
+                "{path} is a public search, asked of the host"
+            );
+        }
+    }
+
+    /// The parts of `q` checked are every run of id characters and every sequence of its segments;
+    /// a `q` with too many of them is not split but kept local; a local search reads a leading
+    /// `packageid:` or `id:` field as the id it names (#1330).
+    #[test]
+    fn q_terms_cover_every_id_a_query_can_hold() {
+        let terms = super::q_terms("packageid:\"a.b-c\" x_y").unwrap();
+        for expected in [
+            "packageid:\"a.b-c\" x_y",
+            "packageid",
+            "a.b-c",
+            "a.b",
+            "b-c",
+            "a",
+            "b",
+            "c",
+            "x_y",
+            "x",
+            "y",
+        ] {
+            assert!(terms.contains(&expected), "{expected}: {terms:?}");
+        }
+        assert!(!terms.contains(&""), "{terms:?}");
+        assert!(super::q_terms(&"a ".repeat(super::Q_TERMS_MAX + 1)).is_none());
+        assert!(super::q_terms(&"a.".repeat(super::Q_TERMS_MAX + 1)).is_none());
+        assert!(super::q_terms(&"a ".repeat(super::Q_TERMS_MAX)).is_some());
+        assert_eq!(super::local_query("PackageId:\"Corp.Lib\""), "Corp.Lib");
+        assert_eq!(super::local_query(" id:corp.lib "), "corp.lib");
+        assert_eq!(super::local_query("tags:corp"), "tags:corp");
+        assert_eq!(super::local_query("json"), "json");
+        assert_eq!(super::local_query(" \"corp.lib\" "), "corp.lib");
+    }
+
+    /// Turning the isolation off by its own setting leaves the others: with no internal namespaces a
+    /// reserved id still stays local, and without an upstream nothing is sent at all (#1330).
+    #[tokio::test]
+    async fn each_rule_keeps_a_name_local_on_its_own() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let upstream = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "totalHits": 0, "data": [] })),
+            )
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.curation.internal_namespaces = Vec::new();
+            cfg.nuget.hosted_ids = vec!["acme.tools".to_string()];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/nuget/v3/query?q=packageid:acme.tools",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/nuget/v3/query?q=packageid:corp.lib",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            upstream.received_requests().await.unwrap_or_default().len(),
+            1
+        );
+
+        let offline = create_test_context_with_config(|cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = None;
+        });
+        let resp = send(&offline.app, Method::GET, "/nuget/v3/query?q=json", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            upstream.received_requests().await.unwrap_or_default().len(),
+            1
+        );
     }
 
     /// An empty pattern among the internal namespaces matches no absent term: the versions of a
