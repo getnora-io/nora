@@ -36,6 +36,9 @@
 34-metadata-nested-only	ERROR PackagingException
 35-second-root	ERROR XmlException
 36-bad-comment	ERROR XmlException
+37-empty-other-metadata-first	ERROR NullReferenceException
+38-doctype-plain	ERROR XmlException
+39-other-metadata-after	[Corp.A]|1.0.0
 z01-plain	[Corp.A]|1.0.0|Corp.A.nuspec
 z02-two-root	ERROR PackagingException: Package contains multiple nuspec files.
 z03-sub-and-root	[Corp.A]|1.0.0|Corp.A.nuspec

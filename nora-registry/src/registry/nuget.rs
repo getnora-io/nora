@@ -4448,7 +4448,7 @@ mod integration_tests {
     #[test]
     fn a_package_identity_is_the_one_nuget_reads_or_none() {
         let reads = nuget_reads();
-        assert!(reads.len() >= 57, "{}", reads.len());
+        assert!(reads.len() >= 60, "{}", reads.len());
         for (name, nuget) in &reads {
             if let Some(nora) = nora_reads(name) {
                 assert_eq!(
@@ -4467,6 +4467,9 @@ mod integration_tests {
             "21-id-own-xmlns",
             "23-metadata-prefixed-root-default-other",
             "30-metadata-after-xmetadata-ns-same",
+            "37-empty-other-metadata-first",
+            "38-doctype-plain",
+            "39-other-metadata-after",
             "z13-percent-slash",
             "z17-percent-ext",
             "z21-body-into-directory",
