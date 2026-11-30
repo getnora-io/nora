@@ -4973,6 +4973,15 @@ mod integration_tests {
                 assert!(asked.is_empty(), "{path} asked the host: {asked:?}");
             }
         }
+        // A `q` with more parts than are checked is not sent at all.
+        let long = vec!["w"; super::Q_TERMS_MAX + 1].join("%20");
+        for endpoint in ["query", "autocomplete"] {
+            let path = format!("/nuget/v3/{endpoint}?q={long}");
+            let resp = send(&ctx.app, Method::GET, &path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{endpoint}");
+            let asked = upstream.received_requests().await.unwrap_or_default();
+            assert!(asked.is_empty(), "a long q asked the host: {asked:?}");
+        }
         // The versions form names one package: an id that is not one is not sent either.
         for id in [
             "%22corp.lib%22",
