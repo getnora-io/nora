@@ -3410,6 +3410,11 @@ fn root_nuspec(
             return Err(NotAZip("bad central directory entry"));
         }
         let (method, crc, packed, size) = (read(10, 2)?, read(16, 4)?, read(20, 4)?, read(24, 4)?);
+        // .NET reads the zip64 fields of every entry and refuses values out of range: an entry that
+        // defers its sizes or offset to them is not read here (#1210).
+        if packed == 0xFFFF_FFFF || size == 0xFFFF_FFFF || read(42, 4)? == 0xFFFF_FFFF {
+            return Err(NotAZip("zip64 archives are not read"));
+        }
         let name_len = read(28, 2)? as usize;
         let skip = (read(30, 2)? + read(32, 2)?) as usize;
         if read(34, 2)? != 0 {
@@ -3424,7 +3429,10 @@ fn root_nuspec(
         // another path to it than to NORA: a .nuspec named that way is refused, not guessed.
         let escaped = name.contains(&b'\\') || name.contains(&b'%');
         if escaped
-            && (lower.ends_with(b".nuspec") || unescape_percent(&lower).ends_with(b".nuspec"))
+            && (lower.ends_with(b".nuspec")
+                || unescape_percent(name)
+                    .to_ascii_lowercase()
+                    .ends_with(b".nuspec"))
         {
             return Err(Nuspec(
                 "an entry name with `\\` or `%` names a .nuspec, which NuGet reads as another path",
@@ -3585,6 +3593,8 @@ fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
         for attr in element.attributes().with_checks(true) {
             attr.map_err(quick_xml::Error::InvalidAttr)?;
         }
+        // An element whose prefix is not declared makes the document unreadable to NuGet.
+        namespace(&reader, element.name())?;
         if path.is_empty() {
             roots += 1;
             if roots > 1 {
@@ -4448,7 +4458,7 @@ mod integration_tests {
     #[test]
     fn a_package_identity_is_the_one_nuget_reads_or_none() {
         let reads = nuget_reads();
-        assert!(reads.len() >= 60, "{}", reads.len());
+        assert!(reads.len() >= 64, "{}", reads.len());
         for (name, nuget) in &reads {
             if let Some(nora) = nora_reads(name) {
                 assert_eq!(
@@ -4473,6 +4483,10 @@ mod integration_tests {
             "z13-percent-slash",
             "z17-percent-ext",
             "z21-body-into-directory",
+            "z22-percent-upper-ext",
+            "z23-entries-more",
+            "z24-zip64-neighbour",
+            "40-root-undeclared-prefix",
         ];
         for name in ambiguous {
             assert!(reads.iter().any(|(n, _)| n == name), "{name}");

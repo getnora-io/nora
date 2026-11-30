@@ -39,6 +39,7 @@
 37-empty-other-metadata-first	ERROR NullReferenceException
 38-doctype-plain	ERROR XmlException
 39-other-metadata-after	[Corp.A]|1.0.0
+40-root-undeclared-prefix	ERROR XmlException
 z01-plain	[Corp.A]|1.0.0|Corp.A.nuspec
 z02-two-root	ERROR PackagingException: Package contains multiple nuspec files.
 z03-sub-and-root	[Corp.A]|1.0.0|Corp.A.nuspec
@@ -60,3 +61,6 @@ z18-entries-fewer	ERROR InvalidDataException: Number of entries expected in End 
 z19-entries-fewer-hides-second	ERROR InvalidDataException: Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.
 z20-directory-short-of-end	ERROR InvalidDataException: Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.
 z21-body-into-directory	[Corp.A]|1.0.0|Corp.A.nuspec
+z22-percent-upper-ext	ERROR PackagingException: Package contains multiple nuspec files.
+z23-entries-more	ERROR InvalidDataException: Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.
+z24-zip64-neighbour	[Corp.A]|1.0.0|Corp.A.nuspec
