@@ -3364,14 +3364,30 @@ fn root_nuspec(
         .rev()
         .find(|&at| le32(&tail, at) == Some(END_OF_DIRECTORY))
         .ok_or(NotAZip("no end of central directory"))?;
-    let entries = le16(&tail, end + 10).ok_or(NotAZip("truncated end record"))?;
+    let field = |offset: usize| le16(&tail, end + offset).ok_or(NotAZip("truncated end record"));
+    let (disk, directory_disk, entries_here, entries) =
+        (field(4)?, field(6)?, field(8)?, field(10)?);
+    let comment_len = field(20)?;
     let directory_len = le32(&tail, end + 12).ok_or(NotAZip("truncated end record"))?;
     let directory_at = le32(&tail, end + 16).ok_or(NotAZip("truncated end record"))?;
     if entries == 0xFFFF || directory_at == 0xFFFF_FFFF || directory_len == 0xFFFF_FFFF {
         return Err(NotAZip("zip64 archives are not read"));
     }
-    if directory_len > CENTRAL_DIRECTORY_MAX || directory_at + directory_len > len {
-        return Err(NotAZip("central directory out of bounds"));
+    // Only a plain one-disk archive is read, and only as a whole (#1210): .NET reads a central
+    // directory to its end record and refuses one that holds other than the entries it counts, so
+    // a count and a size that agree with each other but stop short of the end record would let NORA
+    // read a .nuspec NuGet never reaches.
+    if disk != 0 || directory_disk != 0 || entries_here != entries {
+        return Err(NotAZip("multi-disk archives are not read"));
+    }
+    if end as u64 + 22 + comment_len != tail_len {
+        return Err(NotAZip("the end record is not the last of the archive"));
+    }
+    let end_at = len - tail_len + end as u64;
+    if directory_len > CENTRAL_DIRECTORY_MAX || directory_at + directory_len != end_at {
+        return Err(NotAZip(
+            "the central directory does not end at the end record",
+        ));
     }
     zip.seek(SeekFrom::Start(directory_at))?;
     let mut directory = vec![0; directory_len as usize];
@@ -3396,11 +3412,25 @@ fn root_nuspec(
         let (method, crc, packed, size) = (read(10, 2)?, read(16, 4)?, read(20, 4)?, read(24, 4)?);
         let name_len = read(28, 2)? as usize;
         let skip = (read(30, 2)? + read(32, 2)?) as usize;
+        if read(34, 2)? != 0 {
+            return Err(NotAZip("multi-disk archives are not read"));
+        }
         let local = read(42, 4)?;
         let name = entry
             .get(46..46 + name_len)
             .ok_or(NotAZip("truncated central directory"))?;
-        if !name.contains(&b'/') && name.to_ascii_lowercase().ends_with(b".nuspec") {
+        let lower = name.to_ascii_lowercase();
+        // NuGet reads `\` as a separator and unescapes `%XX` in an entry name, so such a name may be
+        // another path to it than to NORA: a .nuspec named that way is refused, not guessed.
+        let escaped = name.contains(&b'\\') || name.contains(&b'%');
+        if escaped
+            && (lower.ends_with(b".nuspec") || unescape_percent(&lower).ends_with(b".nuspec"))
+        {
+            return Err(Nuspec(
+                "an entry name with `\\` or `%` names a .nuspec, which NuGet reads as another path",
+            ));
+        }
+        if !escaped && !name.contains(&b'/') && lower.ends_with(b".nuspec") {
             if found.is_some() {
                 return Err(ImportedPackageError::SeveralNuspecs);
             }
@@ -3408,9 +3438,15 @@ fn root_nuspec(
         }
         at += 46 + name_len + skip;
     }
+    if at != directory.len() {
+        return Err(NotAZip("the central directory holds more than its entries"));
+    }
     let (method, crc, packed, size, local) = found.ok_or(ImportedPackageError::NoNuspec)?;
     if size > NUSPEC_MAX {
         return Err(Nuspec("larger than 1 MiB"));
+    }
+    if local + 30 > directory_at {
+        return Err(NotAZip("the .nuspec runs into the central directory"));
     }
     zip.seek(SeekFrom::Start(local))?;
     let mut header = [0u8; 30];
@@ -3419,6 +3455,9 @@ fn root_nuspec(
         return Err(NotAZip("bad local header"));
     }
     let skip = le16(&header, 26).unwrap_or(0) + le16(&header, 28).unwrap_or(0);
+    if local + 30 + skip + packed > directory_at {
+        return Err(NotAZip("the .nuspec runs into the central directory"));
+    }
     zip.seek(SeekFrom::Current(skip as i64))?;
     let packed_body = zip.take(packed);
     let mut nuspec = Vec::new();
@@ -3439,10 +3478,39 @@ fn root_nuspec(
     Ok(nuspec)
 }
 
+/// `name` with each `%XX` replaced by the byte it stands for, as NuGet unescapes an archive entry
+/// name; a `%` not followed by two hex digits stays as it is.
+fn unescape_percent(name: &[u8]) -> Vec<u8> {
+    let hex = |at: usize| name.get(at).and_then(|&b| char::from(b).to_digit(16));
+    let mut out = Vec::with_capacity(name.len());
+    let mut at = 0;
+    while let Some(&b) = name.get(at) {
+        match (b, hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            _ => {
+                out.push(b);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
 /// The record of a .nuspec: `package/metadata`'s id, version (normalized), description, authors
 /// and dependency groups — a `<dependencies>` without groups is one group for every framework.
+///
+/// The id and version are the ones NuGet reads (#1210; measured with NuGet.Packaging 5.11–7.0,
+/// `tests/fixtures/nuget-identity`): NuGet takes the first `metadata` child of the root whatever
+/// its namespace, and in it the first `id` and `version` in the namespace an unprefixed name has
+/// there. Where that could pick another package than this reading, the manifest is refused: a
+/// second `metadata`, an `id` or `version` given twice or in another namespace, markup inside
+/// them, a document type declaration, or a document that is not one well-formed element.
 fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
     use quick_xml::events::{BytesStart, Event};
+    use quick_xml::name::{QName, ResolveResult};
     use ImportedPackageError::Nuspec;
     fn attribute(element: &BytesStart, name: &[u8]) -> String {
         element
@@ -3455,16 +3523,36 @@ fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
             })
             .unwrap_or_default()
     }
+    /// The namespace `name` has where the reader stands: `None` for none.
+    fn namespace(
+        reader: &quick_xml::NsReader<&[u8]>,
+        name: QName,
+    ) -> Result<Option<Vec<u8>>, ImportedPackageError> {
+        match reader.resolver().resolve_element(name).0 {
+            ResolveResult::Unbound => Ok(None),
+            ResolveResult::Bound(ns) => Ok(Some(ns.as_ref().to_vec())),
+            ResolveResult::Unknown(_) => Err(Nuspec("an element name has an undeclared prefix")),
+        }
+    }
 
-    let mut reader = quick_xml::Reader::from_reader(nuspec);
-    reader.config_mut().trim_text(true);
+    let mut reader = quick_xml::NsReader::from_reader(nuspec);
+    reader.config_mut().check_comments = true;
+    reader.config_mut().check_end_names = true;
     let mut record = HostedRecord::default();
     let mut path: Vec<Vec<u8>> = Vec::new();
     // The group the dependencies being read belong to, and the one of dependencies listed
     // without a group.
     let (mut group, mut flat): (Option<usize>, Option<usize>) = (None, None);
+    // The namespace NuGet reads the fields of `metadata` in, once `metadata` is seen.
+    let mut fields_namespace: Option<Option<Vec<u8>>> = None;
+    let (mut roots, mut metadatas) = (0usize, 0usize);
+    // For the id and for the version: how many `metadata` holds in any namespace, and the value of
+    // the one in the fields' namespace.
+    let mut identity: [(usize, Option<String>); 2] = Default::default();
+    let mut first_event = true;
     loop {
         let event = reader.read_event()?;
+        let at_start = std::mem::replace(&mut first_event, false);
         let (element, empty) = match &event {
             Event::Start(e) => (e, false),
             Event::Empty(e) => (e, true),
@@ -3472,27 +3560,79 @@ fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
                 path.pop();
                 continue;
             }
+            // NuGet reads a .nuspec with DTD processing prohibited.
+            Event::DocType(_) => return Err(Nuspec("a document type declaration is not read")),
+            Event::Decl(_) if !at_start => {
+                return Err(Nuspec("an XML declaration after the start"))
+            }
+            Event::Text(text) if path.is_empty() => {
+                if !text
+                    .iter()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                {
+                    return Err(Nuspec("text outside the root element"));
+                }
+                continue;
+            }
+            Event::CData(_) | Event::GeneralRef(_) if path.is_empty() => {
+                return Err(Nuspec("text outside the root element"))
+            }
             // A document that ends inside an element is cut short.
             Event::Eof if path.is_empty() => break,
             Event::Eof => return Err(Nuspec("not well-formed XML")),
             _ => continue,
         };
+        for attr in element.attributes().with_checks(true) {
+            attr.map_err(quick_xml::Error::InvalidAttr)?;
+        }
+        if path.is_empty() {
+            roots += 1;
+            if roots > 1 {
+                return Err(Nuspec("more than one root element"));
+            }
+            if element.local_name().as_ref() != b"package" {
+                return Err(Nuspec("the root element is not package"));
+            }
+        }
         let name = element.local_name().as_ref().to_vec();
+        if path.len() == 1 && name == b"metadata" {
+            metadatas += 1;
+            if metadatas > 1 {
+                return Err(Nuspec("more than one metadata element"));
+            }
+            // What an unprefixed name resolves to here is the default namespace at `metadata`.
+            fields_namespace = Some(namespace(&reader, QName(b"id"))?);
+        }
         let parents: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
         match (parents.as_slice(), name.as_slice()) {
-            (
-                [b"package", b"metadata"],
-                field @ (b"id" | b"version" | b"description" | b"authors"),
-            ) if !empty => {
+            ([b"package", b"metadata"], field @ (b"id" | b"version")) => {
+                let in_fields_namespace =
+                    Some(namespace(&reader, element.name())?) == fields_namespace;
+                let text = if empty {
+                    String::new()
+                } else {
+                    let raw = reader.read_text(element.name())?.decode()?.into_owned();
+                    // NuGet reads the text of every node inside; NORA reads text alone.
+                    if raw.contains('<') {
+                        return Err(Nuspec("the id or version holds markup"));
+                    }
+                    quick_xml::escape::unescape(&raw)?.into_owned()
+                };
+                let slot = &mut identity[usize::from(field == b"version")];
+                slot.0 += 1;
+                if in_fields_namespace {
+                    slot.1 = Some(text);
+                }
+                // `read_text` consumed the end tag; an empty element has none.
+                continue;
+            }
+            ([b"package", b"metadata"], field @ (b"description" | b"authors")) if !empty => {
                 let text = reader.read_text(element.name())?.decode()?.into_owned();
                 let text = quick_xml::escape::unescape(&text)?.trim().to_string();
                 match field {
-                    b"id" => record.id = text,
-                    b"version" => record.version = text,
                     b"description" => record.description = text,
                     _ => record.authors = text,
                 }
-                // `read_text` consumed the end tag.
                 continue;
             }
             ([b"package", b"metadata", b"dependencies"], b"group") => {
@@ -3526,6 +3666,18 @@ fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
             path.push(name);
         }
     }
+    let [(ids, id), (versions, version)] = identity;
+    if ids != 1 || versions != 1 {
+        return Err(Nuspec("names its id or its version other than once"));
+    }
+    let (Some(id), Some(version)) = (id, version) else {
+        return Err(Nuspec("names its id or its version in another namespace"));
+    };
+    // NuGet keeps the id as written and trims the version.
+    record.id = id;
+    record.version = version
+        .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+        .to_string();
     let normalized = crate::curation::nuget_version_key(&record.version)
         .ok_or(Nuspec("names no NuGet version"))?;
     if record.id.is_empty() || !is_valid_package_id(&record.id.to_lowercase()) {
