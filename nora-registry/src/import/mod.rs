@@ -1600,6 +1600,19 @@ mod integration_tests {
         arts: Vec<(String, Vec<u8>)>,
         state: &std::path::Path,
     ) -> ImportResult {
+        import_as_on(storage, rt, format, arts, state, false).await
+    }
+
+    /// [`import_as`], taking the S3 branch of the transfer (no `stat` before it) when `on_s3`, as
+    /// `nora import` does on an S3 store.
+    async fn import_as_on(
+        storage: &crate::storage::Storage,
+        rt: crate::registry_type::RegistryType,
+        format: &str,
+        arts: Vec<(String, Vec<u8>)>,
+        state: &std::path::Path,
+        on_s3: bool,
+    ) -> ImportResult {
         let src = FakeSource {
             arts,
             stream_err: false,
@@ -1622,7 +1635,7 @@ mod integration_tests {
             &resume,
             opts(false),
             4,
-            false,
+            on_s3,
         )
         .await
         .unwrap()
@@ -4190,19 +4203,131 @@ mod integration_tests {
                 ("Good/Good.1.0.0.nupkg".to_string(), nupkg("Good", "1.0.0")),
             ]
         };
-        let h = harness("nuget-identity").await;
-        let state = tempfile::tempdir().unwrap();
         let rt = crate::registry_type::RegistryType::Nuget;
-        let res = import_as(&h.storage, rt, "nuget", arts(), state.path()).await;
-        assert_eq!((res.imported, res.failed), (1, 2), "{res:?}");
-        let stored = h.storage.list("nuget/").await.unwrap();
-        assert!(!stored.is_empty());
-        for key in &stored {
-            assert!(key.contains("good"), "{key}: {stored:?}");
+        // Local; S3, whose transfer writes without a `stat` first; GCS, which takes the other
+        // branch. What the store holds is read from the raw store where there is one.
+        let h = harness("nuget-identity").await;
+        let (s3, s3_raw, _) = crate::test_helpers::list_counting_storage("s3");
+        let (gcs, gcs_raw, _) = crate::test_helpers::list_counting_storage("gcs");
+        let raw_keys = |raw: &std::sync::Arc<object_store::memory::InMemory>| {
+            let raw = std::sync::Arc::clone(raw);
+            async move {
+                use futures::TryStreamExt;
+                use object_store::ObjectStore;
+                let mut keys: Vec<String> = raw
+                    .list(None)
+                    .map_ok(|m| m.location.to_string())
+                    .try_collect()
+                    .await
+                    .unwrap();
+                keys.sort();
+                keys
+            }
+        };
+        for (backend, storage, on_s3, raw) in [
+            ("local", &h.storage, false, None),
+            ("s3", &s3, true, Some(&s3_raw)),
+            ("gcs", &gcs, false, Some(&gcs_raw)),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let stored = || async {
+                match raw {
+                    Some(raw) => raw_keys(raw).await,
+                    None => storage.list("nuget/").await.unwrap(),
+                }
+            };
+            let res = import_as_on(storage, rt, "nuget", arts(), state.path(), on_s3).await;
+            assert_eq!((res.imported, res.failed), (1, 2), "{backend}: {res:?}");
+            let first = stored().await;
+            assert!(!first.is_empty(), "{backend}");
+            for key in &first {
+                let lower = key.to_lowercase();
+                assert!(
+                    !lower.contains("corp.a") && !lower.contains("public.b"),
+                    "{backend}: {key}: {first:?}"
+                );
+            }
+            let again = import_as_on(storage, rt, "nuget", arts(), state.path(), on_s3).await;
+            assert_eq!(again.failed, 2, "{backend}: {again:?}");
+            assert_eq!(stored().await, first, "{backend}");
         }
-        let again = import_as(&h.storage, rt, "nuget", arts(), state.path()).await;
-        assert_eq!(again.failed, 2, "{again:?}");
-        assert_eq!(h.storage.list("nuget/").await.unwrap(), stored);
+    }
+
+    /// A package an earlier NORA imported is not read again by a later run (#1210): with the
+    /// repository marked finished, or with the package in the journal of an unfinished run, the
+    /// run skips it without downloading it and leaves what is stored as it is. Only from a clean
+    /// state is the package read, and refused. What an earlier writer stored is not re-checked.
+    #[tokio::test]
+    async fn a_package_an_earlier_run_imported_is_not_read_again() {
+        let ns = "http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd";
+        let two_metadata = format!(
+            r#"<package xmlns="{ns}" xmlns:x="urn:x"><x:metadata><id>Public.B</id><version>9.9.9</version></x:metadata><metadata><id>Corp.A</id><version>1.0.0</version><authors>a</authors><description>d</description></metadata></package>"#
+        );
+        let path = "Corp.A/Corp.A.1.0.0.nupkg";
+        let body = zip(&[("Corp.A.nuspec", two_metadata.as_bytes(), true)]);
+        let rt = crate::registry_type::RegistryType::Nuget;
+        let art = ArtifactRef {
+            repo: "nuget-local".into(),
+            path: path.into(),
+            name: "Corp.A.1.0.0.nupkg".into(),
+            size: Some(body.len() as u64),
+            sha256: Some(hex::encode(Sha256::digest(&body))),
+            sha1: None,
+        };
+        let layout::Mapping::Key(key) = layout::map_artifact(rt, &art) else {
+            panic!("no key for {path}");
+        };
+        for state in ["done", "progress", "clean"] {
+            let h = harness(&format!("nuget-earlier-{state}")).await;
+            // What an earlier writer left under the key.
+            h.storage.put(&key, b"earlier bytes").await.unwrap();
+            let source = ReposSource {
+                repos: vec![(
+                    RepoRef {
+                        name: "nuget-local".into(),
+                        format: "nuget".into(),
+                    },
+                    vec![(path.to_string(), body.clone())],
+                )],
+            };
+            match state {
+                "done" => h
+                    .resume
+                    .mark_repo_done("nuget-local", layout::LAYOUT)
+                    .await
+                    .unwrap(),
+                "progress" => {
+                    let mut journal = h.resume.open_journal("nuget-local").await.unwrap();
+                    journal
+                        .record(&key, art.sha256.as_deref().unwrap())
+                        .await
+                        .unwrap();
+                    journal.sync().await.unwrap();
+                }
+                _ => {}
+            }
+            let run = RunContext {
+                source: &source,
+                host: "host",
+                storage: &h.storage,
+                curation: &h.curation,
+                temp_dir: &h.temp_dir,
+                resume: &h.resume,
+                opts: opts(false),
+                concurrency: 1,
+                on_s3: false,
+            };
+            let repos = source.list_repositories().await.unwrap();
+            let res = import_repos(&run, &repos).await;
+            assert_eq!(res.imported, 0, "{state}: {res:?}");
+            let expected_failed = usize::from(state == "clean");
+            assert_eq!(res.failed, expected_failed, "{state}: {res:?}");
+            assert_eq!(
+                h.storage.get(&key).await.unwrap().as_ref(),
+                b"earlier bytes",
+                "{state}"
+            );
+        }
     }
 
     /// What makes a name hosted is read before an upstream is asked for it: a store that cannot
