@@ -4854,6 +4854,150 @@ mod integration_tests {
             .contains("semVerLevel=2.0.0"));
     }
 
+    /// A search names a package in the ways NuGet's search syntax allows — a field, a quoted value,
+    /// one word among several — and every part of `q` that could be a package id is checked (#1330):
+    /// an internal name written in any of them is answered locally and never reaches the host. That
+    /// holds for a namespace pattern and for an exact reserved id, with punctuation around the name;
+    /// a query of public words is still asked of the host.
+    #[tokio::test]
+    async fn an_internal_name_anywhere_in_q_is_not_sent_to_the_host() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let upstream = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "totalHits": 0, "data": [] })),
+            )
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.curation.internal_namespaces = vec!["corp*".to_string()];
+            cfg.nuget.hosted_ids = vec!["acme.tools".to_string()];
+        });
+        let named = [
+            "packageid:corp.lib",
+            "id:corp.lib",
+            "PackageId:Corp.Lib",
+            "%22corp.lib%22",
+            "json%20corp.lib",
+            "corp.lib,json",
+            "tags:x%20corp.lib",
+            "(corp.lib)",
+            "acme.tools",
+            "acme.tools.",
+            "id:acme.tools.",
+            "_acme.tools",
+            "acme.tools.extra",
+            "my.acme.tools",
+            "json%20%22acme.tools%22",
+        ];
+        for q in named {
+            for endpoint in ["query", "autocomplete"] {
+                let path = format!("/nuget/v3/{endpoint}?q={q}");
+                let resp = send(&ctx.app, Method::GET, &path, "").await;
+                assert_eq!(resp.status(), StatusCode::OK, "{path}");
+                let asked = upstream.received_requests().await.unwrap_or_default();
+                assert!(asked.is_empty(), "{path} asked the host: {asked:?}");
+            }
+        }
+        // The versions form names one package: an id that is not one is not sent either.
+        for id in [
+            "%22corp.lib%22",
+            "acme.tools.",
+            "x%20acme.tools",
+            "public%20pkg",
+        ] {
+            let path = format!("/nuget/v3/autocomplete?id={id}");
+            let resp = send(&ctx.app, Method::GET, &path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let asked = upstream.received_requests().await.unwrap_or_default();
+            assert!(asked.is_empty(), "{path} asked the host: {asked:?}");
+        }
+        for path in [
+            "/nuget/v3/query?q=json",
+            "/nuget/v3/query?q=newtonsoft.json%20packageid:serilog",
+            "/nuget/v3/autocomplete?q=serilog",
+            "/nuget/v3/autocomplete?id=serilog",
+        ] {
+            let before = upstream.received_requests().await.unwrap_or_default().len();
+            let resp = send(&ctx.app, Method::GET, path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let after = upstream.received_requests().await.unwrap_or_default().len();
+            assert_eq!(
+                after,
+                before + 1,
+                "{path} is a public search, asked of the host"
+            );
+        }
+    }
+
+    /// Turning the isolation off by its own setting leaves the others: with no internal namespaces a
+    /// reserved id still stays local, and without an upstream nothing is sent at all (#1330).
+    #[tokio::test]
+    async fn each_rule_keeps_a_name_local_on_its_own() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let upstream = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "totalHits": 0, "data": [] })),
+            )
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.curation.internal_namespaces = Vec::new();
+            cfg.nuget.hosted_ids = vec!["acme.tools".to_string()];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/nuget/v3/query?q=packageid:acme.tools",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/nuget/v3/query?q=packageid:corp.lib",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            upstream.received_requests().await.unwrap_or_default().len(),
+            1
+        );
+
+        let offline = create_test_context_with_config(|cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = None;
+        });
+        let resp = send(&offline.app, Method::GET, "/nuget/v3/query?q=json", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            upstream.received_requests().await.unwrap_or_default().len(),
+            1
+        );
+    }
+
     /// An empty pattern among the internal namespaces matches no absent term: the versions of a
     /// public package are still asked of the host (#1329).
     #[tokio::test]
