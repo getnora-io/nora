@@ -187,13 +187,13 @@ fn q_terms(q: &str) -> Option<Vec<&str>> {
 }
 
 /// What a local search matches ids against: the value of a leading `packageid:` or `id:` field
-/// (in any case, without its quotes) when `q` is one, `q` itself otherwise (#1330).
+/// when `q` is one, `q` itself otherwise — trimmed and without the quotes around it (#1330).
 fn local_query(q: &str) -> &str {
     let trimmed = q.trim();
     let value = trimmed.split_once(':').and_then(|(field, value)| {
         matches!(field.to_ascii_lowercase().as_str(), "packageid" | "id").then_some(value)
     });
-    value.map_or(q, |value| value.trim().trim_matches('"'))
+    value.map_or(trimmed, str::trim).trim_matches('"')
 }
 
 /// Whether any of `terms` names a package NORA keeps to itself: an internal namespace, a reserved
@@ -4945,9 +4945,11 @@ mod integration_tests {
             cfg.nuget.autocomplete = format!("{uri}/autocomplete");
             cfg.nuget.search_service = format!("{uri}/query");
             cfg.curation.internal_namespaces = vec!["corp*".to_string()];
-            cfg.nuget.hosted_ids = vec!["acme.tools".to_string()];
+            cfg.nuget.hosted_ids = vec!["acme.tools".to_string(), "kite.lib".to_string()];
         });
         let named = [
+            "packageid:Kite.Lib",
+            "KITE.LIB",
             "packageid:corp.lib",
             "id:corp.lib",
             "PackageId:Corp.Lib",
@@ -5042,6 +5044,7 @@ mod integration_tests {
         assert_eq!(super::local_query(" id:corp.lib "), "corp.lib");
         assert_eq!(super::local_query("tags:corp"), "tags:corp");
         assert_eq!(super::local_query("json"), "json");
+        assert_eq!(super::local_query(" \"corp.lib\" "), "corp.lib");
     }
 
     /// Turning the isolation off by its own setting leaves the others: with no internal namespaces a
