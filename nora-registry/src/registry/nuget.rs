@@ -3511,7 +3511,7 @@ fn unescape_percent(name: &[u8]) -> Vec<u8> {
 /// and dependency groups — a `<dependencies>` without groups is one group for every framework.
 ///
 /// The id and version are the ones NuGet reads (#1210; measured with NuGet.Packaging 5.11–7.0,
-/// `tests/fixtures/nuget-identity`): NuGet takes the first `metadata` child of the root whatever
+/// `testdata/nuget/identity`): NuGet takes the first `metadata` child of the root whatever
 /// its namespace, and in it the first `id` and `version` in the namespace an unprefixed name has
 /// there. Where that could pick another package than this reading, the manifest is refused: a
 /// second `metadata`, an `id` or `version` given twice or in another namespace, markup inside
@@ -4414,11 +4414,11 @@ mod integration_tests {
         }
     }
 
-    /// What NuGet read from each file of `tests/fixtures/nuget-identity` (see its `expected.tsv`):
+    /// What NuGet read from each file of `testdata/nuget/identity` (see its `expected.tsv`):
     /// `Some((id, version))`, or `None` where NuGet refused the file.
     fn nuget_reads() -> Vec<(String, Option<(String, String)>)> {
         let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nuget-identity");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
         std::fs::read_to_string(dir.join("expected.tsv"))
             .unwrap()
             .lines()
@@ -4439,7 +4439,7 @@ mod integration_tests {
     /// archive of `nupkg/` carries.
     fn nora_reads(name: &str) -> Option<(String, String)> {
         let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nuget-identity");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
         let record = if name.starts_with('z') {
             let file = std::fs::File::open(dir.join(format!("nupkg/{name}.nupkg"))).unwrap();
             super::root_nuspec(std::io::BufReader::new(file))

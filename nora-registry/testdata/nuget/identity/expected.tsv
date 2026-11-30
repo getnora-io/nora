@@ -1,5 +1,5 @@
-# What NuGet.Packaging reads from each file: NuspecReader.GetId()/GetVersion() for nuspec/, PackageArchiveReader.GetIdentity() and GetNuspecFile() for nupkg/.
-# Measured with NuGet.Packaging 5.11.6, 6.14.0 and 7.0.1 on .NET 8: the same output for every file. Format: name<TAB>[id]|normalized version[|manifest] or ERROR <type>.
+# Regenerate: docker run --rm -v "$PWD/nora-registry/testdata/nuget/identity:/w" -w /tmp mcr.microsoft.com/dotnet/sdk:8.0 sh -c 'cp /w/Program.cs /w/NugetReads.csproj . && dotnet run -c Release -p:NuGetPackagingVersion=6.14.0 -- /w 2>/dev/null' > nora-registry/testdata/nuget/identity/expected.tsv
+# What NuGet.Packaging reads from each file (Program.cs). Measured with 5.11.6, 6.14.0 and 7.0.1 on .NET 8: the same output for every file.
 01-plain	[Corp.A]|1.0.0
 02-old-ns	[Corp.A]|1.0.0
 03-no-ns	[Corp.A]|1.0.0
