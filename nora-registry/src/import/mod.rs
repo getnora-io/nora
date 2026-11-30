@@ -4162,6 +4162,49 @@ mod integration_tests {
         );
     }
 
+    /// A .nupkg NuGet would read as another package than NORA is not imported (#1210): one whose
+    /// .nuspec has a second `metadata`, or whose only .nuspec is named with a `\` (a path in a
+    /// folder to NuGet). Each fails on its own, leaving none of its keys; the valid package beside
+    /// them is imported; and the same run again ends the same way and changes nothing stored.
+    #[tokio::test]
+    async fn a_nupkg_nuget_reads_as_another_package_is_not_imported() {
+        let ns = "http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd";
+        let two_metadata = format!(
+            r#"<package xmlns="{ns}" xmlns:x="urn:x"><x:metadata><id>Public.B</id><version>9.9.9</version></x:metadata><metadata><id>Corp.A</id><version>1.0.0</version><authors>a</authors><description>d</description></metadata></package>"#
+        );
+        let plain = |id: &str| {
+            format!(
+                r#"<package xmlns="{ns}"><metadata><id>{id}</id><version>1.0.0</version><authors>a</authors><description>d</description></metadata></package>"#
+            )
+        };
+        let arts = || {
+            vec![
+                (
+                    "Corp.A/Corp.A.1.0.0.nupkg".to_string(),
+                    zip(&[("Corp.A.nuspec", two_metadata.as_bytes(), true)]),
+                ),
+                (
+                    "Public.B/Public.B.1.0.0.nupkg".to_string(),
+                    zip(&[("sub\\Public.B.nuspec", plain("Public.B").as_bytes(), true)]),
+                ),
+                ("Good/Good.1.0.0.nupkg".to_string(), nupkg("Good", "1.0.0")),
+            ]
+        };
+        let h = harness("nuget-identity").await;
+        let state = tempfile::tempdir().unwrap();
+        let rt = crate::registry_type::RegistryType::Nuget;
+        let res = import_as(&h.storage, rt, "nuget", arts(), state.path()).await;
+        assert_eq!((res.imported, res.failed), (1, 2), "{res:?}");
+        let stored = h.storage.list("nuget/").await.unwrap();
+        assert!(!stored.is_empty());
+        for key in &stored {
+            assert!(key.contains("good"), "{key}: {stored:?}");
+        }
+        let again = import_as(&h.storage, rt, "nuget", arts(), state.path()).await;
+        assert_eq!(again.failed, 2, "{again:?}");
+        assert_eq!(h.storage.list("nuget/").await.unwrap(), stored);
+    }
+
     /// What makes a name hosted is read before an upstream is asked for it: a store that cannot
     /// answer leaves the request unanswered (503), and the name is not handed to the upstream.
     #[tokio::test]

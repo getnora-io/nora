@@ -4252,6 +4252,98 @@ mod integration_tests {
         }
     }
 
+    /// What NuGet read from each file of `tests/fixtures/nuget-identity` (see its `expected.tsv`):
+    /// `Some((id, version))`, or `None` where NuGet refused the file.
+    fn nuget_reads() -> Vec<(String, Option<(String, String)>)> {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nuget-identity");
+        std::fs::read_to_string(dir.join("expected.tsv"))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let (name, read) = line.split_once('\t').unwrap();
+                let read = read.strip_prefix('[').map(|rest| {
+                    let (id, rest) = rest.split_once("]|").unwrap();
+                    let version = rest.split('|').next().unwrap();
+                    (id.to_string(), version.to_string())
+                });
+                (name.to_string(), read)
+            })
+            .collect()
+    }
+
+    /// The identity NORA reads from fixture `name`: a manifest of `nuspec/`, or the manifest the
+    /// archive of `nupkg/` carries.
+    fn nora_reads(name: &str) -> Option<(String, String)> {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nuget-identity");
+        let record = if name.starts_with('z') {
+            let file = std::fs::File::open(dir.join(format!("nupkg/{name}.nupkg"))).unwrap();
+            super::root_nuspec(std::io::BufReader::new(file))
+                .and_then(|nuspec| super::parse_nuspec(&nuspec))
+        } else {
+            super::parse_nuspec(&std::fs::read(dir.join(format!("nuspec/{name}.nuspec"))).unwrap())
+        };
+        record.ok().map(|r| (r.id, r.version))
+    }
+
+    /// A package's identity is the one NuGet reads from it (#1210): on every file NuGet was run on,
+    /// NORA either refuses it or reads the same id, exactly, and the same version. Where NuGet would
+    /// read another package than NORA authorizes — a second `metadata` or `id`, one in another
+    /// namespace, a `\` or `%XX` in an archive entry name, a central directory that does not reach
+    /// its end record — NORA refuses, also where the two happen to agree.
+    #[test]
+    fn a_package_identity_is_the_one_nuget_reads_or_none() {
+        let reads = nuget_reads();
+        assert!(reads.len() >= 57, "{}", reads.len());
+        for (name, nuget) in &reads {
+            if let Some(nora) = nora_reads(name) {
+                assert_eq!(
+                    Some(&nora),
+                    nuget.as_ref(),
+                    "{name}: NORA reads {nora:?}, NuGet {nuget:?}"
+                );
+            }
+        }
+        let ambiguous = [
+            "04-two-metadata",
+            "05-two-id",
+            "06-id-other-ns",
+            "18-two-version",
+            "19-metadata-other-ns-first",
+            "21-id-own-xmlns",
+            "23-metadata-prefixed-root-default-other",
+            "30-metadata-after-xmetadata-ns-same",
+            "z13-percent-slash",
+            "z17-percent-ext",
+            "z21-body-into-directory",
+        ];
+        for name in ambiguous {
+            assert!(reads.iter().any(|(n, _)| n == name), "{name}");
+            assert_eq!(nora_reads(name), None, "{name}");
+        }
+        let plain = [
+            "01-plain",
+            "02-old-ns",
+            "03-no-ns",
+            "13-version-four",
+            "20-id-attr-ns",
+            "22-metadata-prefixed-default-same",
+            "25-version-newline",
+            "32-version-label-case",
+            "z01-plain",
+            "z03-sub-and-root",
+            "z06-upper-ext",
+            "z10-other-name",
+            "z15-stored",
+            "z16-local-name-differs",
+        ];
+        for name in plain {
+            assert!(nora_reads(name).is_some(), "{name}");
+        }
+    }
+
     /// The key an imported package is stored under is its package's own (#1210), named as a client
     /// asks for it: id and normalized version in lowercase.
     #[test]
