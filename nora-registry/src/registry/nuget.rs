@@ -4417,8 +4417,7 @@ mod integration_tests {
     /// What NuGet read from each file of `testdata/nuget/identity` (see its `expected.tsv`):
     /// `Some((id, version))`, or `None` where NuGet refused the file.
     fn nuget_reads() -> Vec<(String, Option<(String, String)>)> {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
         std::fs::read_to_string(dir.join("expected.tsv"))
             .unwrap()
             .lines()
@@ -4438,8 +4437,7 @@ mod integration_tests {
     /// The identity NORA reads from fixture `name`: a manifest of `nuspec/`, or the manifest the
     /// archive of `nupkg/` carries.
     fn nora_reads(name: &str) -> Option<(String, String)> {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
         let record = if name.starts_with('z') {
             let file = std::fs::File::open(dir.join(format!("nupkg/{name}.nupkg"))).unwrap();
             super::root_nuspec(std::io::BufReader::new(file))
