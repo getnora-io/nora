@@ -266,6 +266,8 @@ fn build_context_full(
             enabled: true,
             max_file_size: 1_048_576, // 1 MB
             cache_control: "no-cache".to_string(),
+            proxies: Default::default(),
+            proxy_timeout: 5,
         },
         gems: GemsConfig::default(),
         terraform: TerraformConfig::default(),
