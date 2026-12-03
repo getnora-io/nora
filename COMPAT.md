@@ -16,7 +16,7 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Cargo | ✅ | ✅ | `crates.io` (sparse index) | hosted + proxy (sparse index) |
 | PyPI | ✅ | ✅ | `pypi.org/simple/` | hosted + proxy |
 | Go Modules | ✅ | — | `proxy.golang.org` | proxy only (modules immutable, push not in protocol) |
-| Raw files | ❌ | ✅ | — (no upstream) | hosted only; conditional `PUT`/`GET` (ETag, `If-Match`, `If-None-Match`) on every backend; upload verification via `Repr-Digest` (RFC 9530) |
+| Raw files | ⚠️ | ✅ | — (none by default) | hosted; pull-through per path prefix via `[raw.proxies]` / `NORA_RAW_PROXIES` (off by default); conditional `PUT`/`GET` (ETag, `If-Match`, `If-None-Match`) on every backend; upload verification via `Repr-Digest` (RFC 9530) |
 | RubyGems | ✅ | ❌ | `rubygems.org` | proxy only — `gem push` not implemented |
 | Terraform | ✅ | — | `registry.terraform.io` | proxy only; client configuration notes in COMPAT.md |
 | Ansible Galaxy | ✅ | ❌ | `galaxy.ansible.com` | proxy only — `ansible-galaxy collection publish` not implemented |
@@ -173,6 +173,37 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Create-only (`If-None-Match: *`) | Full | Returns 412 if resource exists |
 | Directory listing | — | Not implemented |
 | Immutability | Full | Default; re-upload returns 409 unless conditional headers used |
+| Pull-through proxy | Full | Per path prefix via `[raw.proxies]` / `NORA_RAW_PROXIES`; off by default |
+
+Pull-through: `[raw.proxies]` maps a path prefix to an upstream URL, in the form of
+`[rpm.proxies]` (a URL, or a table with `url` and `auth`; `NORA_RAW_PROXIES=name=url|user:pass,…`).
+
+```toml
+[raw.proxies]
+hashicorp = "https://releases.hashicorp.com"
+github = "https://github.com"
+```
+
+`GET /raw/hashicorp/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip` is fetched on a miss from
+`https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`, stored with
+its sha-256 pin, and served as a stored file is (ETag, `If-None-Match`, `Range`, streamed pin
+check). A path below the base URL's own path keeps that path; no query string is sent.
+
+- A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
+  with `.`, and not `-`. Any other key stops the start.
+- A stored file is immutable: it is never fetched again and never revalidated.
+- Redirects are followed (GitHub release assets redirect to another host); the client gets the
+  file, never the `Location`.
+- `raw.max_file_size` applies: a larger upstream file is answered 413 and not stored.
+  `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds one download.
+- An upstream 404 is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
+  open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
+- `PUT` and `DELETE` under a prefix answer 409. `HEAD` answers from storage only: a file not
+  fetched yet is 404.
+- The curation blocklist applies before the upstream is asked. A path in an internal namespace is
+  served from storage only and never asked of the upstream.
+- No digest quarantine: `curation.quarantine` does not hold raw files.
+- Parallel first requests for one file each download it; the first stored copy is kept.
 
 ## RubyGems
 
