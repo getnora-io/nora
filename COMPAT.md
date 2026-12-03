@@ -191,14 +191,16 @@ check). A path below the base URL's own path keeps that path; no query string is
 
 - A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
   with `.`, and not `-`. Any other key stops the start.
-- A stored file is immutable: it is never fetched again and never revalidated.
+- A stored file is immutable: it is never fetched again unless it is deleted, and never
+  revalidated.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`.
 - `raw.max_file_size` applies: a larger upstream file is answered 413 and not stored.
   `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds one download.
 - An upstream 404 is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
   open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
-- `PUT` and `DELETE` under a prefix answer 409. `HEAD` answers from storage only: a file not
+- `PUT` under a prefix answers 409. `DELETE` removes the stored copy, so the next `GET` fetches the
+  file again; `DELETE` of a file not stored is 404. `HEAD` answers from storage only: a file not
   fetched yet is 404.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
