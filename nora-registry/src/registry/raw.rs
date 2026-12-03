@@ -162,7 +162,7 @@ async fn download(
         Ok(stored) => serve(&state, &key, path, &headers, stored, pull).await,
         Err(crate::storage::StorageError::NotFound) => match upstream {
             Some((entry, rest)) if !internal => {
-                if let Err(response) = fill(&state, &key, &path, entry, rest).await {
+                if let Err(response) = shared_fill(&state, &key, &path, entry, rest).await {
                     return response;
                 }
                 match state.storage.get_reader(&key).await {
@@ -181,6 +181,38 @@ async fn download(
             tracing::error!(error = %e, key = %key, "Failed to read raw artifact");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+/// [`fill`], shared by parallel first requests for `key` while `server.proxy_coalesce` is on: one
+/// downloads and the others wait for it. A refusal answers only the request that met it; a request
+/// whose leader failed fills on its own.
+async fn shared_fill(
+    state: &AppState,
+    key: &str,
+    path: &str,
+    entry: &RepoProxyEntry,
+    rest: &str,
+) -> Result<(), Response> {
+    if !state.config.server.proxy_coalesce {
+        return fill(state, key, path, entry, rest).await;
+    }
+    let mut refusal = None;
+    let refused = &mut refusal;
+    let budget = crate::proxy_coalesce::follower_budget(state.config.raw.proxy_timeout);
+    let filled = state
+        .raw_fills
+        .coalesced(key, "raw", budget, move || async move {
+            fill(state, key, path, entry, rest)
+                .await
+                .map_err(|response| *refused = Some(response))
+                .ok()
+        })
+        .await;
+    match (filled, refusal) {
+        (Some(()), _) => Ok(()),
+        (None, Some(response)) => Err(response),
+        (None, None) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
 
@@ -2678,6 +2710,58 @@ mod proxy_tests {
             ctx.state.storage.pin("raw/up/tool/1.0/tool.zip").await,
             Some(sha256)
         );
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn parallel_first_requests_for_one_file_share_one_upstream_download() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow.zip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"slowbytes".to_vec())
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |cfg| cfg.server.proxy_coalesce = true);
+
+        let responses = futures::future::join_all(
+            (0..8).map(|_| send(&ctx.app, Method::GET, "/raw/up/slow.zip", "")),
+        )
+        .await;
+        for resp in responses {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"slowbytes");
+        }
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn without_coalescing_parallel_first_requests_each_download_and_one_is_kept() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow.zip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"slowbytes".to_vec())
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .expect(4)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |cfg| cfg.server.proxy_coalesce = false);
+
+        let responses = futures::future::join_all(
+            (0..4).map(|_| send(&ctx.app, Method::GET, "/raw/up/slow.zip", "")),
+        )
+        .await;
+        for resp in responses {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"slowbytes");
+        }
         assert_eq!(temp_files(&ctx), 0);
     }
 

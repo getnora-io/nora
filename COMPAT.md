@@ -203,7 +203,10 @@ check). A path below the base URL's own path keeps that path; no query string is
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
 - No digest quarantine: `curation.quarantine` does not hold raw files.
-- Parallel first requests for one file each download it; the first stored copy is kept.
+- Parallel first requests for one file share one upstream download while `server.proxy_coalesce`
+  is on (the default); the others wait for it and are served the stored file. A request whose
+  download failed answers with its own failure, and one that waited on it downloads on its own.
+  With `server.proxy_coalesce = false` each request downloads, and the first stored copy is kept.
 
 ## RubyGems
 

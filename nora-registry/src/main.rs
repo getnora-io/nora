@@ -523,6 +523,9 @@ pub struct AppState {
     /// Docker blob fills in flight, shared by every request for the blob (#1003).
     pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::BlobShare>,
     pub(crate) package_fills: proxy_coalesce::InflightMap<registry::PackageFill>,
+    /// Raw pull-through fills in flight: parallel first requests for one file share one
+    /// upstream download (#1065).
+    pub(crate) raw_fills: proxy_coalesce::InflightMap<()>,
     /// Docker manifest misses in flight: concurrent requests for a tag no upstream has share one
     /// round of upstream requests (#1192). In-memory and rebuildable.
     pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
@@ -3874,6 +3877,7 @@ async fn run_server(
         proxy_coalesce: proxy_coalesce::InflightMap::new(),
         blob_flights: proxy_coalesce::InflightMap::new(),
         package_fills: proxy_coalesce::InflightMap::new(),
+        raw_fills: proxy_coalesce::InflightMap::new(),
         manifest_flights: proxy_coalesce::InflightMap::new(),
         manifest_misses: Arc::new(registry::docker::MissCache::default()),
         digest_store,
