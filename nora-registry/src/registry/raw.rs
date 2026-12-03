@@ -6,9 +6,11 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::{RepoProxyEntry, UpstreamAuth};
+use crate::proxy_coalesce::{Flight, Lease};
+use crate::registry::spool::{spool_follower, SpoolFile, SpoolStatus};
 use crate::registry::{
-    content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_to_file, sha256_of_file,
-    stream_body_to_file, StreamOutcome, TempFileGuard, UpstreamMiss, Written,
+    content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
+    sha256_of_file, stream_body_to_file, StreamOutcome, TempFileGuard, UpstreamMiss,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -21,6 +23,7 @@ use axum::{
     Extension, Router,
 };
 use nora_registry::verified::verify_while_streaming;
+use tokio::sync::watch;
 
 /// Build the storage key for a Raw artifact at request-relative `path`.
 ///
@@ -162,18 +165,7 @@ async fn download(
         Ok(stored) => serve(&state, &key, path, &headers, stored, pull).await,
         Err(crate::storage::StorageError::NotFound) => match upstream {
             Some((entry, rest)) if !internal => {
-                if let Err(response) = shared_fill(&state, &key, &path, entry, rest).await {
-                    return response;
-                }
-                match state.storage.get_reader(&key).await {
-                    Ok(stored) => {
-                        serve(&state, &key, path, &headers, stored, Pull::ProxyFetch).await
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, key = %key, "Failed to read fetched raw artifact");
-                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                    }
-                }
+                pull_through(&state, &key, path.clone(), &headers, entry, rest).await
             }
             _ => StatusCode::NOT_FOUND.into_response(),
         },
@@ -184,51 +176,123 @@ async fn download(
     }
 }
 
-/// [`fill`], shared by parallel first requests for `key` while `server.proxy_coalesce` is on: one
-/// downloads and the others wait for it. A refusal answers only the request that met it; a request
-/// whose leader failed fills on its own.
-async fn shared_fill(
-    state: &AppState,
-    key: &str,
-    path: &str,
-    entry: &RepoProxyEntry,
-    rest: &str,
-) -> Result<(), Response> {
-    if !state.config.server.proxy_coalesce {
-        return fill(state, key, path, entry, rest).await;
-    }
-    let mut refusal = None;
-    let refused = &mut refusal;
-    let budget = crate::proxy_coalesce::follower_budget(state.config.raw.proxy_timeout);
-    state
-        .raw_fills
-        .coalesced(key, "raw", budget, move || async move {
-            fill(state, key, path, entry, rest)
-                .await
-                .map_err(|response| *refused = Some(response))
-                .ok()
-        })
-        .await;
-    refusal.map_or(Ok(()), Err)
+/// What a request joining a running fill needs: the spool file to open its own read handle on,
+/// the fill's progress, and the upstream's declared length.
+#[derive(Clone)]
+pub(crate) struct RawSpool {
+    path: std::path::PathBuf,
+    status: watch::Receiver<SpoolStatus>,
+    content_length: Option<u64>,
 }
 
-/// Store the upstream file of `rest` at `key`, unless another request stored it first. Nothing
-/// is stored when the upstream fails or the file is above `raw.max_file_size`.
-async fn fill(
+/// The part of a fill only the request that opened it keeps: the upstream body still to read,
+/// the spool it goes into, the fill's progress, and the read handle of its own response.
+struct OwnFill {
+    response: reqwest::Response,
+    spool: SpoolFile,
+    progress: watch::Sender<SpoolStatus>,
+    follower: tokio::fs::File,
+}
+
+/// Answer a file under a proxied prefix that is not stored, from a fill of the upstream file:
+/// streamed from the spool as it is written, or for a `Range`, cut from the stored file once the
+/// fill has stored it. Parallel requests share one fill while `server.proxy_coalesce` is on; a
+/// request whose shared fill failed opens a fill of its own.
+async fn pull_through(
     state: &AppState,
     key: &str,
+    path: String,
+    headers: &axum::http::HeaderMap,
+    entry: &RepoProxyEntry,
+    rest: &str,
+) -> Response {
+    for _attempt in 0..2 {
+        let mut refusal = None;
+        let opened = open_fill(state, &path, entry, rest, &mut refusal);
+        let flight = if state.config.server.proxy_coalesce {
+            let budget = crate::proxy_coalesce::follower_budget(state.config.raw.proxy_timeout);
+            state.raw_fills.leased(key, "raw", budget, || opened).await
+        } else {
+            opened
+                .await
+                .map(|(value, own)| Flight::Alone { value, own })
+        };
+        let (share, follower) = match flight {
+            Some(Flight::Leader { value, own, lease }) => {
+                (value, Some(spawn_fill(state, key, own, Some(lease))))
+            }
+            Some(Flight::Alone { value, own }) => (value, Some(spawn_fill(state, key, own, None))),
+            Some(Flight::Follower(share)) => {
+                if matches!(share.status.borrow().done, Some(Err(_))) {
+                    continue;
+                }
+                // An open handle survives the spool's later move into storage or its removal.
+                let follower = tokio::fs::File::open(&share.path).await.ok();
+                (share, follower)
+            }
+            None => {
+                return refusal.unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+        };
+        if headers.contains_key(header::RANGE) {
+            if !fill_stored(share.status).await {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            return match state.storage.get_reader(key).await {
+                Ok(stored) => serve(state, key, path, headers, stored, Pull::ProxyFetch).await,
+                Err(e) => {
+                    tracing::error!(error = %e, key = %key, "Failed to read fetched raw artifact");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            };
+        }
+        match follower {
+            Some(follower) => {
+                Pull::ProxyFetch.record(state, path);
+                return spool_response(state, key, follower, share);
+            }
+            None => match state.storage.get_reader(key).await {
+                Ok(stored) => {
+                    return serve(state, key, path, headers, stored, Pull::CacheHit).await
+                }
+                Err(crate::storage::StorageError::NotFound) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, key = %key, "Failed to read raw artifact");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            },
+        }
+    }
+    StatusCode::BAD_GATEWAY.into_response()
+}
+
+/// [`start_fill`], with a refusal handed back through `refusal`: the shape
+/// [`crate::proxy_coalesce::InflightMap::leased`] takes.
+async fn open_fill(
+    state: &AppState,
     path: &str,
     entry: &RepoProxyEntry,
     rest: &str,
-) -> Result<(), Response> {
+    refusal: &mut Option<Response>,
+) -> Option<(RawSpool, OwnFill)> {
+    start_fill(state, path, entry, rest)
+        .await
+        .map_err(|response| *refusal = Some(response))
+        .ok()
+}
+
+/// Open the upstream file of `rest` and the spool it is written into. A refusal answers only
+/// the request that met it: the upstream failed, or declared a file above `raw.max_file_size`.
+async fn start_fill(
+    state: &AppState,
+    path: &str,
+    entry: &RepoProxyEntry,
+    rest: &str,
+) -> Result<(RawSpool, OwnFill), Response> {
     let Some(url) = upstream_url(entry.url(), rest) else {
         return Err(StatusCode::BAD_REQUEST.into_response());
     };
-    let limit = state.config.raw.max_file_size;
-    let temp_path =
-        raw_upload_temp_dir(&state.config.storage.path).join(uuid::Uuid::new_v4().to_string());
-    let mut temp_guard = TempFileGuard::new(temp_path.clone());
-    let written = proxy_fetch_to_file(
+    let response = proxy_fetch_response(
         &state.http_client,
         url.as_str(),
         std::time::Duration::from_secs(state.config.raw.proxy_timeout),
@@ -237,55 +301,176 @@ async fn fill(
             &state.circuit_breaker,
             BreakerScope::upstream(crate::registry_type::RegistryType::Raw, entry.url()),
         ),
-        (&temp_path, limit),
     )
-    .await;
-    match written {
-        Ok(Written::Stored) => {}
-        Ok(Written::TooLarge) => {
-            tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
-            return Err((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("Upstream file is larger than raw.max_file_size ({limit} bytes)"),
-            )
-                .into_response());
-        }
-        Ok(Written::Io(e)) => {
-            tracing::error!(error = %e, "Failed to write raw upstream temp file");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-        Err(e) => return Err(UpstreamMiss::of(&e).response("raw", path)),
+    .await
+    .map_err(|e| UpstreamMiss::of(&e).response("raw", path))?;
+    let limit = state.config.raw.max_file_size;
+    if response.content_length().is_some_and(|len| len > limit) {
+        tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Upstream file is larger than raw.max_file_size ({limit} bytes)"),
+        )
+            .into_response());
     }
-    let sha256 = sha256_of_file(&temp_path).await.map_err(|e| {
-        tracing::error!(error = %e, "Failed to hash raw upstream temp file");
+    let spool = SpoolFile::create(&raw_upload_temp_dir(&state.config.storage.path))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "Failed to create raw upstream spool file");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })?;
+    let follower = spool.follower().await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to open raw upstream spool file");
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     })?;
+    let (progress, status) = watch::channel(SpoolStatus::default());
+    let share = RawSpool {
+        path: spool.path.clone(),
+        status,
+        content_length: response.content_length(),
+    };
+    Ok((
+        share,
+        OwnFill {
+            response,
+            spool,
+            progress,
+            follower,
+        },
+    ))
+}
 
+/// Start the task that writes the upstream body into the spool and stores the file. It is
+/// detached from the request, so a client that goes away does not stop it; it is a cache write,
+/// so a stop waits for it; and it holds `lease`, so requests that come until the file is stored
+/// join this fill. Hands back the read handle of the response of the request that opened the
+/// fill.
+fn spawn_fill(
+    state: &AppState,
+    key: &str,
+    own: OwnFill,
+    lease: Option<Lease<RawSpool>>,
+) -> tokio::fs::File {
+    let OwnFill {
+        response,
+        spool,
+        progress,
+        follower,
+    } = own;
+    let (state, key) = (state.clone(), key.to_string());
+    let writes = state.cache_writes.clone();
+    writes.spawn("raw", async move {
+        let SpoolFile {
+            path,
+            file,
+            mut guard,
+        } = spool;
+        match write_spool(response, file, &progress, state.config.raw.max_file_size).await {
+            Ok(sha256) => {
+                progress.send_modify(|s| s.done = Some(Ok(())));
+                store(&state, &key, &path, &sha256, &mut guard).await;
+                drop(lease);
+            }
+            Err(reason) => {
+                tracing::warn!(key = %key, reason = %reason, "Raw upstream fill failed, not stored");
+                drop(guard);
+                // Released before the failure is announced, so a request that sees it opens a
+                // new fill instead of joining this one.
+                drop(lease);
+                progress.send_modify(|s| s.done = Some(Err(reason)));
+            }
+        }
+    });
+    follower
+}
+
+/// Write the body of `response` into `file`, flushed before `progress` counts it and synced at
+/// the end, and give its SHA-256. A body longer than `limit` bytes fails.
+async fn write_spool(
+    mut response: reqwest::Response,
+    mut file: tokio::fs::File,
+    progress: &watch::Sender<SpoolStatus>,
+    limit: u64,
+) -> Result<String, String> {
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    let mut hasher = sha2::Sha256::new();
+    let mut written: u64 = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        written = written.saturating_add(chunk.len() as u64);
+        if written > limit {
+            return Err(format!(
+                "upstream file is larger than raw.max_file_size ({limit} bytes)"
+            ));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        file.flush().await.map_err(|e| e.to_string())?;
+        progress.send_modify(|s| s.written = written);
+    }
+    // put_from_path commits by rename on the local backend: the bytes reach the disk first.
+    file.sync_all().await.map_err(|e| e.to_string())?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Store the spooled file at `path` as `key`, unless another request stored it first.
+async fn store(
+    state: &AppState,
+    key: &str,
+    path: &std::path::Path,
+    sha256: &str,
+    guard: &mut TempFileGuard,
+) {
     let lock = state.publish_lock(key);
-    let _guard = lock.lock().await;
+    let _held = lock.lock().await;
     if state.storage.stat(key).await.is_some() {
-        return Ok(());
+        return;
     }
-    match state
-        .storage
-        .put_from_path(key, &temp_path, Some(&sha256))
-        .await
-    {
+    match state.storage.put_from_path(key, path, Some(sha256)).await {
         Ok(()) => {
-            temp_guard.disarm();
+            guard.disarm();
             state.repo_index.invalidate("raw");
-            Ok(())
         }
-        Err(e) if name_taken(&e) => Err((
-            StatusCode::CONFLICT,
-            format!("Other files already use the name {path}"),
-        )
-            .into_response()),
-        Err(e) => {
-            tracing::error!(error = %e, key = %key, "Failed to store raw upstream file");
-            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
+        Err(e) => tracing::error!(error = %e, key = %key, "Failed to store raw upstream file"),
     }
+}
+
+/// Wait for the fill behind `status` to end: `true` when its file came whole and its task, which
+/// holds the sender until the store has ended, is over.
+async fn fill_stored(mut status: watch::Receiver<SpoolStatus>) -> bool {
+    let whole = status
+        .wait_for(|s| s.done.is_some())
+        .await
+        .is_ok_and(|s| matches!(s.done, Some(Ok(()))));
+    while whole && status.changed().await.is_ok() {}
+    whole
+}
+
+/// The response of a request served from a fill, read from the spool as it is written. The
+/// file has no hash yet, so there is no `ETag`.
+fn spool_response(
+    state: &AppState,
+    key: &str,
+    follower: tokio::fs::File,
+    share: RawSpool,
+) -> Response {
+    let stall = std::time::Duration::from_secs(state.config.raw.proxy_timeout + 30);
+    let mut builder = axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, guess_content_type(key))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
+    for (name, value) in download_safety_headers() {
+        builder = builder.header(name, value);
+    }
+    if let Some(len) = share.content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    builder
+        .body(nora_registry::verified::open_world_stream_body(
+            spool_follower(follower, share.status, 0, stall),
+        ))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Serve a stored file: `If-None-Match`, `Range` / `If-Range`, the streamed pin check and the
@@ -2580,8 +2765,16 @@ mod ranged_read_checks_pin_tests {
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
     use crate::test_helpers::{body_bytes, send, send_with_headers, TestContext};
-    use axum::http::{Method, StatusCode};
+    use axum::body::Body;
+    use axum::http::{header, Method, Response, StatusCode};
+    use axum::routing::get;
+    use axum::Router;
+    use futures::StreamExt;
+    use http_body_util::BodyExt;
     use sha2::Digest;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::watch;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2614,6 +2807,180 @@ mod proxy_tests {
             .count()
     }
 
+    /// The pin of `key` once a fill has stored it, waiting up to 5 s.
+    async fn stored_pin(ctx: &TestContext, key: &str) -> Option<String> {
+        for _ in 0..100 {
+            if let Some(pin) = ctx.state.storage.pin(key).await {
+                return Some(pin);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    /// The fill temp files left once every fill has ended, waiting up to 5 s for them to go.
+    async fn temp_files_after_fills(ctx: &TestContext) -> usize {
+        for _ in 0..100 {
+            if temp_files(ctx) == 0 {
+                return 0;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        temp_files(ctx)
+    }
+
+    /// An upstream that declares `first` and `rest` as its `Content-Length`, sends `first`, and
+    /// sends `rest` once the gate is opened; it counts the requests it gets.
+    async fn gated_upstream(
+        first: &'static [u8],
+        rest: &'static [u8],
+    ) -> (String, watch::Sender<bool>, Arc<AtomicUsize>) {
+        let (gate, opened) = watch::channel(false);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let app = Router::new().route(
+            "/{*rest}",
+            get(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut opened = opened.clone();
+                async move {
+                    let body = futures::stream::once(async move { Ok::<_, std::io::Error>(first) })
+                        .chain(futures::stream::once(async move {
+                            let _ = opened.wait_for(|open| *open).await;
+                            Ok(rest)
+                        }));
+                    Response::builder()
+                        .header(header::CONTENT_LENGTH, first.len() + rest.len())
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        (serve_upstream(app).await, gate, asked)
+    }
+
+    /// An upstream that breaks off its first answer after `body[..half]` and sends `body` whole
+    /// after that; it counts the requests it gets.
+    async fn breaking_upstream(body: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let app = Router::new().route(
+            "/{*rest}",
+            get(move || {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    let half = &body[..body.len() / 2];
+                    let parts = if first {
+                        futures::stream::once(async move { Ok(half) })
+                            .chain(futures::stream::once(async {
+                                // After the headers and the first part are out.
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                Err(std::io::Error::other("connection lost"))
+                            }))
+                            .boxed()
+                    } else {
+                        futures::stream::once(async move { Ok::<_, std::io::Error>(body) }).boxed()
+                    };
+                    Response::builder()
+                        .header(header::CONTENT_LENGTH, body.len())
+                        .body(Body::from_stream(parts))
+                        .unwrap()
+                }
+            }),
+        );
+        (serve_upstream(app).await, asked)
+    }
+
+    async fn serve_upstream(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn the_client_reads_the_first_bytes_before_the_upstream_sent_the_rest() {
+        let (upstream, gate, _) = gated_upstream(b"first part ", b"and the rest").await;
+        let ctx = proxied(&upstream, |_| {});
+
+        let resp = send(&ctx.app, Method::GET, "/raw/up/stream.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("etag").is_none());
+        assert_eq!(resp.headers()["content-length"], "23");
+        let mut body = resp.into_body().into_data_stream();
+        let head = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+            .await
+            .expect("bytes before the upstream sent the rest")
+            .unwrap()
+            .unwrap();
+        assert!(!head.is_empty() && b"first part ".starts_with(&head));
+
+        gate.send_replace(true);
+        let mut whole = head.to_vec();
+        while let Some(frame) = body.next().await {
+            whole.extend_from_slice(&frame.unwrap());
+        }
+        assert_eq!(whole, b"first part and the rest");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_goes_away_does_not_stop_the_fill() {
+        let (upstream, gate, asked) = gated_upstream(b"first ", b"rest").await;
+        let ctx = proxied(&upstream, |_| {});
+
+        let resp = send(&ctx.app, Method::GET, "/raw/up/left.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(resp);
+        gate.send_replace(true);
+
+        let sha256 = hex::encode(sha2::Sha256::digest(b"first rest"));
+        assert_eq!(
+            stored_pin(&ctx, "raw/up/left.bin").await,
+            Some(sha256.clone())
+        );
+        let hit = send(&ctx.app, Method::GET, "/raw/up/left.bin", "").await;
+        assert_eq!(
+            hit.headers()["etag"].to_str().unwrap(),
+            format!("\"{sha256}\"")
+        );
+        assert_eq!(&body_bytes(hit).await[..], b"first rest");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_request_during_the_fill_gets_the_same_bytes_from_one_download() {
+        let (upstream, gate, asked) = gated_upstream(b"shared ", b"bytes").await;
+        let ctx = proxied(&upstream, |cfg| cfg.server.proxy_coalesce = true);
+
+        let first = send(&ctx.app, Method::GET, "/raw/up/shared.bin", "").await;
+        let second = send(&ctx.app, Method::GET, "/raw/up/shared.bin", "").await;
+        gate.send_replace(true);
+        for resp in [first, second] {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"shared bytes");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_breaks_off_fails_the_body_stores_nothing_and_is_asked_again() {
+        let (upstream, asked) = breaking_upstream(b"0123456789").await;
+        let ctx = proxied(&upstream, |_| {});
+
+        let broken = send(&ctx.app, Method::GET, "/raw/up/cut.bin", "").await;
+        assert_eq!(broken.status(), StatusCode::OK);
+        assert!(broken.into_body().collect().await.is_err());
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
+        assert!(ctx.state.storage.stat("raw/up/cut.bin").await.is_none());
+
+        let whole = send(&ctx.app, Method::GET, "/raw/up/cut.bin", "").await;
+        assert_eq!(&body_bytes(whole).await[..], b"0123456789");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(stored_pin(&ctx, "raw/up/cut.bin").await.is_some());
+    }
+
     #[test]
     fn the_upstream_url_appends_the_path_as_segments_of_the_base() {
         let url = |base, rest| super::upstream_url(base, rest).map(|u| u.to_string());
@@ -2643,7 +3010,7 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_miss_is_fetched_stored_with_its_pin_and_served_from_storage_after() {
+    async fn a_miss_is_streamed_without_an_etag_then_stored_with_its_pin_and_served_from_storage() {
         let upstream = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/tool/1.0/tool.zip"))
@@ -2654,21 +3021,25 @@ mod proxy_tests {
         let ctx = proxied(&upstream.uri(), |_| {});
         let sha256 = hex::encode(sha2::Sha256::digest(b"zipbytes"));
 
-        for attempt in ["miss", "hit"] {
-            let resp = send(&ctx.app, Method::GET, "/raw/up/tool/1.0/tool.zip", "").await;
-            assert_eq!(resp.status(), StatusCode::OK, "{attempt}");
-            assert_eq!(
-                resp.headers()["etag"].to_str().unwrap(),
-                format!("\"{sha256}\""),
-                "{attempt}"
-            );
-            assert_eq!(&body_bytes(resp).await[..], b"zipbytes", "{attempt}");
-        }
+        let miss = send(&ctx.app, Method::GET, "/raw/up/tool/1.0/tool.zip", "").await;
+        assert_eq!(miss.status(), StatusCode::OK);
+        assert!(miss.headers().get("etag").is_none());
+        assert_eq!(miss.headers()["content-length"], "8");
+        assert_eq!(miss.headers()["content-disposition"], "attachment");
+        assert_eq!(&body_bytes(miss).await[..], b"zipbytes");
         assert_eq!(
-            ctx.state.storage.pin("raw/up/tool/1.0/tool.zip").await,
-            Some(sha256)
+            stored_pin(&ctx, "raw/up/tool/1.0/tool.zip").await,
+            Some(sha256.clone())
         );
-        assert_eq!(temp_files(&ctx), 0);
+
+        let hit = send(&ctx.app, Method::GET, "/raw/up/tool/1.0/tool.zip", "").await;
+        assert_eq!(hit.status(), StatusCode::OK);
+        assert_eq!(
+            hit.headers()["etag"].to_str().unwrap(),
+            format!("\"{sha256}\"")
+        );
+        assert_eq!(&body_bytes(hit).await[..], b"zipbytes");
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
     }
 
     #[tokio::test]
@@ -2694,7 +3065,8 @@ mod proxy_tests {
             assert_eq!(resp.status(), StatusCode::OK);
             assert_eq!(&body_bytes(resp).await[..], b"slowbytes");
         }
-        assert_eq!(temp_files(&ctx), 0);
+        assert!(stored_pin(&ctx, "raw/up/slow.zip").await.is_some());
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
     }
 
     #[tokio::test]
@@ -2720,7 +3092,8 @@ mod proxy_tests {
             assert_eq!(resp.status(), StatusCode::OK);
             assert_eq!(&body_bytes(resp).await[..], b"slowbytes");
         }
-        assert_eq!(temp_files(&ctx), 0);
+        assert!(stored_pin(&ctx, "raw/up/slow.zip").await.is_some());
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
     }
 
     #[tokio::test]
@@ -2788,26 +3161,32 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_file_above_the_size_limit_is_refused_and_not_stored() {
-        let declared = MockServer::start().await;
+    async fn a_declared_file_above_the_size_limit_is_refused_and_not_stored() {
+        let upstream = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec()))
-            .mount(&declared)
+            .mount(&upstream)
             .await;
-        let undeclared = chunked_upstream(b"0123456789").await;
+        let ctx = proxied(&upstream.uri(), |cfg| cfg.raw.max_file_size = 4);
 
-        for (label, upstream) in [("declared", declared.uri()), ("undeclared", undeclared)] {
-            let ctx = proxied(&upstream, |cfg| cfg.raw.max_file_size = 4);
-            let resp = send(&ctx.app, Method::GET, "/raw/up/big.bin", "").await;
-            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "{label}");
-            let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
-            assert!(body.contains("raw.max_file_size"), "{label}: {body}");
-            assert!(
-                ctx.state.storage.stat("raw/up/big.bin").await.is_none(),
-                "{label}"
-            );
-            assert_eq!(temp_files(&ctx), 0, "{label}");
-        }
+        let resp = send(&ctx.app, Method::GET, "/raw/up/big.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("raw.max_file_size"), "{body}");
+        assert!(ctx.state.storage.stat("raw/up/big.bin").await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_file_that_passes_the_size_limit_fails_its_body_and_is_not_stored() {
+        let upstream = chunked_upstream(b"0123456789").await;
+        let ctx = proxied(&upstream, |cfg| cfg.raw.max_file_size = 4);
+
+        let resp = send(&ctx.app, Method::GET, "/raw/up/big.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.into_body().collect().await.is_err());
+        assert_eq!(temp_files_after_fills(&ctx).await, 0);
+        assert!(ctx.state.storage.stat("raw/up/big.bin").await.is_none());
     }
 
     #[tokio::test]
@@ -2871,6 +3250,8 @@ mod proxy_tests {
 
         let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
         assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        assert!(stored_pin(&ctx, "raw/up/tool.zip").await.is_some());
         let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
         assert_eq!(delete.status(), StatusCode::NO_CONTENT);
         assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
@@ -2878,7 +3259,7 @@ mod proxy_tests {
         let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
         assert_eq!(get.status(), StatusCode::OK);
         assert_eq!(&body_bytes(get).await[..], b"tool");
-        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_some());
+        assert!(stored_pin(&ctx, "raw/up/tool.zip").await.is_some());
 
         let delete = send(&ctx.app, Method::DELETE, "/raw/up/never.zip", "").await;
         assert_eq!(delete.status(), StatusCode::NOT_FOUND);

@@ -185,9 +185,11 @@ github = "https://github.com"
 ```
 
 `GET /raw/hashicorp/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip` is fetched on a miss from
-`https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`, stored with
-its sha-256 pin, and served as a stored file is (ETag, `If-None-Match`, `Range`, streamed pin
-check). A path below the base URL's own path keeps that path; no query string is sent.
+`https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`. The first
+request gets the file as it comes from the upstream, while NORA writes it and then stores it with
+its sha-256 pin; that response has no `ETag`, because the hash is known only at the end. Later
+requests get the stored file (ETag, `If-None-Match`, `Range`, streamed pin check). A path below
+the base URL's own path keeps that path; no query string is sent.
 
 - A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
   with `.`, and not `-`. Any other key stops the start.
@@ -195,8 +197,16 @@ check). A path below the base URL's own path keeps that path; no query string is
   revalidated.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`.
-- `raw.max_file_size` applies: a larger upstream file is answered 413 and not stored.
-  `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds one download.
+- A `Range` request for a file not stored waits for the whole download, then gets its range of the
+  stored file.
+- A client that goes away does not stop the download: the file is stored, and the next request
+  gets the stored file.
+- `raw.max_file_size` applies: an upstream file that declares a larger length is answered 413. A
+  body with no declared length is stopped when it passes the limit, and its response fails. In
+  both cases nothing is stored.
+- `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds the whole download,
+  body included, so a large file needs a larger value. A download that fails mid-body fails its
+  response, stores nothing, and the next request downloads again.
 - An upstream 404 is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
   open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
 - `PUT` under a prefix answers 409. `DELETE` removes the stored copy, so the next `GET` fetches the
@@ -208,9 +218,12 @@ check). A path below the base URL's own path keeps that path; no query string is
 - A global `curation.min_release_age` is refused at startup while `[raw.proxies]` is set, even with
   a quarantine: an upstream file has no publish date NORA reads.
 - Parallel first requests for one file share one upstream download while `server.proxy_coalesce`
-  is on (the default); the others wait for it and are served the stored file. A request whose
-  download failed answers with its own failure, and one that waited on it downloads on its own.
-  With `server.proxy_coalesce = false` each request downloads, and the first stored copy is kept.
+  is on (the default): a request that comes during the download gets the same bytes as they
+  come. A request whose download was refused before its body (an upstream error, a declared length
+  above the limit) answers with its own refusal, and the requests that waited on it open one new
+  download. A request that joined a download that failed opens a new one. With
+  `server.proxy_coalesce = false` each request downloads and streams its own copy, and the first
+  stored copy is kept.
 
 ## RubyGems
 
