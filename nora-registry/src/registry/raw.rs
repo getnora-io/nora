@@ -773,9 +773,6 @@ async fn delete_file(
     if !state.config.raw.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if proxied(&state, &path).is_some() {
-        return proxied_repo_conflict();
-    }
 
     let key = storage_key(&path);
     if validate_storage_key(&key).is_err() {
@@ -2886,20 +2883,46 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_write_under_a_proxied_prefix_is_a_conflict_and_elsewhere_works() {
+    async fn an_upload_under_a_proxied_prefix_is_a_conflict_and_elsewhere_works() {
         let upstream = never_asked().await;
         let ctx = proxied(&upstream.uri(), |_| {});
 
         let put = send(&ctx.app, Method::PUT, "/raw/up/a.zip", "x").await;
         assert_eq!(put.status(), StatusCode::CONFLICT);
-        let delete = send(&ctx.app, Method::DELETE, "/raw/up/a.zip", "").await;
-        assert_eq!(delete.status(), StatusCode::CONFLICT);
         assert!(ctx.state.storage.stat("raw/up/a.zip").await.is_none());
 
         let put = send(&ctx.app, Method::PUT, "/raw/mine/a.zip", "x").await;
         assert_eq!(put.status(), StatusCode::OK);
         let get = send(&ctx.app, Method::GET, "/raw/mine/a.zip", "").await;
         assert_eq!(&body_bytes(get).await[..], b"x");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_copy_is_fetched_again_on_the_next_request() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tool.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tool".to_vec()))
+            .expect(2)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_some());
+
+        let delete = send(&ctx.app, Method::DELETE, "/raw/up/never.zip", "").await;
+        assert_eq!(delete.status(), StatusCode::NOT_FOUND);
+        let put = send(&ctx.app, Method::PUT, "/raw/up/tool.zip", "x").await;
+        assert_eq!(put.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
