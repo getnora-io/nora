@@ -81,6 +81,56 @@ fn upstream_url(base: &str, rest: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
+/// What curation makes of a read of a path.
+enum Curated {
+    /// Refused, with this answer.
+    Refused(Response),
+    /// In an internal namespace (#733): operator-owned, so not curated, and never asked of the
+    /// upstream of a proxied prefix.
+    Internal,
+    /// Allowed.
+    Open,
+}
+
+/// The curation check of a read of `path`, raw files being name = path with no version.
+fn curated(
+    state: &AppState,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+    publish_date: Option<i64>,
+) -> Curated {
+    let internal = crate::curation::is_internal_namespace(
+        &state.curation().curation_engine,
+        crate::curation::RegistryType::Raw,
+        path,
+    );
+    if internal {
+        return Curated::Internal;
+    }
+    match crate::curation::check_download(
+        &state.curation().curation_engine,
+        state.bypass_token().as_deref(),
+        headers,
+        crate::curation::RegistryType::Raw,
+        path,
+        crate::curation::RequestVersion::Unspecified,
+        publish_date,
+    ) {
+        Some(response) => Curated::Refused(response),
+        None => Curated::Open,
+    }
+}
+
+/// 413 for an upstream file that declares a length above `limit`.
+fn upstream_too_large(url: &reqwest::Url, limit: u64) -> Response {
+    tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("Upstream file is larger than raw.max_file_size ({limit} bytes)"),
+    )
+        .into_response()
+}
+
 /// How a served download is counted.
 #[derive(Clone, Copy)]
 enum Pull {
@@ -134,27 +184,11 @@ async fn download(
 
     let publish_date = crate::curation::extract_mtime_as_publish_date(&state.storage, &key).await;
 
-    // Curation check — raw files are treated as name=path, no version. #733: an internal-namespace
-    // file is operator-owned — skip curation and serve the local copy below; the upstream of a
-    // proxied prefix is never asked for one, so a missing one 404s.
-    let internal = crate::curation::is_internal_namespace(
-        &state.curation().curation_engine,
-        crate::curation::RegistryType::Raw,
-        &path,
-    );
-    if !internal {
-        if let Some(response) = crate::curation::check_download(
-            &state.curation().curation_engine,
-            state.bypass_token().as_deref(),
-            &headers,
-            crate::curation::RegistryType::Raw,
-            &path,
-            crate::curation::RequestVersion::Unspecified,
-            publish_date,
-        ) {
-            return response;
-        }
-    }
+    let internal = match curated(&state, &path, &headers, publish_date) {
+        Curated::Refused(response) => return response,
+        Curated::Internal => true,
+        Curated::Open => false,
+    };
 
     let upstream = proxied(&state, &path);
     let pull = match upstream {
@@ -294,7 +328,7 @@ async fn start_fill(
     };
     let response = proxy_fetch_response(
         &state.http_client,
-        url.as_str(),
+        (&reqwest::Method::GET, url.as_str()),
         std::time::Duration::from_secs(state.config.raw.proxy_timeout),
         entry.auth().map(UpstreamAuth::Basic),
         (
@@ -306,12 +340,7 @@ async fn start_fill(
     .map_err(|e| UpstreamMiss::of(&e).response("raw", path))?;
     let limit = state.config.raw.max_file_size;
     if response.content_length().is_some_and(|len| len > limit) {
-        tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("Upstream file is larger than raw.max_file_size ({limit} bytes)"),
-        )
-            .into_response());
+        return Err(upstream_too_large(&url, limit));
     }
     let spool = SpoolFile::create(&raw_upload_temp_dir(&state.config.storage.path))
         .await
@@ -987,7 +1016,11 @@ async fn delete_file(
     }
 }
 
-async fn check_exists(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+async fn check_exists(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     if !state.config.raw.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -1014,8 +1047,60 @@ async fn check_exists(State(state): State<AppState>, Path(path): Path<String>) -
                 .expect("valid response")
                 .into_response()
         }
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => match proxied(&state, &path) {
+            Some((entry, rest)) => match curated(&state, &path, &headers, None) {
+                Curated::Open => upstream_head(&state, &key, &path, entry, rest).await,
+                Curated::Internal => StatusCode::NOT_FOUND.into_response(),
+                Curated::Refused(response) => response,
+            },
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
     }
+}
+
+/// Answer `HEAD` of a file not stored under a proxied prefix from a `HEAD` to the upstream, with
+/// its declared length and no `ETag`. Nothing is stored and no download starts.
+async fn upstream_head(
+    state: &AppState,
+    key: &str,
+    path: &str,
+    entry: &RepoProxyEntry,
+    rest: &str,
+) -> Response {
+    let Some(url) = upstream_url(entry.url(), rest) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let response = match proxy_fetch_response(
+        &state.http_client,
+        (&reqwest::Method::HEAD, url.as_str()),
+        std::time::Duration::from_secs(state.config.raw.proxy_timeout),
+        entry.auth().map(UpstreamAuth::Basic),
+        (
+            &state.circuit_breaker,
+            BreakerScope::upstream(crate::registry_type::RegistryType::Raw, entry.url()),
+        ),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(e) => return UpstreamMiss::of(&e).response("raw", path),
+    };
+    // `reqwest::Response::content_length` is the size of the body, which a `HEAD` answer has not.
+    let declared = content_length(response.headers());
+    let limit = state.config.raw.max_file_size;
+    if declared.is_some_and(|len| len > limit) {
+        return upstream_too_large(&url, limit);
+    }
+    let mut builder = axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, guess_content_type(key))
+        .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
+    if let Some(len) = declared {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    builder
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Where streamed raw uploads are written before commit, under the storage path.
@@ -2789,10 +2874,10 @@ mod proxy_tests {
         })
     }
 
-    /// An upstream that answers every GET and must not be asked.
+    /// An upstream that answers every request and must not be asked.
     async fn never_asked() -> MockServer {
         let upstream = MockServer::start().await;
-        Mock::given(method("GET"))
+        Mock::given(wiremock::matchers::any())
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream".to_vec()))
             .expect(0)
             .mount(&upstream)
@@ -3290,8 +3375,10 @@ mod proxy_tests {
             cfg.curation.internal_namespaces = vec!["up/corp-*".to_string()];
         });
 
-        let resp = send(&ctx.app, Method::GET, "/raw/up/corp-tool.zip", "").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        for verb in [Method::GET, Method::HEAD] {
+            let resp = send(&ctx.app, verb.clone(), "/raw/up/corp-tool.zip", "").await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{verb}");
+        }
     }
 
     #[tokio::test]
@@ -3310,8 +3397,10 @@ mod proxy_tests {
             cfg.curation.blocklist_path = Some(blocklist);
         });
 
-        let resp = send(&ctx.app, Method::GET, "/raw/up/blocked.zip", "").await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        for verb in [Method::GET, Method::HEAD] {
+            let resp = send(&ctx.app, verb.clone(), "/raw/up/blocked.zip", "").await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{verb}");
+        }
     }
 
     #[tokio::test]
@@ -3339,12 +3428,51 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_head_of_a_cold_path_is_404_and_does_not_ask_the_upstream() {
-        let upstream = never_asked().await;
+    async fn a_head_of_a_file_not_stored_asks_the_upstream_head_and_stores_nothing() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/tool.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec()))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/gone.zip"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&upstream)
+            .await;
         let ctx = proxied(&upstream.uri(), |_| {});
 
-        let resp = send(&ctx.app, Method::HEAD, "/raw/up/cold.zip", "").await;
+        let resp = send(&ctx.app, Method::HEAD, "/raw/up/tool.zip", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-length"], "10");
+        assert_eq!(resp.headers()["content-type"], "application/zip");
+        assert!(resp.headers().get("etag").is_none());
+        let resp = send(&ctx.app, Method::HEAD, "/raw/up/gone.zip", "").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn a_head_of_a_file_that_declares_a_length_above_the_limit_is_413() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec()))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |cfg| cfg.raw.max_file_size = 4);
+
+        let resp = send(&ctx.app, Method::HEAD, "/raw/up/big.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -3353,8 +3481,10 @@ mod proxy_tests {
         let ctx = proxied(&upstream.uri(), |_| {});
 
         for uri in ["/raw/other/file.zip", "/raw/up", "/raw/upx/file.zip"] {
-            let resp = send(&ctx.app, Method::GET, uri, "").await;
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+            for verb in [Method::GET, Method::HEAD] {
+                let resp = send(&ctx.app, verb.clone(), uri, "").await;
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{verb} {uri}");
+            }
         }
     }
 }

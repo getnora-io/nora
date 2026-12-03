@@ -608,7 +608,7 @@ pub(crate) async fn proxy_fetch_hop(
 ) -> Result<Hopped, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
+        (&reqwest::Method::GET, url),
         (timeout, Retry::Once, On429::NotFound),
         auth,
         None,
@@ -638,7 +638,7 @@ where
 {
     proxy_fetch_core_with(
         client,
-        url,
+        (&reqwest::Method::GET, url),
         (timeout, Retry::Once, On429::NotFound),
         auth,
         extra_headers,
@@ -695,7 +695,7 @@ impl Retry {
 /// error of its status.
 async fn proxy_fetch_core_with<T, F, Fut, R>(
     client: &reqwest::Client,
-    url: &str,
+    (method, url): (&reqwest::Method, &str),
     (timeout, retry, on_429): (Duration, Retry, On429),
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
@@ -727,7 +727,7 @@ where
                 return Err(e);
             }
         }
-        let mut request = client.get(url).timeout(timeout);
+        let mut request = client.request(method.clone(), url).timeout(timeout);
         if let Some(value) = &auth_header {
             request = request.header(header::AUTHORIZATION, value.clone());
         }
@@ -872,7 +872,7 @@ pub(crate) async fn proxy_fetch_on_429(
 ) -> Result<Vec<u8>, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
+        (&reqwest::Method::GET, url),
         (timeout, Retry::Once, on_429),
         auth,
         None,
@@ -885,19 +885,19 @@ pub(crate) async fn proxy_fetch_on_429(
     .await
 }
 
-/// Open `url` and hand back its response once the headers are in, for a caller that reads the
-/// body itself. The breaker's verdict is given at the headers: a body that breaks off later is
-/// the caller's. `timeout` bounds the body too. An upstream `429` is a rate limit.
+/// Send `method` to `url` and hand back the response once the headers are in, for a caller that
+/// reads the body itself. The breaker's verdict is given at the headers: a body that breaks off
+/// later is the caller's. `timeout` bounds the body too. An upstream `429` is a rate limit.
 pub(crate) async fn proxy_fetch_response(
     client: &reqwest::Client,
-    url: &str,
+    (method, url): (&reqwest::Method, &str),
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
 ) -> Result<reqwest::Response, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
+        (method, url),
         (timeout, Retry::Once, On429::RateLimited),
         auth,
         None,
@@ -924,7 +924,7 @@ pub(crate) async fn proxy_fetch_text_with_retry(
 ) -> Result<String, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
+        (&reqwest::Method::GET, url),
         (timeout, retry, On429::NotFound),
         auth,
         extra_headers,

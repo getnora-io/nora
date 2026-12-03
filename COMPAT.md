@@ -210,8 +210,10 @@ the base URL's own path keeps that path; no query string is sent.
 - An upstream 404 is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
   open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
 - `PUT` under a prefix answers 409. `DELETE` removes the stored copy, so the next `GET` fetches the
-  file again; `DELETE` of a file not stored is 404. `HEAD` answers from storage only: a file not
-  fetched yet is 404.
+  file again; `DELETE` of a file not stored is 404.
+- `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`,
+  with no `ETag`; nothing is stored and no download starts. A declared length above
+  `raw.max_file_size` is 413.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
 - No digest quarantine: `curation.quarantine` does not hold raw files.
