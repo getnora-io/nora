@@ -16,11 +16,11 @@ pub struct RawConfig {
     pub cache_control: String,
     /// Pull-through upstreams: path prefix (the first segment after `/raw/`) → upstream base
     /// URL. A file under a prefix is fetched once on a miss and served from storage after;
-    /// uploads and deletes under it are refused.
+    /// uploads under it are refused.
     #[serde(default)]
     pub proxies: BTreeMap<String, RepoProxyEntry>,
     /// Seconds one upstream download may take, the body included.
-    #[serde(default = "super::go::default_go_zip_timeout")]
+    #[serde(default = "default_raw_proxy_timeout")]
     pub proxy_timeout: u64,
 }
 
@@ -36,6 +36,10 @@ fn default_raw_cache_control() -> String {
     "no-cache".to_string()
 }
 
+fn default_raw_proxy_timeout() -> u64 {
+    120
+}
+
 impl Default for RawConfig {
     fn default() -> Self {
         Self {
@@ -43,7 +47,7 @@ impl Default for RawConfig {
             max_file_size: 104_857_600,
             cache_control: default_raw_cache_control(),
             proxies: BTreeMap::new(),
-            proxy_timeout: super::go::default_go_zip_timeout(),
+            proxy_timeout: default_raw_proxy_timeout(),
         }
     }
 }
