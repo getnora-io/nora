@@ -200,7 +200,7 @@ async fn shared_fill(
     let mut refusal = None;
     let refused = &mut refusal;
     let budget = crate::proxy_coalesce::follower_budget(state.config.raw.proxy_timeout);
-    let filled = state
+    state
         .raw_fills
         .coalesced(key, "raw", budget, move || async move {
             fill(state, key, path, entry, rest)
@@ -209,11 +209,7 @@ async fn shared_fill(
                 .ok()
         })
         .await;
-    match (filled, refusal) {
-        (Some(()), _) => Ok(()),
-        (None, Some(response)) => Err(response),
-        (None, None) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-    }
+    refusal.map_or(Ok(()), Err)
 }
 
 /// Store the upstream file of `rest` at `key`, unless another request stored it first. Nothing
