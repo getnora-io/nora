@@ -1601,6 +1601,12 @@ impl Config {
                 "curation.min_release_age cannot hold the Hugging Face proxy: a Hub commit has no publish date NORA reads, and hf has no quarantine path. Unset curation.min_release_age, or disable [hf]. (#579)".to_string(),
             );
         }
+        // Raw: an upstream file has no publish date NORA reads, and raw has no quarantine path.
+        if self.curation.min_release_age.is_some() && self.is_enabled_proxy(RegistryType::Raw) {
+            errors.push(
+                "curation.min_release_age cannot hold the raw proxy: an upstream file has no publish date NORA reads, and raw has no quarantine path. Unset curation.min_release_age, or remove [raw.proxies]. (#1065)".to_string(),
+            );
+        }
         // Hugging Face has no curation section of its own, so NORA_CURATION_HF_* is read by
         // nothing: refused rather than ignored, as [curation.hf] is at load.
         for var in hf_curation_env_vars() {
@@ -5545,6 +5551,22 @@ proxies = [
         );
         // And only raw mounted: no proxy is served, nothing to refuse.
         assert!(load_toml("[curation]\nmin_release_age = \"3d\"\n", Some("raw")).is_ok());
+    }
+
+    #[test]
+    fn a_global_min_release_age_is_refused_with_a_raw_proxy_even_with_a_quarantine() {
+        let _lock = env_lock();
+        let curation = "[curation]\nmin_release_age = \"3d\"\nquarantine = \"enforce\"\n";
+        let proxied = format!("[raw.proxies]\ntools = \"http://127.0.0.1:9\"\n{curation}");
+        let errors = load_toml(&proxied, Some("raw")).expect_err("raw proxy with min_release_age");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cannot hold the raw proxy")),
+            "{errors:?}"
+        );
+        // Control: no [raw.proxies], the same curation starts.
+        assert!(load_toml(curation, Some("raw")).is_ok());
     }
 
     #[test]
