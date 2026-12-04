@@ -1200,23 +1200,12 @@ async fn check_exists(
         return StatusCode::BAD_REQUEST.into_response();
     }
     match state.storage.stat(&key).await {
-        Some(meta) => {
-            let mut builder = axum::http::Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_LENGTH, meta.size.to_string())
-                .header(header::CONTENT_TYPE, guess_content_type(&key))
-                .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
-            if let Some(hash) = state.storage.pin(&key).await {
-                builder = builder.header(header::ETAG, format!("\"{}\"", hash));
+        Some(meta) => match proxied(&state, &path) {
+            Some(upstream) if matches!(curated(&state, &path, &headers, None), Curated::Open) => {
+                checked_head(&state, &key, upstream, meta).await
             }
-            if meta.modified > 0 {
-                builder = builder.header(header::LAST_MODIFIED, format_http_date(meta.modified));
-            }
-            builder
-                .body(axum::body::Body::empty())
-                .expect("valid response")
-                .into_response()
-        }
+            _ => stored_head(&state, &key, meta).await,
+        },
         None => match proxied(&state, &path) {
             Some((entry, rest)) => match curated(&state, &path, &headers, None) {
                 Curated::Open => upstream_head(&state, &key, &path, entry, rest).await,
@@ -1224,6 +1213,54 @@ async fn check_exists(
                 Curated::Refused(response) => response,
             },
             None => StatusCode::NOT_FOUND.into_response(),
+        },
+    }
+}
+
+async fn stored_head(state: &AppState, key: &str, meta: crate::storage::FileMeta) -> Response {
+    let mut builder = axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, meta.size.to_string())
+        .header(header::CONTENT_TYPE, guess_content_type(key))
+        .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
+    if let Some(hash) = state.storage.pin(key).await {
+        builder = builder.header(header::ETAG, format!("\"{}\"", hash));
+    }
+    if meta.modified > 0 {
+        builder = builder.header(header::LAST_MODIFIED, format_http_date(meta.modified));
+    }
+    builder
+        .body(axum::body::Body::empty())
+        .expect("valid response")
+        .into_response()
+}
+
+async fn checked_head(
+    state: &AppState,
+    key: &str,
+    (entry, rest): (&RepoProxyEntry, &str),
+    meta: crate::storage::FileMeta,
+) -> Response {
+    let Some(url) = upstream_url(entry.url(), rest) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let validators = read_validators(&state.storage, &sidecar(key)).await;
+    let condition = condition(validators.as_ref());
+    match fetch(
+        state,
+        entry,
+        (&reqwest::Method::HEAD, &url),
+        Retry::Never,
+        condition,
+    )
+    .await
+    {
+        Ok(response) => relayed_head(state, key, &url, &response),
+        Err(e) => match unchanged(state, key, &e).await {
+            RawAnswer::Gone => StatusCode::NOT_FOUND.into_response(),
+            RawAnswer::Current | RawAnswer::Stale | RawAnswer::Fill(_) => {
+                stored_head(state, key, meta).await
+            }
         },
     }
 }
@@ -1252,11 +1289,20 @@ async fn upstream_head(
         Ok(response) => response,
         Err(e) => return UpstreamMiss::of(&e).response("raw", path),
     };
+    relayed_head(state, key, &url, &response)
+}
+
+fn relayed_head(
+    state: &AppState,
+    key: &str,
+    url: &reqwest::Url,
+    response: &reqwest::Response,
+) -> Response {
     // `reqwest::Response::content_length` is the size of the body, which a `HEAD` answer has not.
     let declared = content_length(response.headers());
     let limit = state.config.raw.max_file_size;
     if declared.is_some_and(|len| len > limit) {
-        return upstream_too_large(&url, limit);
+        return upstream_too_large(url, limit);
     }
     let mut builder = axum::http::Response::builder()
         .status(StatusCode::OK)
@@ -3849,6 +3895,53 @@ mod proxy_tests {
                 assert_eq!(&body_bytes(resp).await[..], b"old", "{code}");
             }
             upstream.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_of_a_stored_file_asks_the_upstream_head_on_its_validators() {
+        let upstream = MockServer::start().await;
+        for (file, answer) in [
+            ("same.zip", ResponseTemplate::new(304)),
+            (
+                "changed.zip",
+                ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec()),
+            ),
+            ("gone.zip", ResponseTemplate::new(404)),
+            ("down.zip", ResponseTemplate::new(500)),
+        ] {
+            Mock::given(method("HEAD"))
+                .and(path(format!("/{file}")))
+                .and(header("if-none-match", "\"v1\""))
+                .respond_with(answer)
+                .expect(1)
+                .mount(&upstream)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        for (file, status, length, etag) in [
+            ("same.zip", StatusCode::OK, Some("3"), true),
+            ("changed.zip", StatusCode::OK, Some("10"), false),
+            ("gone.zip", StatusCode::NOT_FOUND, None, false),
+            ("down.zip", StatusCode::OK, Some("3"), true),
+        ] {
+            let key = format!("raw/up/{file}");
+            stored_copy(&ctx, file, b"old", Some("\"v1\"")).await;
+            let resp = send(&ctx.app, Method::HEAD, &format!("/raw/up/{file}"), "").await;
+            assert_eq!(resp.status(), status, "{file}");
+            assert_eq!(resp.headers().get("etag").is_some(), etag, "{file}");
+            if let Some(length) = length {
+                assert_eq!(resp.headers()["content-length"], length, "{file}");
+            }
+            let kept = file != "gone.zip";
+            assert_eq!(ctx.state.storage.stat(&key).await.is_some(), kept, "{file}");
+            assert_eq!(sidecar_of(&ctx, &key).await.is_some(), kept, "{file}");
         }
     }
 
