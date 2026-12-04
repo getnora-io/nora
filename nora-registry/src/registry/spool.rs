@@ -1,7 +1,8 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-//! A temp file an upstream body is written into while responses read it as it grows.
+//! A temp file an upstream body is written into and hashed as it comes; raw responses read it as
+//! it grows.
 
 use crate::registry::{ProxyError, TempFileGuard};
 use axum::body::Bytes;
@@ -40,6 +41,43 @@ impl SpoolFile {
     pub(crate) async fn follower(&self) -> std::io::Result<tokio::fs::File> {
         tokio::fs::File::open(&self.path).await
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Unspooled {
+    #[error("upstream file is larger than the size limit")]
+    TooLarge,
+    #[error(transparent)]
+    Upstream(reqwest::Error),
+    #[error(transparent)]
+    Disk(std::io::Error),
+}
+
+/// Write the body of `response` into `file`, flushed before `on_written` counts it and synced at
+/// the end, and give its SHA-256. A body longer than `limit` bytes fails.
+pub(crate) async fn write_spool(
+    mut response: reqwest::Response,
+    mut file: tokio::fs::File,
+    mut on_written: impl FnMut(u64),
+    limit: u64,
+) -> Result<String, Unspooled> {
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    let mut hasher = sha2::Sha256::new();
+    let mut written: u64 = 0;
+    while let Some(chunk) = response.chunk().await.map_err(Unspooled::Upstream)? {
+        written = written.saturating_add(chunk.len() as u64);
+        if written > limit {
+            return Err(Unspooled::TooLarge);
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(Unspooled::Disk)?;
+        file.flush().await.map_err(Unspooled::Disk)?;
+        on_written(written);
+    }
+    // put_from_path commits by rename on the local backend: the bytes reach the disk first.
+    file.sync_all().await.map_err(Unspooled::Disk)?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Read a spool file as it is being written, ending when the spool reports completion.

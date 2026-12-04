@@ -7,11 +7,12 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::{RepoProxyEntry, UpstreamAuth};
 use crate::proxy_coalesce::{Flight, Lease};
-use crate::registry::spool::{spool_follower, SpoolFile, SpoolStatus};
+use crate::registry::spool::{spool_follower, write_spool, SpoolFile, SpoolStatus, Unspooled};
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
-    read_validators, sha256_of_file, stream_body_to_file, validators_key, write_validator_sidecar,
-    ProxyError, Retry, StreamOutcome, TempFileGuard, Timeouts, UpstreamMiss, Validators,
+    read_validators, sha256_of_file, stream_body_to_file, stream_temp_dir, upstream_too_large,
+    validators_key, write_validator_sidecar, ProxyError, Retry, StreamOutcome, TempFileGuard,
+    Timeouts, UpstreamMiss, Validators,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -148,16 +149,6 @@ fn curated(
         Some(response) => Curated::Refused(response),
         None => Curated::Open,
     }
-}
-
-/// 413 for an upstream file that declares a length above `limit`.
-fn upstream_too_large(url: &reqwest::Url, limit: u64) -> Response {
-    tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
-    (
-        StatusCode::PAYLOAD_TOO_LARGE,
-        format!("Upstream file is larger than raw.max_file_size ({limit} bytes)"),
-    )
-        .into_response()
 }
 
 /// How a served download is counted.
@@ -522,9 +513,9 @@ async fn start_fill(
 ) -> Result<(RawSpool, OwnFill), Response> {
     let limit = state.config.raw.max_file_size;
     if response.content_length().is_some_and(|len| len > limit) {
-        return Err(upstream_too_large(url, limit));
+        return Err(upstream_too_large("raw", url.as_str(), limit));
     }
-    let spool = SpoolFile::create(&raw_upload_temp_dir(&state.config.storage.path))
+    let spool = SpoolFile::create(&stream_temp_dir(&state.config.storage.path))
         .await
         .map_err(|e| {
             tracing::error!(error = ?e, "Failed to create raw upstream spool file");
@@ -578,13 +569,21 @@ fn spawn_fill(
             file,
             mut guard,
         } = spool;
-        match write_spool(response, file, &progress, state.config.raw.max_file_size).await {
+        let limit = state.config.raw.max_file_size;
+        let on_written = |written| progress.send_modify(|s| s.written = written);
+        match write_spool(response, file, on_written, limit).await {
             Ok(sha256) => {
                 progress.send_modify(|s| s.done = Some(Ok(())));
                 store(&state, &key, (&path, &sha256), &validators, &mut guard).await;
                 drop(lease);
             }
-            Err(reason) => {
+            Err(unspooled) => {
+                let reason = match unspooled {
+                    Unspooled::TooLarge => format!(
+                        "upstream file is larger than raw.max_file_size ({limit} bytes)"
+                    ),
+                    other => other.to_string(),
+                };
                 tracing::warn!(key = %key, reason = %reason, "Raw upstream fill failed, not stored");
                 drop(guard);
                 // Released before the failure is announced, so a request that sees it opens a
@@ -595,35 +594,6 @@ fn spawn_fill(
         }
     });
     follower
-}
-
-/// Write the body of `response` into `file`, flushed before `progress` counts it and synced at
-/// the end, and give its SHA-256. A body longer than `limit` bytes fails.
-async fn write_spool(
-    mut response: reqwest::Response,
-    mut file: tokio::fs::File,
-    progress: &watch::Sender<SpoolStatus>,
-    limit: u64,
-) -> Result<String, String> {
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
-    let mut hasher = sha2::Sha256::new();
-    let mut written: u64 = 0;
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        written = written.saturating_add(chunk.len() as u64);
-        if written > limit {
-            return Err(format!(
-                "upstream file is larger than raw.max_file_size ({limit} bytes)"
-            ));
-        }
-        hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-        file.flush().await.map_err(|e| e.to_string())?;
-        progress.send_modify(|s| s.written = written);
-    }
-    // put_from_path commits by rename on the local backend: the bytes reach the disk first.
-    file.sync_all().await.map_err(|e| e.to_string())?;
-    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Store the spooled file at `path` as `key`, then its upstream `validators`.
@@ -914,7 +884,7 @@ async fn upload(
     // is enforced incrementally as frames arrive. Streamed BEFORE taking the
     // publish lock so a slow client cannot hold the key's lock for the
     // duration of a multi-GB transfer.
-    let temp_dir = raw_upload_temp_dir(&state.config.storage.path);
+    let temp_dir = stream_temp_dir(&state.config.storage.path);
     let temp_path = temp_dir.join(uuid::Uuid::new_v4().to_string());
     let mut temp_guard = TempFileGuard::new(temp_path.clone());
     let mut file = match tokio::fs::File::create(&temp_path).await {
@@ -1314,7 +1284,7 @@ fn relayed_head(
     let declared = content_length(response.headers());
     let limit = state.config.raw.max_file_size;
     if declared.is_some_and(|len| len > limit) {
-        return upstream_too_large(url, limit);
+        return upstream_too_large("raw", url.as_str(), limit);
     }
     let mut builder = axum::http::Response::builder()
         .status(StatusCode::OK)
@@ -1326,35 +1296,6 @@ fn relayed_head(
     builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-/// Where streamed raw uploads are written before commit, under the storage path.
-const RAW_UPLOAD_TEMP_SUBDIR: &str = "tmp/raw-uploads";
-
-/// Idle age after which a streamed raw upload's temp file is an orphan: the same
-/// bound as Docker proxy temp files (#580).
-const RAW_UPLOAD_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
-
-/// Remove streamed raw upload temp files orphaned by a crash mid-upload (SIGKILL,
-/// OOM) or a failed commit — nothing else ever removes them. Called at startup and
-/// every 5 minutes; an upload in progress keeps writing its file, so it is never
-/// this old.
-pub fn cleanup_upload_temp_dir(data_dir: &str) {
-    let dir = std::path::PathBuf::from(data_dir).join(RAW_UPLOAD_TEMP_SUBDIR);
-    let removed = super::remove_stale_temp_files(&dir, RAW_UPLOAD_TEMP_MAX_AGE);
-    if removed > 0 {
-        tracing::info!(removed, dir = %dir.display(), "Cleaned up stale raw upload temp files");
-    }
-}
-
-/// Temp directory for streamed raw uploads, created on demand. Lives inside
-/// the storage path so the local backend's commit is a same-filesystem rename.
-fn raw_upload_temp_dir(data_dir: &str) -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(data_dir).join(RAW_UPLOAD_TEMP_SUBDIR);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        tracing::error!(path = %dir.display(), error = %e, "failed to create raw upload temp directory");
-    }
-    dir
 }
 
 /// Format a Unix timestamp as an HTTP-date (RFC 7231 §7.1.1.1).
@@ -1428,34 +1369,6 @@ mod tests {
         );
         assert_eq!(format_http_date(8_210_266_876_800), "");
         assert_eq!(format_http_date(u64::MAX), "Wed, 31 Dec 1969 23:59:59 GMT");
-    }
-
-    /// A streamed upload orphaned by a crash is reaped once idle past the bound; a
-    /// file still being written is kept (#1055: a SIGKILL mid-PUT left them
-    /// forever).
-    #[test]
-    fn test_cleanup_upload_temp_dir_reaps_only_idle_files() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().to_str().unwrap();
-        let dir = raw_upload_temp_dir(root);
-        let orphan = dir.join("orphan");
-        let live = dir.join("live");
-        std::fs::write(&orphan, b"partial").unwrap();
-        std::fs::write(&live, b"partial").unwrap();
-        let idle = std::time::SystemTime::now()
-            - RAW_UPLOAD_TEMP_MAX_AGE
-            - std::time::Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&orphan)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(idle))
-            .unwrap();
-
-        cleanup_upload_temp_dir(root);
-
-        assert!(!orphan.exists(), "an idle orphan must be reaped");
-        assert!(live.exists(), "a file still being written must be kept");
     }
 
     #[test]
@@ -3074,7 +2987,7 @@ mod ranged_read_checks_pin_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
-    use crate::test_helpers::{body_bytes, send, send_with_headers, TestContext};
+    use crate::test_helpers::{body_bytes, chunked_upstream, send, send_with_headers, TestContext};
     use axum::body::Body;
     use axum::http::{header, Method, Response, StatusCode};
     use axum::routing::get;
@@ -3112,9 +3025,11 @@ mod proxy_tests {
 
     /// The fill temp files left in the storage path.
     fn temp_files(ctx: &TestContext) -> usize {
-        std::fs::read_dir(super::raw_upload_temp_dir(&ctx.state.config.storage.path))
-            .unwrap()
-            .count()
+        std::fs::read_dir(crate::registry::stream_temp_dir(
+            &ctx.state.config.storage.path,
+        ))
+        .unwrap()
+        .count()
     }
 
     /// The pin of `key` once a fill has stored it, waiting up to 5 s.
@@ -3452,27 +3367,6 @@ mod proxy_tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get("location").is_none());
         assert_eq!(&body_bytes(resp).await[..], b"asset");
-    }
-
-    /// An upstream that sends `body` in one chunk with no `Content-Length`.
-    async fn chunked_upstream(body: &'static [u8]) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut request = [0u8; 4096];
-                let _ = socket.read(&mut request).await;
-                let head =
-                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                let chunk = format!("{:x}\r\n", body.len());
-                let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(chunk.as_bytes()).await;
-                let _ = socket.write_all(body).await;
-                let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
-            }
-        });
-        format!("http://{addr}")
     }
 
     #[tokio::test]

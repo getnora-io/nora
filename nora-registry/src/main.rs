@@ -432,6 +432,7 @@ pub struct AppState {
     /// Raw pull-through fills in flight: parallel first requests for one file share one
     /// upstream download (#1065).
     pub(crate) raw_fills: proxy_coalesce::InflightMap<registry::raw::RawAnswer>,
+    pub(crate) package_fills: proxy_coalesce::InflightMap<registry::PackageFill>,
     /// Docker manifest misses in flight: concurrent requests for a tag no upstream has share one
     /// round of upstream requests (#1192). In-memory and rebuildable.
     pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
@@ -3730,6 +3731,7 @@ async fn run_server(
         proxy_coalesce: proxy_coalesce::InflightMap::new(),
         blob_flights: proxy_coalesce::InflightMap::new(),
         raw_fills: proxy_coalesce::InflightMap::new(),
+        package_fills: proxy_coalesce::InflightMap::new(),
         manifest_flights: proxy_coalesce::InflightMap::new(),
         manifest_misses: Arc::new(registry::docker::MissCache::default()),
         digest_store,
@@ -3913,9 +3915,9 @@ async fn run_server(
         registry::docker::cleanup_upload_temp_dir(&state.config.storage.path);
         registry::docker::cleanup_proxy_temp_dir(&state.config.storage.path);
     }
-    // ...and streamed raw uploads a crash cut off mid-request.
-    if state.config.raw.enabled {
-        registry::raw::cleanup_upload_temp_dir(&state.config.storage.path);
+    // ...and streamed raw uploads and raw, rpm and deb upstream downloads a crash cut off.
+    if state.config.raw.enabled || state.config.rpm.enabled || state.config.deb.enabled {
+        registry::cleanup_stream_temp_dir(&state.config.storage.path);
     }
     // ...and Hugging Face cache fills a crash cut off mid-file.
     if state.config.hf.enabled {
@@ -4224,7 +4226,7 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
             // survive on disk until the next boot. Age-guarded by SESSION_TTL,
             // so in-progress uploads are never reaped.
             registry::docker::cleanup_upload_temp_dir(&storage_path);
-            registry::raw::cleanup_upload_temp_dir(&storage_path);
+            registry::cleanup_stream_temp_dir(&storage_path);
         });
     }
 }
