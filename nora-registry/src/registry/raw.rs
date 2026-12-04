@@ -405,15 +405,17 @@ async fn check(
             let (share, own) = start_fill(state, &url, response).await?;
             Ok((RawAnswer::Fill(share), Some(own)))
         }
-        Err(e) => Ok((unchanged(state, key, &e).await, None)),
+        Err(e) => Ok((unchanged(state, key, &e, validators.is_some()).await, None)),
     }
 }
 
-async fn unchanged(state: &AppState, key: &str, e: &ProxyError) -> RawAnswer {
+async fn unchanged(state: &AppState, key: &str, e: &ProxyError, downloaded: bool) -> RawAnswer {
     match e {
         ProxyError::Upstream(304) => RawAnswer::Current,
         ProxyError::Upstream(404 | 410) => {
-            remove_copy(state, key).await;
+            if downloaded {
+                remove_copy(state, key).await;
+            }
             RawAnswer::Gone
         }
         _ => RawAnswer::Stale,
@@ -1262,7 +1264,7 @@ async fn checked_head(
     .await
     {
         Ok(response) => relayed_head(state, key, &url, &response),
-        Err(e) => match unchanged(state, key, &e).await {
+        Err(e) => match unchanged(state, key, &e, validators.is_some()).await {
             RawAnswer::Gone => StatusCode::NOT_FOUND.into_response(),
             RawAnswer::Current | RawAnswer::Stale | RawAnswer::Fill(_) => {
                 stored_head(state, key, meta).await
@@ -3921,6 +3923,29 @@ mod proxy_tests {
             assert_eq!(get.status(), StatusCode::NOT_FOUND, "{code}");
             assert!(ctx.state.storage.stat(&key).await.is_none(), "{code}");
             assert_eq!(sidecar_of(&ctx, &key).await, None, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upstream_404_keeps_a_stored_file_that_has_no_validators() {
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        ctx.state
+            .storage
+            .put("raw/up/tool.zip", b"uploaded")
+            .await
+            .unwrap();
+
+        for method in [Method::GET, Method::HEAD] {
+            let resp = send(&ctx.app, method.clone(), "/raw/up/tool.zip", "").await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+            let stored = ctx.state.storage.get("raw/up/tool.zip").await.unwrap();
+            assert_eq!(&stored[..], b"uploaded", "{method}");
         }
     }
 
