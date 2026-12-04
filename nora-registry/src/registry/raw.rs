@@ -10,8 +10,8 @@ use crate::proxy_coalesce::{Flight, Lease};
 use crate::registry::spool::{spool_follower, SpoolFile, SpoolStatus};
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
-    sha256_of_file, stream_body_to_file, validators_key, write_validators, Retry, StreamOutcome,
-    TempFileGuard, UpstreamMiss, Validators,
+    read_validators, sha256_of_file, stream_body_to_file, validators_key, write_validators,
+    ProxyError, Retry, StreamOutcome, TempFileGuard, UpstreamMiss, Validators,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -229,18 +229,17 @@ async fn download(
     };
 
     let upstream = proxied(&state, &path);
+    if let Some(upstream) = upstream.filter(|_| !internal) {
+        let stored = state.storage.stat(&key).await.is_some();
+        return pull_through(&state, &key, path.clone(), &headers, upstream, stored).await;
+    }
     let pull = match upstream {
         Some(_) => Pull::CacheHit,
         None => Pull::Local,
     };
     match state.storage.get_reader(&key).await {
         Ok(stored) => serve(&state, &key, path, &headers, stored, pull).await,
-        Err(crate::storage::StorageError::NotFound) => match upstream {
-            Some((entry, rest)) if !internal => {
-                pull_through(&state, &key, path.clone(), &headers, entry, rest).await
-            }
-            _ => StatusCode::NOT_FOUND.into_response(),
-        },
+        Err(crate::storage::StorageError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!(error = %e, key = %key, "Failed to read raw artifact");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -268,45 +267,61 @@ struct OwnFill {
     follower: tokio::fs::File,
 }
 
-/// Answer a file under a proxied prefix that is not stored, from a fill of the upstream file:
-/// streamed from the spool as it is written, or for a `Range`, cut from the stored file once the
-/// fill has stored it. Parallel requests share one fill while `server.proxy_coalesce` is on; a
-/// request whose shared fill failed opens a fill of its own.
+#[derive(Clone)]
+pub(crate) enum RawAnswer {
+    Current,
+    Stale,
+    Fill(RawSpool),
+    Gone,
+}
+
 async fn pull_through(
     state: &AppState,
     key: &str,
     path: String,
     headers: &axum::http::HeaderMap,
-    entry: &RepoProxyEntry,
-    rest: &str,
+    (entry, rest): (&RepoProxyEntry, &str),
+    stored: bool,
 ) -> Response {
     for _attempt in 0..2 {
         let mut refusal = None;
-        let opened = open_fill(state, &path, entry, rest, &mut refusal);
+        let asked = ask(state, key, &path, (entry, rest), stored, &mut refusal);
         let flight = if state.config.server.proxy_coalesce {
             let budget = crate::proxy_coalesce::follower_budget(state.config.raw.proxy_timeout);
-            state.raw_fills.leased(key, "raw", budget, || opened).await
+            state.raw_fills.leased(key, "raw", budget, || asked).await
         } else {
-            opened
-                .await
-                .map(|(value, own)| Flight::Alone { value, own })
+            asked.await.map(|(value, own)| Flight::Alone { value, own })
         };
-        let (share, follower) = match flight {
-            Some(Flight::Leader { value, own, lease }) => {
-                (value, Some(spawn_fill(state, key, own, Some(lease))))
+        let (answer, follower) = match flight {
+            Some(Flight::Leader { value, own, lease }) => (
+                value,
+                own.map(|own| spawn_fill(state, key, own, Some(lease))),
+            ),
+            Some(Flight::Alone { value, own }) => {
+                (value, own.map(|own| spawn_fill(state, key, own, None)))
             }
-            Some(Flight::Alone { value, own }) => (value, Some(spawn_fill(state, key, own, None))),
-            Some(Flight::Follower(share)) => {
-                if matches!(share.status.borrow().done, Some(Err(_))) {
-                    continue;
-                }
-                // An open handle survives the spool's later move into storage or its removal.
-                let follower = tokio::fs::File::open(&share.path).await.ok();
-                (share, follower)
+            Some(Flight::Follower(answer)) => {
+                let follower = match &answer {
+                    RawAnswer::Fill(share)
+                        if matches!(share.status.borrow().done, Some(Err(_))) =>
+                    {
+                        continue
+                    }
+                    // An open handle survives the spool's later move into storage or its removal.
+                    RawAnswer::Fill(share) => tokio::fs::File::open(&share.path).await.ok(),
+                    RawAnswer::Current | RawAnswer::Stale | RawAnswer::Gone => None,
+                };
+                (answer, follower)
             }
             None => {
                 return refusal.unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
             }
+        };
+        let share = match answer {
+            RawAnswer::Current => return serve_stored(state, key, path, headers).await,
+            RawAnswer::Stale => return stale(serve_stored(state, key, path, headers).await),
+            RawAnswer::Gone => return StatusCode::NOT_FOUND.into_response(),
+            RawAnswer::Fill(share) => share,
         };
         if headers.contains_key(header::RANGE) {
             if !fill_stored(share.status).await {
@@ -340,51 +355,159 @@ async fn pull_through(
     StatusCode::BAD_GATEWAY.into_response()
 }
 
-/// [`start_fill`], with a refusal handed back through `refusal`: the shape
-/// [`crate::proxy_coalesce::InflightMap::leased`] takes.
-async fn open_fill(
+async fn ask(
     state: &AppState,
+    key: &str,
     path: &str,
-    entry: &RepoProxyEntry,
-    rest: &str,
+    (entry, rest): (&RepoProxyEntry, &str),
+    stored: bool,
     refusal: &mut Option<Response>,
-) -> Option<(RawSpool, OwnFill)> {
-    start_fill(state, path, entry, rest)
-        .await
-        .map_err(|response| *refusal = Some(response))
-        .ok()
+) -> Option<(RawAnswer, Option<OwnFill>)> {
+    let answered = match stored {
+        true => check(state, key, (entry, rest)).await,
+        false => first_fill(state, path, (entry, rest)).await,
+    };
+    answered.map_err(|response| *refusal = Some(response)).ok()
 }
 
-/// Open the upstream file of `rest` and the spool it is written into. A refusal answers only
-/// the request that met it: the upstream failed, or declared a file above `raw.max_file_size`.
-async fn start_fill(
+async fn first_fill(
     state: &AppState,
     path: &str,
+    (entry, rest): (&RepoProxyEntry, &str),
+) -> Result<(RawAnswer, Option<OwnFill>), Response> {
+    let url =
+        upstream_url(entry.url(), rest).ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+    let response = fetch(
+        state,
+        entry,
+        (&reqwest::Method::GET, &url),
+        Retry::Once,
+        None,
+    )
+    .await
+    .map_err(|e| UpstreamMiss::of(&e).response("raw", path))?;
+    let (share, own) = start_fill(state, &url, response).await?;
+    Ok((RawAnswer::Fill(share), Some(own)))
+}
+
+async fn check(
+    state: &AppState,
+    key: &str,
+    (entry, rest): (&RepoProxyEntry, &str),
+) -> Result<(RawAnswer, Option<OwnFill>), Response> {
+    let url =
+        upstream_url(entry.url(), rest).ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+    let validators = read_validators(&state.storage, &sidecar(key)).await;
+    let condition = condition(validators.as_ref());
+    match fetch(
+        state,
+        entry,
+        (&reqwest::Method::GET, &url),
+        Retry::Never,
+        condition,
+    )
+    .await
+    {
+        Ok(response) => {
+            let (share, own) = start_fill(state, &url, response).await?;
+            Ok((RawAnswer::Fill(share), Some(own)))
+        }
+        Err(e) => Ok((unchanged(state, key, &e).await, None)),
+    }
+}
+
+async fn unchanged(state: &AppState, key: &str, e: &ProxyError) -> RawAnswer {
+    match e {
+        ProxyError::Upstream(304) => RawAnswer::Current,
+        ProxyError::Upstream(404 | 410) => {
+            remove_copy(state, key).await;
+            RawAnswer::Gone
+        }
+        _ => RawAnswer::Stale,
+    }
+}
+
+fn condition(validators: Option<&Validators>) -> Option<(&'static str, &str)> {
+    let validators = validators?;
+    validators
+        .etag
+        .as_deref()
+        .map(|etag| (header::IF_NONE_MATCH.as_str(), etag))
+        .or_else(|| {
+            validators
+                .last_modified
+                .as_deref()
+                .map(|date| (header::IF_MODIFIED_SINCE.as_str(), date))
+        })
+}
+
+async fn fetch(
+    state: &AppState,
     entry: &RepoProxyEntry,
-    rest: &str,
-) -> Result<(RawSpool, OwnFill), Response> {
-    let Some(url) = upstream_url(entry.url(), rest) else {
-        return Err(StatusCode::BAD_REQUEST.into_response());
-    };
-    let response = proxy_fetch_response(
+    (method, url): (&reqwest::Method, &reqwest::Url),
+    retry: Retry,
+    condition: Option<(&str, &str)>,
+) -> Result<reqwest::Response, ProxyError> {
+    proxy_fetch_response(
         &state.http_client,
-        (&reqwest::Method::GET, url.as_str()),
+        (method, url.as_str()),
         (
             std::time::Duration::from_secs(state.config.raw.proxy_timeout),
-            Retry::Once,
+            retry,
         ),
         entry.auth().map(UpstreamAuth::Basic),
-        None,
+        condition,
         (
             &state.circuit_breaker,
             BreakerScope::upstream(crate::registry_type::RegistryType::Raw, entry.url()),
         ),
     )
     .await
-    .map_err(|e| UpstreamMiss::of(&e).response("raw", path))?;
+}
+
+async fn remove_copy(state: &AppState, key: &str) {
+    let lock = state.publish_lock(key);
+    let _held = lock.lock().await;
+    match state.storage.delete(key).await {
+        Ok(()) | Err(crate::storage::StorageError::NotFound) => {}
+        Err(e) => tracing::error!(error = %e, key = %key, "Failed to remove raw upstream file"),
+    }
+    remove_sidecar(state, &sidecar(key)).await;
+    state.repo_index.invalidate("raw");
+}
+
+async fn serve_stored(
+    state: &AppState,
+    key: &str,
+    path: String,
+    headers: &axum::http::HeaderMap,
+) -> Response {
+    match state.storage.get_reader(key).await {
+        Ok(stored) => serve(state, key, path, headers, stored, Pull::CacheHit).await,
+        Err(crate::storage::StorageError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, key = %key, "Failed to read raw artifact");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn stale(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-nora-stale"),
+        header::HeaderValue::from_static("true"),
+    );
+    response
+}
+
+async fn start_fill(
+    state: &AppState,
+    url: &reqwest::Url,
+    response: reqwest::Response,
+) -> Result<(RawSpool, OwnFill), Response> {
     let limit = state.config.raw.max_file_size;
     if response.content_length().is_some_and(|len| len > limit) {
-        return Err(upstream_too_large(&url, limit));
+        return Err(upstream_too_large(url, limit));
     }
     let spool = SpoolFile::create(&raw_upload_temp_dir(&state.config.storage.path))
         .await
@@ -423,7 +546,7 @@ fn spawn_fill(
     state: &AppState,
     key: &str,
     own: OwnFill,
-    lease: Option<Lease<RawSpool>>,
+    lease: Option<Lease<RawAnswer>>,
 ) -> tokio::fs::File {
     let OwnFill {
         response,
@@ -488,8 +611,7 @@ async fn write_spool(
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Store the spooled file at `path` as `key`, unless another request stored it first, then its
-/// upstream `validators`.
+/// Store the spooled file at `path` as `key`, then its upstream `validators`.
 async fn store(
     state: &AppState,
     key: &str,
@@ -499,9 +621,6 @@ async fn store(
 ) {
     let lock = state.publish_lock(key);
     let _held = lock.lock().await;
-    if state.storage.stat(key).await.is_some() {
-        return;
-    }
     match state.storage.put_from_path(key, path, Some(sha256)).await {
         Ok(()) => {
             guard.disarm();
@@ -1121,19 +1240,12 @@ async fn upstream_head(
     let Some(url) = upstream_url(entry.url(), rest) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let response = match proxy_fetch_response(
-        &state.http_client,
-        (&reqwest::Method::HEAD, url.as_str()),
-        (
-            std::time::Duration::from_secs(state.config.raw.proxy_timeout),
-            Retry::Once,
-        ),
-        entry.auth().map(UpstreamAuth::Basic),
+    let response = match fetch(
+        state,
+        entry,
+        (&reqwest::Method::HEAD, &url),
+        Retry::Once,
         None,
-        (
-            &state.circuit_breaker,
-            BreakerScope::upstream(crate::registry_type::RegistryType::Raw, entry.url()),
-        ),
     )
     .await
     {
@@ -2915,7 +3027,7 @@ mod proxy_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::sync::watch;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// A context whose raw prefix `up` is pulled through from `upstream`, with `configure` after.
@@ -3074,16 +3186,7 @@ mod proxy_tests {
         gate.send_replace(true);
 
         let sha256 = hex::encode(sha2::Sha256::digest(b"first rest"));
-        assert_eq!(
-            stored_pin(&ctx, "raw/up/left.bin").await,
-            Some(sha256.clone())
-        );
-        let hit = send(&ctx.app, Method::GET, "/raw/up/left.bin", "").await;
-        assert_eq!(
-            hit.headers()["etag"].to_str().unwrap(),
-            format!("\"{sha256}\"")
-        );
-        assert_eq!(&body_bytes(hit).await[..], b"first rest");
+        assert_eq!(stored_pin(&ctx, "raw/up/left.bin").await, Some(sha256));
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(temp_files_after_fills(&ctx).await, 0);
     }
@@ -3150,11 +3253,24 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_miss_is_streamed_without_an_etag_then_stored_with_its_pin_and_served_from_storage() {
+    async fn a_miss_is_streamed_without_an_etag_then_stored_with_its_pin_and_served_from_storage_while_the_upstream_answers_304(
+    ) {
         let upstream = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/tool/1.0/tool.zip"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"zipbytes".to_vec()))
+            .and(header("if-none-match", "\"u1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .with_priority(1)
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/tool/1.0/tool.zip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"u1\"")
+                    .set_body_bytes(b"zipbytes".to_vec()),
+            )
             .expect(1)
             .mount(&upstream)
             .await;
@@ -3171,6 +3287,7 @@ mod proxy_tests {
             stored_pin(&ctx, "raw/up/tool/1.0/tool.zip").await,
             Some(sha256.clone())
         );
+        ctx.state.cache_writes.settled().await;
 
         let hit = send(&ctx.app, Method::GET, "/raw/up/tool/1.0/tool.zip", "").await;
         assert_eq!(hit.status(), StatusCode::OK);
@@ -3503,6 +3620,275 @@ mod proxy_tests {
         let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
         assert_eq!(delete.status(), StatusCode::NO_CONTENT);
         assert_eq!(sidecar_of(&ctx, "raw/up/tool.zip").await, None);
+    }
+
+    const DATE: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
+
+    async fn stored_copy(ctx: &TestContext, file: &str, body: &[u8], etag: Option<&str>) {
+        let key = format!("raw/up/{file}");
+        ctx.state.storage.put(&key, body).await.unwrap();
+        let validators = crate::registry::Validators {
+            etag: etag.map(Into::into),
+            last_modified: Some(DATE.into()),
+            checked: None,
+        };
+        crate::registry::write_validators(&ctx.state.storage, &super::sidecar(&key), &validators)
+            .await;
+    }
+
+    async fn answers(upstream: &MockServer, file: &str, etag: &str, answer: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .and(header("if-none-match", etag))
+            .respond_with(answer)
+            .expect(1)
+            .mount(upstream)
+            .await;
+    }
+
+    async fn asked_headers(upstream: &MockServer) -> Vec<axum::http::HeaderMap> {
+        let requests = upstream.received_requests().await.unwrap();
+        requests.into_iter().map(|r| r.headers).collect()
+    }
+
+    fn is_stale(resp: &Response<Body>) -> bool {
+        resp.headers()
+            .get("x-nora-stale")
+            .is_some_and(|v| v == "true")
+    }
+
+    #[tokio::test]
+    async fn a_copy_with_only_a_last_modified_is_checked_with_if_modified_since() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/tool.zip"))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        stored_copy(&ctx, "tool.zip", b"tool", None).await;
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert!(!is_stale(&get));
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        let asked = asked_headers(&upstream).await;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["if-modified-since"], DATE);
+        assert!(asked[0].get("if-none-match").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_validators_is_downloaded_again_on_each_read() {
+        let upstream = tool_upstream(b"new", &[]).await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        ctx.state
+            .storage
+            .put("raw/up/tool.zip", b"old")
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+            assert_eq!(get.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(get).await[..], b"new");
+            ctx.state.cache_writes.settled().await;
+        }
+        let asked = asked_headers(&upstream).await;
+        assert_eq!(asked.len(), 2);
+        for headers in asked {
+            assert!(headers.get("if-none-match").is_none());
+            assert!(headers.get("if-modified-since").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_upstream_file_replaces_the_stored_copy_its_pin_and_its_validators() {
+        let upstream = MockServer::start().await;
+        answers(&upstream, "tool.zip", "\"v2\"", ResponseTemplate::new(304)).await;
+        let changed = ResponseTemplate::new(200)
+            .insert_header("etag", "\"v2\"")
+            .set_body_bytes(b"new".to_vec());
+        answers(&upstream, "tool.zip", "\"v1\"", changed).await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        stored_copy(&ctx, "tool.zip", b"old", Some("\"v1\"")).await;
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(get).await[..], b"new");
+        ctx.state.cache_writes.settled().await;
+        let kept = sidecar_of(&ctx, "raw/up/tool.zip").await.unwrap();
+        assert_eq!(kept.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(kept.last_modified, None);
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        let sha256 = hex::encode(sha2::Sha256::digest(b"new"));
+        assert_eq!(get.headers()["etag"], format!("\"{sha256}\"").as_str());
+        assert_eq!(&body_bytes(get).await[..], b"new");
+    }
+
+    #[tokio::test]
+    async fn a_range_of_a_stored_file_is_cut_from_the_copy_after_a_304_and_from_the_new_file_after_a_200(
+    ) {
+        let upstream = MockServer::start().await;
+        answers(&upstream, "same.bin", "\"v1\"", ResponseTemplate::new(304)).await;
+        let changed = ResponseTemplate::new(200)
+            .insert_header("etag", "\"v2\"")
+            .set_body_bytes(b"abcdefghij".to_vec());
+        answers(&upstream, "changed.bin", "\"v1\"", changed).await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        for (file, range) in [("same.bin", "2345"), ("changed.bin", "cdef")] {
+            stored_copy(&ctx, file, b"0123456789", Some("\"v1\"")).await;
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                &format!("/raw/up/{file}"),
+                vec![("range", "bytes=2-5")],
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{file}");
+            assert_eq!(&body_bytes(resp).await[..], range.as_bytes(), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_the_upstream_fails_or_refuses_serves_the_stored_copy_stale_and_keeps_it() {
+        let upstream = MockServer::start().await;
+        let codes = [401, 403, 400, 451, 500, 429];
+        for code in codes {
+            answers(
+                &upstream,
+                &format!("{code}.zip"),
+                "\"v1\"",
+                ResponseTemplate::new(code),
+            )
+            .await;
+        }
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        for code in codes {
+            let file = format!("{code}.zip");
+            stored_copy(&ctx, &file, b"old", Some("\"v1\"")).await;
+            let get = send(&ctx.app, Method::GET, &format!("/raw/up/{file}"), "").await;
+            assert_eq!(get.status(), StatusCode::OK, "{code}");
+            assert!(is_stale(&get), "{code}");
+            assert_eq!(&body_bytes(get).await[..], b"old", "{code}");
+            let key = format!("raw/up/{file}");
+            assert!(sidecar_of(&ctx, &key).await.is_some(), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_of_an_unreachable_upstream_serves_the_stored_copy_stale() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let ctx = proxied(&closed, |_| {});
+        stored_copy(&ctx, "tool.zip", b"old", Some("\"v1\"")).await;
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert!(is_stale(&get));
+        assert_eq!(&body_bytes(get).await[..], b"old");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_404_or_410_removes_the_stored_copy_and_its_validators() {
+        let upstream = MockServer::start().await;
+        for code in [404, 410] {
+            let file = format!("{code}.zip");
+            answers(&upstream, &file, "\"v1\"", ResponseTemplate::new(code)).await;
+        }
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        for code in [404, 410] {
+            let file = format!("{code}.zip");
+            let key = format!("raw/up/{file}");
+            stored_copy(&ctx, &file, b"old", Some("\"v1\"")).await;
+            let get = send(&ctx.app, Method::GET, &format!("/raw/up/{file}"), "").await;
+            assert_eq!(get.status(), StatusCode::NOT_FOUND, "{code}");
+            assert!(ctx.state.storage.stat(&key).await.is_none(), "{code}");
+            assert_eq!(sidecar_of(&ctx, &key).await, None, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_declares_a_file_above_the_size_limit_is_413_and_keeps_the_copy() {
+        let upstream = MockServer::start().await;
+        let big = ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec());
+        answers(&upstream, "tool.zip", "\"v1\"", big).await;
+        let ctx = proxied(&upstream.uri(), |cfg| cfg.raw.max_file_size = 4);
+        stored_copy(&ctx, "tool.zip", b"old", Some("\"v1\"")).await;
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let stored = ctx.state.storage.get("raw/up/tool.zip").await.unwrap();
+        assert_eq!(&stored[..], b"old");
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn parallel_reads_of_a_stored_file_share_one_check() {
+        for (code, stale) in [(304, false), (500, true)] {
+            let upstream = MockServer::start().await;
+            let slow = ResponseTemplate::new(code).set_delay(std::time::Duration::from_millis(300));
+            answers(&upstream, "tool.zip", "\"v1\"", slow).await;
+            let ctx = proxied(&upstream.uri(), |cfg| cfg.server.proxy_coalesce = true);
+            stored_copy(&ctx, "tool.zip", b"old", Some("\"v1\"")).await;
+
+            let responses = futures::future::join_all(
+                (0..8).map(|_| send(&ctx.app, Method::GET, "/raw/up/tool.zip", "")),
+            )
+            .await;
+            for resp in responses {
+                assert_eq!(resp.status(), StatusCode::OK, "{code}");
+                assert_eq!(is_stale(&resp), stale, "{code}");
+                assert_eq!(&body_bytes(resp).await[..], b"old", "{code}");
+            }
+            upstream.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upstream_file_named_like_a_sidecar_is_a_file_and_no_raw_route_reaches_a_sidecar() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/x"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(b"x".to_vec()),
+            )
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/x.meta"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"meta-file".to_vec()))
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        for (file, body) in [("x", &b"x"[..]), ("x.meta", &b"meta-file"[..])] {
+            let get = send(&ctx.app, Method::GET, &format!("/raw/up/{file}"), "").await;
+            assert_eq!(&body_bytes(get).await[..], body, "{file}");
+            ctx.state.cache_writes.settled().await;
+        }
+        let kept = sidecar_of(&ctx, "raw/up/x").await.unwrap();
+        assert_eq!(kept.etag.as_deref(), Some("\"v1\""));
+        let stored = ctx.state.storage.get("raw/up/x.meta").await.unwrap();
+        assert_eq!(&stored[..], b"meta-file");
+
+        let sidecar = format!(
+            "/raw/{}",
+            crate::registry::validators_key(&super::sidecar("raw/up/x"))
+        );
+        for verb in [Method::GET, Method::HEAD] {
+            let resp = send(&ctx.app, verb.clone(), &sidecar, "").await;
+            assert_ne!(resp.status(), StatusCode::OK, "{verb}");
+        }
     }
 
     #[tokio::test]
