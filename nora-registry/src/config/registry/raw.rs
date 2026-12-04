@@ -15,8 +15,7 @@ pub struct RawConfig {
     #[serde(default = "default_raw_cache_control")]
     pub cache_control: String,
     /// Pull-through upstreams: path prefix (the first segment after `/raw/`) → upstream base
-    /// URL. A file under a prefix is fetched once on a miss and served from storage after;
-    /// uploads under it are refused.
+    /// URL. Uploads under a prefix are refused.
     #[serde(default)]
     pub proxies: BTreeMap<String, RepoProxyEntry>,
     /// Seconds one upstream download may take, the body included.

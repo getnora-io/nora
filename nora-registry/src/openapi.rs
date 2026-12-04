@@ -823,9 +823,9 @@ pub async fn go_module_zip() {}
         ("path" = String, Path, description = "File path (e.g., 'myproject/config.yaml')")
     ),
     responses(
-        (status = 200, description = "File content; under a `[raw.proxies]` prefix, fetched from the upstream on the first request and stored"),
+        (status = 200, description = "File content; under a `[raw.proxies]` prefix, fetched from the upstream on the first request and stored, then checked with the upstream on each read (the stored copy with `x-nora-stale: true` while the upstream fails)"),
         (status = 400, description = "Invalid input", body = ErrorResponse),
-        (status = 404, description = "File not found (here, or at the upstream of a `[raw.proxies]` prefix)"),
+        (status = 404, description = "File not found (here, or at the upstream of a `[raw.proxies]` prefix, which removes a stored copy)"),
         (status = 413, description = "Upstream file larger than raw.max_file_size; not stored"),
         (status = 429, description = "Rate limit exceeded, by NORA or by the upstream. Retry-After header indicates wait time"),
         (status = 502, description = "The upstream of a `[raw.proxies]` prefix failed"),
