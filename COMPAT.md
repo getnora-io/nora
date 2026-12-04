@@ -209,7 +209,8 @@ path keeps that path; no query string is sent.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`.
 - A `Range` request for a file not stored waits for the whole download, then gets its range of the
-  stored file.
+  stored file. For a stored file that changed, a download that breaks off gives the range of the
+  stored copy with `x-nora-stale: true`.
 - A client that goes away does not stop the download: the file is stored, and the next request
   gets the stored file.
 - `raw.max_file_size` applies: an upstream file that declares a larger length is answered 413. A
@@ -229,9 +230,9 @@ path keeps that path; no query string is sent.
 - `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`,
   with no `ETag`; nothing is stored and no download starts. A declared length above
   `raw.max_file_size` is 413. `HEAD` of a stored file sends `HEAD` to the upstream on the same
-  validators: `304` or a failure answers from the stored file; `200` answers with the upstream's
-  `Content-Length` and no `ETag`, and stores nothing; `404` or `410` removes the stored copy and
-  answers 404.
+  validators: `304` answers from the stored file, a failure from the stored file with
+  `x-nora-stale: true`; `200` answers with the upstream's `Content-Length` and no `ETag`, and
+  stores nothing; `404` or `410` removes the stored copy and answers 404.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
 - No digest quarantine: `curation.quarantine` does not hold raw files.

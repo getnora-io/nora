@@ -267,12 +267,17 @@ struct OwnFill {
     follower: tokio::fs::File,
 }
 
-#[derive(Clone)]
-pub(crate) enum RawAnswer {
+#[derive(Clone, Copy)]
+pub(crate) enum Checked {
     Current,
     Stale,
-    Fill(RawSpool),
     Gone,
+}
+
+#[derive(Clone)]
+pub(crate) enum RawAnswer {
+    Checked(Checked),
+    Fill(RawSpool),
 }
 
 async fn pull_through(
@@ -309,7 +314,7 @@ async fn pull_through(
                     }
                     // An open handle survives the spool's later move into storage or its removal.
                     RawAnswer::Fill(share) => tokio::fs::File::open(&share.path).await.ok(),
-                    RawAnswer::Current | RawAnswer::Stale | RawAnswer::Gone => None,
+                    RawAnswer::Checked(_) => None,
                 };
                 (answer, follower)
             }
@@ -318,14 +323,21 @@ async fn pull_through(
             }
         };
         let share = match answer {
-            RawAnswer::Current => return serve_stored(state, key, path, headers).await,
-            RawAnswer::Stale => return stale(serve_stored(state, key, path, headers).await),
-            RawAnswer::Gone => return StatusCode::NOT_FOUND.into_response(),
+            RawAnswer::Checked(Checked::Current) => {
+                return serve_stored(state, key, path, headers).await
+            }
+            RawAnswer::Checked(Checked::Stale) => {
+                return stale(serve_stored(state, key, path, headers).await)
+            }
+            RawAnswer::Checked(Checked::Gone) => return StatusCode::NOT_FOUND.into_response(),
             RawAnswer::Fill(share) => share,
         };
         if headers.contains_key(header::RANGE) {
             if !fill_stored(share.status).await {
-                return StatusCode::BAD_GATEWAY.into_response();
+                return match stored {
+                    true => stale(serve_stored(state, key, path, headers).await),
+                    false => StatusCode::BAD_GATEWAY.into_response(),
+                };
             }
             return match state.storage.get_reader(key).await {
                 Ok(stored) => serve(state, key, path, headers, stored, Pull::ProxyFetch).await,
@@ -405,20 +417,23 @@ async fn check(
             let (share, own) = start_fill(state, &url, response).await?;
             Ok((RawAnswer::Fill(share), Some(own)))
         }
-        Err(e) => Ok((unchanged(state, key, &e, validators.is_some()).await, None)),
+        Err(e) => {
+            let checked = check_answer(state, key, &e, validators.is_some()).await;
+            Ok((RawAnswer::Checked(checked), None))
+        }
     }
 }
 
-async fn unchanged(state: &AppState, key: &str, e: &ProxyError, downloaded: bool) -> RawAnswer {
+async fn check_answer(state: &AppState, key: &str, e: &ProxyError, downloaded: bool) -> Checked {
     match e {
-        ProxyError::Upstream(304) => RawAnswer::Current,
+        ProxyError::Upstream(304) => Checked::Current,
         ProxyError::Upstream(404 | 410) => {
             if downloaded {
                 remove_copy(state, key).await;
             }
-            RawAnswer::Gone
+            Checked::Gone
         }
-        _ => RawAnswer::Stale,
+        _ => Checked::Stale,
     }
 }
 
@@ -1264,11 +1279,10 @@ async fn checked_head(
     .await
     {
         Ok(response) => relayed_head(state, key, &url, &response),
-        Err(e) => match unchanged(state, key, &e, validators.is_some()).await {
-            RawAnswer::Gone => StatusCode::NOT_FOUND.into_response(),
-            RawAnswer::Current | RawAnswer::Stale | RawAnswer::Fill(_) => {
-                stored_head(state, key, meta).await
-            }
+        Err(e) => match check_answer(state, key, &e, validators.is_some()).await {
+            Checked::Current => stored_head(state, key, meta).await,
+            Checked::Stale => stale(stored_head(state, key, meta).await),
+            Checked::Gone => StatusCode::NOT_FOUND.into_response(),
         },
     }
 }
@@ -3869,8 +3883,8 @@ mod proxy_tests {
                 "{method}"
             );
             assert_eq!(resp.status(), StatusCode::OK, "{method}");
+            assert!(is_stale(&resp), "{method}");
             if method == Method::GET {
-                assert!(is_stale(&resp));
                 assert_eq!(&body_bytes(resp).await[..], b"old");
             }
         }
@@ -3950,6 +3964,25 @@ mod proxy_tests {
     }
 
     #[tokio::test]
+    async fn a_range_of_a_stored_file_whose_changed_body_breaks_off_is_cut_from_the_copy_stale() {
+        let (upstream, _) = breaking_upstream(b"abcdefghij").await;
+        let ctx = proxied(&upstream, |_| {});
+        stored_copy(&ctx, "tool.zip", b"0123456789", Some("\"v1\"")).await;
+
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/up/tool.zip",
+            vec![("range", "bytes=2-5")],
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(is_stale(&resp));
+        assert_eq!(&body_bytes(resp).await[..], b"2345");
+    }
+
+    #[tokio::test]
     async fn a_check_that_declares_a_file_above_the_size_limit_is_413_and_keeps_the_copy() {
         let upstream = MockServer::start().await;
         let big = ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec());
@@ -4023,6 +4056,7 @@ mod proxy_tests {
             stored_copy(&ctx, file, b"old", Some("\"v1\"")).await;
             let resp = send(&ctx.app, Method::HEAD, &format!("/raw/up/{file}"), "").await;
             assert_eq!(resp.status(), status, "{file}");
+            assert_eq!(is_stale(&resp), file == "down.zip", "{file}");
             assert_eq!(resp.headers().get("etag").is_some(), etag, "{file}");
             if let Some(length) = length {
                 assert_eq!(resp.headers()["content-length"], length, "{file}");
