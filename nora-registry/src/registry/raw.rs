@@ -1665,7 +1665,7 @@ mod integration_tests {
         assert_eq!(got.len(), body.len());
         assert_eq!(&got[..], &body[..]);
 
-        let tmp = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        let tmp = crate::registry::stream_temp_dir(&ctx.state.config.storage.path);
         let leftovers = std::fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0);
         assert_eq!(
             leftovers, 0,
@@ -1681,7 +1681,7 @@ mod integration_tests {
         let put = send(&ctx.app, Method::PUT, "/raw/big.bin", body).await;
         assert_eq!(put.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(ctx.state.storage.stat("raw/big.bin").await.is_none());
-        let tmp = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        let tmp = crate::registry::stream_temp_dir(&ctx.state.config.storage.path);
         let leftovers = std::fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0);
         assert_eq!(leftovers, 0, "aborted stream must not leak its temp file");
     }

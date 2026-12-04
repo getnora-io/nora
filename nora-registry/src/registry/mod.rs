@@ -116,7 +116,7 @@ pub(crate) fn remove_stale_temp_files(dir: &std::path::Path, max_age: Duration) 
 
 /// Where streamed raw uploads and the upstream downloads of raw, rpm and deb files are written
 /// before commit, under the storage path.
-const STREAM_TEMP_SUBDIR: &str = "tmp/raw-uploads";
+const STREAM_TEMP_SUBDIR: &str = "tmp/streams";
 
 /// Idle age after which a streamed temp file is an orphan: the same bound as Docker proxy temp
 /// files (#580).
