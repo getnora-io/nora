@@ -609,7 +609,7 @@ pub(crate) async fn proxy_fetch_hop(
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (timeout, Retry::Once, On429::NotFound),
+        (timeout, Retry::Once, On429::NotFound, On4xx::NotFound),
         auth,
         None,
         (
@@ -639,7 +639,7 @@ where
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (timeout, Retry::Once, On429::NotFound),
+        (timeout, Retry::Once, On429::NotFound, On4xx::NotFound),
         auth,
         extra_headers,
         (extract, |_: &reqwest::Response| None),
@@ -657,6 +657,16 @@ pub(crate) enum On429 {
     /// A rate limit: the upstream's window is recorded, every attempt checks it first, and the
     /// caller's miss answers `429` with `Retry-After`.
     RateLimited,
+}
+
+/// What an upstream 4xx other than a rate-limited `429` is to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum On4xx {
+    /// A "not found", whatever its status.
+    NotFound,
+    /// `Upstream` of its status: for a caller that tells a file the upstream no longer has from
+    /// a request it refused.
+    Status,
 }
 
 /// Whether an upstream request that failed — a 5xx, a network error, a timeout — is sent once
@@ -696,7 +706,7 @@ impl Retry {
 async fn proxy_fetch_core_with<T, F, Fut, R>(
     client: &reqwest::Client,
     (method, url): (&reqwest::Method, &str),
-    (timeout, retry, on_429): (Duration, Retry, On429),
+    (timeout, retry, on_429, on_4xx): (Duration, Retry, On429, On4xx),
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
     (extract, redirected): (F, R),
@@ -802,7 +812,10 @@ where
                         return Err(e);
                     }
                     cb.record_alive(&cb_key, probe);
-                    return Err(ProxyError::NotFound);
+                    return Err(match on_4xx {
+                        On4xx::NotFound => ProxyError::NotFound,
+                        On4xx::Status => ProxyError::Upstream(status),
+                    });
                 }
                 if !last {
                     UPSTREAM_REQUEST_DURATION
@@ -873,7 +886,7 @@ pub(crate) async fn proxy_fetch_on_429(
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (timeout, Retry::Once, on_429),
+        (timeout, Retry::Once, on_429, On4xx::NotFound),
         auth,
         None,
         (
@@ -885,22 +898,25 @@ pub(crate) async fn proxy_fetch_on_429(
     .await
 }
 
-/// Send `method` to `url` and hand back the response once the headers are in, for a caller that
-/// reads the body itself. The breaker's verdict is given at the headers: a body that breaks off
-/// later is the caller's. `timeout` bounds the body too. An upstream `429` is a rate limit.
+/// Send `method` to `url` with the request header `header`, and hand back the response once the
+/// headers are in, for a caller that reads the body itself. The breaker's verdict is given at the
+/// headers: a body that breaks off later is the caller's. `timeout` bounds the body too. An
+/// upstream `429` is a rate limit; each other 4xx, and each 3xx not followed (a `304`), is
+/// `Upstream` of its status.
 pub(crate) async fn proxy_fetch_response(
     client: &reqwest::Client,
     (method, url): (&reqwest::Method, &str),
-    timeout: Duration,
+    (timeout, retry): (Duration, Retry),
     auth: Option<UpstreamAuth<'_>>,
+    header: Option<(&str, &str)>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
 ) -> Result<reqwest::Response, ProxyError> {
     proxy_fetch_core_with(
         client,
         (method, url),
-        (timeout, Retry::Once, On429::RateLimited),
+        (timeout, retry, On429::RateLimited, On4xx::Status),
         auth,
-        None,
+        header,
         (
             |r: reqwest::Response| std::future::ready(Ok(r)),
             |_: &reqwest::Response| None,
@@ -925,7 +941,7 @@ pub(crate) async fn proxy_fetch_text_with_retry(
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (timeout, retry, On429::NotFound),
+        (timeout, retry, On429::NotFound, On4xx::NotFound),
         auth,
         extra_headers,
         (

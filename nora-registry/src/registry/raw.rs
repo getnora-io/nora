@@ -10,7 +10,7 @@ use crate::proxy_coalesce::{Flight, Lease};
 use crate::registry::spool::{spool_follower, SpoolFile, SpoolStatus};
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
-    sha256_of_file, stream_body_to_file, StreamOutcome, TempFileGuard, UpstreamMiss,
+    sha256_of_file, stream_body_to_file, Retry, StreamOutcome, TempFileGuard, UpstreamMiss,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -329,8 +329,12 @@ async fn start_fill(
     let response = proxy_fetch_response(
         &state.http_client,
         (&reqwest::Method::GET, url.as_str()),
-        std::time::Duration::from_secs(state.config.raw.proxy_timeout),
+        (
+            std::time::Duration::from_secs(state.config.raw.proxy_timeout),
+            Retry::Once,
+        ),
         entry.auth().map(UpstreamAuth::Basic),
+        None,
         (
             &state.circuit_breaker,
             BreakerScope::upstream(crate::registry_type::RegistryType::Raw, entry.url()),
@@ -1073,8 +1077,12 @@ async fn upstream_head(
     let response = match proxy_fetch_response(
         &state.http_client,
         (&reqwest::Method::HEAD, url.as_str()),
-        std::time::Duration::from_secs(state.config.raw.proxy_timeout),
+        (
+            std::time::Duration::from_secs(state.config.raw.proxy_timeout),
+            Retry::Once,
+        ),
         entry.auth().map(UpstreamAuth::Basic),
+        None,
         (
             &state.circuit_breaker,
             BreakerScope::upstream(crate::registry_type::RegistryType::Raw, entry.url()),
@@ -3275,7 +3283,7 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn an_upstream_not_found_is_404_and_an_upstream_failure_is_a_gateway_error() {
+    async fn an_upstream_4xx_is_404_and_an_upstream_failure_is_a_gateway_error() {
         let upstream = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/gone.zip"))
@@ -3287,10 +3295,24 @@ mod proxy_tests {
             .respond_with(ResponseTemplate::new(500))
             .mount(&upstream)
             .await;
+        for (file, code) in [
+            ("removed.zip", 410),
+            ("denied.zip", 403),
+            ("login.zip", 401),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{file}")))
+                .respond_with(ResponseTemplate::new(code))
+                .mount(&upstream)
+                .await;
+        }
         let ctx = proxied(&upstream.uri(), |_| {});
 
         for (file, status) in [
             ("gone.zip", StatusCode::NOT_FOUND),
+            ("removed.zip", StatusCode::NOT_FOUND),
+            ("denied.zip", StatusCode::NOT_FOUND),
+            ("login.zip", StatusCode::NOT_FOUND),
             ("down.zip", StatusCode::BAD_GATEWAY),
         ] {
             let resp = send(&ctx.app, Method::GET, &format!("/raw/up/{file}"), "").await;
