@@ -216,6 +216,10 @@ path keeps that path; no query string is sent.
 - `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds the whole download,
   body included, so a large file needs a larger value. A download that fails mid-body fails its
   response, stores nothing, and the next request downloads again.
+- `raw.revalidate_timeout` (seconds, default 5, `NORA_RAW_REVALIDATE_TIMEOUT`, never longer than
+  `raw.proxy_timeout`) bounds the time a check of a stored file (`GET` or `HEAD`) waits for the
+  upstream headers; when they have not come by then, the check failed and the stored copy is served.
+  The body of a changed file keeps `raw.proxy_timeout`. `0` is refused at startup.
 - For a file not stored, an upstream 4xx is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
   open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
 - `PUT` under a prefix answers 409. `DELETE` removes the stored copy and its validators, so the

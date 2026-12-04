@@ -609,7 +609,12 @@ pub(crate) async fn proxy_fetch_hop(
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (timeout, Retry::Once, On429::NotFound, On4xx::NotFound),
+        (
+            Timeouts::whole(timeout),
+            Retry::Once,
+            On429::NotFound,
+            On4xx::NotFound,
+        ),
         auth,
         None,
         (
@@ -639,7 +644,12 @@ where
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (timeout, Retry::Once, On429::NotFound, On4xx::NotFound),
+        (
+            Timeouts::whole(timeout),
+            Retry::Once,
+            On429::NotFound,
+            On4xx::NotFound,
+        ),
         auth,
         extra_headers,
         (extract, |_: &reqwest::Response| None),
@@ -700,13 +710,28 @@ impl Retry {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timeouts {
+    pub(crate) whole: Duration,
+    pub(crate) headers: Option<Duration>,
+}
+
+impl Timeouts {
+    pub(crate) fn whole(whole: Duration) -> Self {
+        Self {
+            whole,
+            headers: None,
+        }
+    }
+}
+
 /// [`proxy_fetch_core`] reading a response with `(extract, redirected)`: a redirect handed back
 /// unfollowed is answered by `redirected` when it makes something of it, else an `Upstream`
 /// error of its status.
 async fn proxy_fetch_core_with<T, F, Fut, R>(
     client: &reqwest::Client,
     (method, url): (&reqwest::Method, &str),
-    (timeout, retry, on_429, on_4xx): (Duration, Retry, On429, On4xx),
+    (timeouts, retry, on_429, on_4xx): (Timeouts, Retry, On429, On4xx),
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
     (extract, redirected): (F, R),
@@ -737,7 +762,7 @@ where
                 return Err(e);
             }
         }
-        let mut request = client.request(method.clone(), url).timeout(timeout);
+        let mut request = client.request(method.clone(), url).timeout(timeouts.whole);
         if let Some(value) = &auth_header {
             request = request.header(header::AUTHORIZATION, value.clone());
         }
@@ -746,7 +771,15 @@ where
         }
 
         let upstream_start = Instant::now();
-        match request.send().await {
+        let send = request.send();
+        let sent = match timeouts.headers {
+            Some(limit) => tokio::time::timeout(limit, send)
+                .await
+                .map_err(|_| (true, format!("no upstream headers within {limit:?}")))
+                .and_then(|sent| sent.map_err(|e| (e.is_timeout(), e.to_string()))),
+            None => send.await.map_err(|e| (e.is_timeout(), e.to_string())),
+        };
+        match sent {
             Ok(response) => {
                 let elapsed = upstream_start.elapsed().as_secs_f64();
                 if response.status().is_success() {
@@ -831,19 +864,19 @@ where
                 cb.record_failure(&cb_key, probe);
                 return Err(ProxyError::Upstream(status));
             }
-            Err(e) => {
+            Err((timed_out, error)) => {
                 let elapsed = upstream_start.elapsed().as_secs_f64();
-                let status_label = if e.is_timeout() { "timeout" } else { "error" };
+                let status_label = if timed_out { "timeout" } else { "error" };
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
                     .observe(elapsed);
                 if !last {
-                    tracing::debug!(url, error = %e, "upstream error, retrying in 1s");
+                    tracing::debug!(url, error = %error, "upstream error, retrying in 1s");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
                 cb.record_failure(&cb_key, probe);
-                return Err(ProxyError::Network(e.to_string()));
+                return Err(ProxyError::Network(error));
             }
         }
     }
@@ -886,7 +919,12 @@ pub(crate) async fn proxy_fetch_on_429(
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (timeout, Retry::Once, on_429, On4xx::NotFound),
+        (
+            Timeouts::whole(timeout),
+            Retry::Once,
+            on_429,
+            On4xx::NotFound,
+        ),
         auth,
         None,
         (
@@ -900,13 +938,13 @@ pub(crate) async fn proxy_fetch_on_429(
 
 /// Send `method` to `url` with the request header `header`, and hand back the response once the
 /// headers are in, for a caller that reads the body itself. The breaker's verdict is given at the
-/// headers: a body that breaks off later is the caller's. `timeout` bounds the body too. An
+/// headers: a body that breaks off later is the caller's. `timeouts.whole` bounds the body too. An
 /// upstream `429` is a rate limit; each other 4xx, and each 3xx not followed (a `304`), is
 /// `Upstream` of its status.
 pub(crate) async fn proxy_fetch_response(
     client: &reqwest::Client,
     (method, url): (&reqwest::Method, &str),
-    (timeout, retry): (Duration, Retry),
+    (timeouts, retry): (Timeouts, Retry),
     auth: Option<UpstreamAuth<'_>>,
     header: Option<(&str, &str)>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
@@ -914,7 +952,7 @@ pub(crate) async fn proxy_fetch_response(
     proxy_fetch_core_with(
         client,
         (method, url),
-        (timeout, retry, On429::RateLimited, On4xx::Status),
+        (timeouts, retry, On429::RateLimited, On4xx::Status),
         auth,
         header,
         (
@@ -941,7 +979,12 @@ pub(crate) async fn proxy_fetch_text_with_retry(
     proxy_fetch_core_with(
         client,
         (&reqwest::Method::GET, url),
-        (timeout, retry, On429::NotFound, On4xx::NotFound),
+        (
+            Timeouts::whole(timeout),
+            retry,
+            On429::NotFound,
+            On4xx::NotFound,
+        ),
         auth,
         extra_headers,
         (

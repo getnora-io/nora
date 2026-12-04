@@ -1256,6 +1256,12 @@ impl Config {
                     .to_string(),
             );
         }
+        if self.raw.revalidate_timeout == 0 {
+            errors.push(
+                "raw.revalidate_timeout must not be 0: a stored copy would never be refreshed"
+                    .to_string(),
+            );
+        }
 
         let keep_alive = self.server.keep_alive_timeout;
         if (1..=server::PROXY_IDLE_SECS).contains(&keep_alive) {
@@ -2672,6 +2678,26 @@ proxies = [
         assert_eq!(config.raw.proxies["github"].auth(), Some("user:pass"));
         assert_eq!(config.raw.proxy_timeout, 600);
         assert_eq!(Config::default().raw.proxy_timeout, 120);
+    }
+
+    #[test]
+    fn raw_revalidate_timeout_default_env_and_zero() {
+        let _lock = env_lock();
+        assert_eq!(Config::default().raw.revalidate_timeout, 5);
+        let mut config = Config::default();
+        std::env::set_var("NORA_RAW_REVALIDATE_TIMEOUT", "2");
+        let applied = config.apply_env_overrides();
+        std::env::remove_var("NORA_RAW_REVALIDATE_TIMEOUT");
+        applied.unwrap();
+        assert_eq!(config.raw.revalidate_timeout, 2);
+        let (_, errors) = config.validate();
+        assert!(errors.is_empty(), "{errors:?}");
+        config.raw.revalidate_timeout = 0;
+        let (_, errors) = config.validate();
+        assert!(
+            errors.iter().any(|e| e.contains("raw.revalidate_timeout")),
+            "{errors:?}"
+        );
     }
 
     #[test]

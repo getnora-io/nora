@@ -11,7 +11,7 @@ use crate::registry::spool::{spool_follower, SpoolFile, SpoolStatus};
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
     read_validators, sha256_of_file, stream_body_to_file, validators_key, write_validators,
-    ProxyError, Retry, StreamOutcome, TempFileGuard, UpstreamMiss, Validators,
+    ProxyError, Retry, StreamOutcome, TempFileGuard, Timeouts, UpstreamMiss, Validators,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -377,15 +377,9 @@ async fn first_fill(
 ) -> Result<(RawAnswer, Option<OwnFill>), Response> {
     let url =
         upstream_url(entry.url(), rest).ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
-    let response = fetch(
-        state,
-        entry,
-        (&reqwest::Method::GET, &url),
-        Retry::Once,
-        None,
-    )
-    .await
-    .map_err(|e| UpstreamMiss::of(&e).response("raw", path))?;
+    let response = fetch(state, entry, (&reqwest::Method::GET, &url), Question::First)
+        .await
+        .map_err(|e| UpstreamMiss::of(&e).response("raw", path))?;
     let (share, own) = start_fill(state, &url, response).await?;
     Ok((RawAnswer::Fill(share), Some(own)))
 }
@@ -403,8 +397,7 @@ async fn check(
         state,
         entry,
         (&reqwest::Method::GET, &url),
-        Retry::Never,
-        condition,
+        Question::Check(condition),
     )
     .await
     {
@@ -441,20 +434,34 @@ fn condition(validators: Option<&Validators>) -> Option<(&'static str, &str)> {
         })
 }
 
+enum Question<'a> {
+    First,
+    Check(Option<(&'static str, &'a str)>),
+}
+
 async fn fetch(
     state: &AppState,
     entry: &RepoProxyEntry,
     (method, url): (&reqwest::Method, &reqwest::Url),
-    retry: Retry,
-    condition: Option<(&str, &str)>,
+    question: Question<'_>,
 ) -> Result<reqwest::Response, ProxyError> {
+    let raw = &state.config.raw;
+    let whole = Timeouts::whole(std::time::Duration::from_secs(raw.proxy_timeout));
+    let (timeouts, retry, condition) = match question {
+        Question::First => (whole, Retry::Once, None),
+        Question::Check(condition) => {
+            let headers = raw.revalidate_timeout.min(raw.proxy_timeout);
+            let timeouts = Timeouts {
+                headers: Some(std::time::Duration::from_secs(headers)),
+                ..whole
+            };
+            (timeouts, Retry::Never, condition)
+        }
+    };
     proxy_fetch_response(
         &state.http_client,
         (method, url.as_str()),
-        (
-            std::time::Duration::from_secs(state.config.raw.proxy_timeout),
-            retry,
-        ),
+        (timeouts, retry),
         entry.auth().map(UpstreamAuth::Basic),
         condition,
         (
@@ -1250,8 +1257,7 @@ async fn checked_head(
         state,
         entry,
         (&reqwest::Method::HEAD, &url),
-        Retry::Never,
-        condition,
+        Question::Check(condition),
     )
     .await
     {
@@ -1281,8 +1287,7 @@ async fn upstream_head(
         state,
         entry,
         (&reqwest::Method::HEAD, &url),
-        Retry::Once,
-        None,
+        Question::First,
     )
     .await
     {
@@ -3839,6 +3844,64 @@ mod proxy_tests {
         assert_eq!(get.status(), StatusCode::OK);
         assert!(is_stale(&get));
         assert_eq!(&body_bytes(get).await[..], b"old");
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_upstream_headers_come_late_serves_the_stored_copy_within_the_limit() {
+        let app = Router::new().route(
+            "/{*rest}",
+            get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                StatusCode::NOT_MODIFIED
+            }),
+        );
+        let upstream = serve_upstream(app).await;
+
+        for method in [Method::GET, Method::HEAD] {
+            let ctx = proxied(&upstream, |cfg| cfg.raw.revalidate_timeout = 1);
+            stored_copy(&ctx, "tool.zip", b"old", Some("\"v1\"")).await;
+            let started = std::time::Instant::now();
+            let resp = send(&ctx.app, method.clone(), "/raw/up/tool.zip", "").await;
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "{method}"
+            );
+            assert_eq!(resp.status(), StatusCode::OK, "{method}");
+            if method == Method::GET {
+                assert!(is_stale(&resp));
+                assert_eq!(&body_bytes(resp).await[..], b"old");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_whose_body_outlasts_the_check_limit_is_served_whole() {
+        let app = Router::new().route(
+            "/{*rest}",
+            get(|| async {
+                let body = futures::stream::once(async { Ok::<_, std::io::Error>(&b"ne"[..]) })
+                    .chain(futures::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        Ok(&b"w"[..])
+                    }));
+                Response::builder()
+                    .header(header::CONTENT_LENGTH, 3)
+                    .header(header::ETAG, "\"v2\"")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        );
+        let upstream = serve_upstream(app).await;
+        let ctx = proxied(&upstream, |cfg| cfg.raw.revalidate_timeout = 1);
+        stored_copy(&ctx, "tool.zip", b"old", Some("\"v1\"")).await;
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert!(!is_stale(&get));
+        assert_eq!(&body_bytes(get).await[..], b"new");
+        ctx.state.cache_writes.settled().await;
+        let stored = ctx.state.storage.get("raw/up/tool.zip").await.unwrap();
+        assert_eq!(&stored[..], b"new");
     }
 
     #[tokio::test]
