@@ -142,12 +142,11 @@ async fn download(
                 if let Some(tag) = etag {
                     extra.push((header::ETAG, tag));
                 }
-                // A raw client checks no digest of its own, so a range of a pinned file is cut from
-                // bytes that passed the pin (GHSA-x5jx-6r5j-hjj9). A pinned file above the size limit is not
-                // read whole for a range: the range is ignored and the full response streams through
-                // the pin check below.
+                // A raw client checks no digest of its own, so a range of a pinned file is sent only
+                // once the whole file passed its pin, by a second read of the same size and pin
+                // (GHSA-x5jx-6r5j-hjj9).
                 let ranged = match pin.as_deref() {
-                    Some(pin) if len <= state.config.raw.max_file_size => {
+                    Some(pin) => {
                         crate::registry::range::verified_range_response(
                             &state.storage,
                             "raw",
@@ -159,7 +158,6 @@ async fn download(
                         )
                         .await
                     }
-                    Some(_) => None,
                     None => {
                         crate::registry::range::range_response_of(
                             &state.storage,
@@ -1799,14 +1797,7 @@ mod integration_tests {
             async fn put(&self, k: &str, d: &[u8], s: &str) -> SResult<()> {
                 self.0.put(k, d, s).await
             }
-            // The ranged read of a pinned raw file is a whole, checked read (GHSA-x5jx-6r5j-hjj9): the
-            // replacement lands just before it as it lands before a `get_range`.
             async fn get(&self, k: &str) -> SResult<(Bytes, Option<String>)> {
-                if self.1.swap(false, Ordering::SeqCst) {
-                    let next = self.2.lock().unwrap().clone();
-                    let sha = hex::encode(sha2::Sha256::digest(&next));
-                    self.0.put(k, &next, &sha).await?;
-                }
                 self.0.get(k).await
             }
             async fn pin(&self, k: &str) -> Option<String> {
@@ -2375,5 +2366,52 @@ mod ranged_read_checks_pin_tests {
                 "{range}: no byte of the file is sent"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_file_above_the_size_limit_answers_a_range() {
+        let ctx = create_test_context();
+        let content = vec![b'a'; ctx.state.config.raw.max_file_size as usize + 1];
+        ctx.state
+            .storage
+            .put("raw/big.bin", &content)
+            .await
+            .unwrap();
+
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/big.bin",
+            vec![("range", "bytes=0-7")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(resp).await[..], b"aaaaaaaa");
+    }
+
+    #[tokio::test]
+    async fn a_ranged_read_of_a_pinned_file_makes_no_buffered_read_of_it() {
+        let (storage, counts) = crate::test_helpers::op_counting_storage();
+        let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+        let put = send(&ctx.app, Method::PUT, "/raw/f.bin", b"0123456789".to_vec()).await;
+        assert!(put.status().is_success(), "upload: {}", put.status());
+
+        counts.reset();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/f.bin",
+            vec![("range", "bytes=2-5")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(resp).await[..], b"2345");
+        assert!(
+            !counts.snapshot().contains_key("get"),
+            "{:?}",
+            counts.snapshot()
+        );
     }
 }

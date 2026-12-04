@@ -112,6 +112,19 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+pub(crate) fn integrity_violation(key: &str, expected: &str, actual: &str) -> StorageError {
+    STORAGE_OPERATIONS
+        .with_label_values(&["get", "integrity_fail"])
+        .inc();
+    tracing::error!(
+        key = %key,
+        expected = %expected,
+        actual = %actual,
+        "INTEGRITY VIOLATION: refusing to serve tampered artifact"
+    );
+    StorageError::IntegrityViolation
+}
+
 /// Whether another NORA server is running on this storage, as a maintenance command run
 /// beside it can tell (#988). The command's deletions take its own publish locks, not the
 /// server's, so they are not serialized with that server's publishes.
@@ -433,18 +446,7 @@ impl Storage {
             Ok(actual) if actual == expected => Ok((data, Some(expected))),
             // Genuine hash mismatch — tampering or at-rest corruption.
             // Fail-closed: never serve the tampered bytes (#582).
-            Ok(actual) => {
-                STORAGE_OPERATIONS
-                    .with_label_values(&["get", "integrity_fail"])
-                    .inc();
-                tracing::error!(
-                    key = %key,
-                    expected = %expected,
-                    actual = %actual,
-                    "INTEGRITY VIOLATION: refusing to serve tampered artifact"
-                );
-                Err(StorageError::IntegrityViolation)
-            }
+            Ok(actual) => Err(integrity_violation(key, &expected, &actual)),
             // Verification task itself panicked. We cannot prove the bytes are
             // intact, so fail closed too — a crashed verifier must not become an
             // integrity bypass (#582).

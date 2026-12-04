@@ -146,12 +146,13 @@ pub(crate) async fn range_response(
     range_response_of(storage, keys, headers, size, None, content_type, extra).await
 }
 
-/// A range of a stored object served from bytes that passed the object's pin: the whole object is
-/// read and checked (buffered, so the range is cut from the very bytes that were checked), and only
-/// then is the range sent. For a format whose clients check no digest of their own (raw files): a
-/// copy that fails its pin sends no byte (500), a store that cannot be read is 503. `None` when the
-/// request has no usable `Range` or the object is another version than `pin` names, so the caller
-/// serves the full response.
+/// A range of a stored object served only once the whole object passed its pin. For a format whose
+/// clients check no digest of their own (raw files): the object is read to its end and hashed in
+/// bounded chunks, and the range is then sent by a second read of the same size and pin. A copy that
+/// fails its pin sends no byte (500), a store that cannot be read is 503. Bytes that change in the
+/// store between the two reads while its pin does not are sent. `None` when the request has no
+/// usable `Range` or the object is another version than `pin` names, so the caller serves the full
+/// response.
 pub(crate) async fn verified_range_response(
     storage: &Storage,
     registry: &str,
@@ -161,51 +162,64 @@ pub(crate) async fn verified_range_response(
     content_type: &str,
     extra: &[(HeaderName, String)],
 ) -> Option<Response> {
-    let (start, end) = match parse_byte_range(headers.get(header::RANGE)?.to_str().ok()?, size) {
-        ParsedRange::Satisfiable(start, end) => (start, end),
-        ParsedRange::Unsatisfiable => {
-            return Some(
-                Response::builder()
-                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                    .header(header::CONTENT_RANGE, format!("bytes */{}", size))
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-            )
+    if let ParsedRange::Satisfiable(..) =
+        parse_byte_range(headers.get(header::RANGE)?.to_str().ok()?, size)
+    {
+        let (stored_size, stored_pin, reader) = match storage.get_reader(key).await {
+            Ok(opened) => opened,
+            Err(e) => return Some(crate::registry::local_copy_unreadable(registry, key, &e)),
+        };
+        // Another size or pin than the caller's means the object was replaced since the caller
+        // read it: the caller serves the full response from the reader it opened (#1153).
+        if stored_size != size || stored_pin.as_deref() != Some(pin) {
+            return None;
         }
-        ParsedRange::None => return None,
-    };
-    let bytes = match storage.get(key).await {
-        Ok(bytes) => bytes,
-        Err(e) => return Some(crate::registry::local_copy_unreadable(registry, key, &e)),
-    };
-    // The store checked these bytes against its pin; bytes of another version than the one the
-    // caller's pin (its ETag) names mean the object was replaced since the caller read it: the
-    // caller serves the full response from the reader it opened (#1153), not this version.
-    use sha2::Digest as _;
-    if bytes.len() as u64 != size || hex::encode(sha2::Sha256::digest(&bytes)) != pin {
-        return None;
+        match length_and_sha256(reader).await {
+            Ok((length, digest)) if length == size && digest == pin => {}
+            Ok((_, digest)) => {
+                let refused = crate::storage::integrity_violation(key, pin, &digest);
+                return Some(crate::registry::local_copy_unreadable(
+                    registry, key, &refused,
+                ));
+            }
+            Err(e) => {
+                return Some(crate::registry::local_copy_unreadable(
+                    registry,
+                    key,
+                    &e.into(),
+                ))
+            }
+        }
     }
-    let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
-        return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    };
-    let mut response = Response::builder()
-        .status(StatusCode::PARTIAL_CONTENT)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, end - start + 1)
-        .header(
-            header::CONTENT_RANGE,
-            format!("bytes {}-{}/{}", start, end, size),
-        )
-        .header(header::ACCEPT_RANGES, "bytes");
-    for (name, value) in extra {
-        response = response.header(name, value.as_str());
-    }
-    Some(
-        response
-            .body(Body::from(bytes.slice(start..=end)))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    range_response_of(
+        storage,
+        &[key],
+        headers,
+        size,
+        Some(pin),
+        content_type,
+        extra,
     )
+    .await
+}
+
+async fn length_and_sha256(
+    mut reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+) -> std::io::Result<(u64, String)> {
+    use sha2::Digest as _;
+    use tokio::io::AsyncReadExt as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    let mut length = 0u64;
+    loop {
+        match reader.read(&mut chunk).await? {
+            0 => return Ok((length, hex::encode(hasher.finalize()))),
+            n => {
+                hasher.update(&chunk[..n]);
+                length += n as u64;
+            }
+        }
+    }
 }
 
 /// [`range_response`] for a caller that announces the object's pin as its ETag: the range
@@ -331,6 +345,34 @@ mod tests {
         );
         assert_eq!(serve(12, None).await, None, "another size");
         assert_eq!(serve(10, Some(&"0".repeat(64))).await, None, "another pin");
+    }
+
+    #[tokio::test]
+    async fn a_range_of_an_object_that_fails_its_pin_is_a_500_with_no_byte() {
+        use crate::storage::StorageBackend as _;
+        use axum::http::{header, HeaderMap, StatusCode};
+        let backend = crate::storage::ObjectStorage::in_memory();
+        let pin = "0".repeat(64);
+        backend.put("raw/f.bin", b"0123456789", &pin).await.unwrap();
+        let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(backend));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=0-3".parse().unwrap());
+        let resp = super::verified_range_response(
+            &storage,
+            "raw",
+            "raw/f.bin",
+            &headers,
+            (10, &pin),
+            "x",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!body.windows(4).any(|w| w == b"0123"), "{body:?}");
     }
 
     proptest::proptest! {
