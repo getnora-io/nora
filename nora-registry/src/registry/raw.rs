@@ -10,7 +10,8 @@ use crate::proxy_coalesce::{Flight, Lease};
 use crate::registry::spool::{spool_follower, SpoolFile, SpoolStatus};
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
-    sha256_of_file, stream_body_to_file, Retry, StreamOutcome, TempFileGuard, UpstreamMiss,
+    sha256_of_file, stream_body_to_file, validators_key, write_validators, Retry, StreamOutcome,
+    TempFileGuard, UpstreamMiss, Validators,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -54,6 +55,43 @@ async fn reindex(State(state): State<AppState>) -> Response {
     state.repo_index.invalidate("raw");
     tracing::info!("raw index invalidated via API");
     StatusCode::OK.into_response()
+}
+
+pub(crate) const VALIDATORS_PREFIX: &str = ".nora-validators/";
+
+fn sidecar(key: &str) -> String {
+    format!("{VALIDATORS_PREFIX}{key}")
+}
+
+fn validators_of(headers: &reqwest::header::HeaderMap) -> Validators {
+    let value = |name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    Validators {
+        etag: value(header::ETAG),
+        last_modified: value(header::LAST_MODIFIED),
+        checked: None,
+    }
+}
+
+/// Keep `validators` as those of the stored file `key`; with none, an older sidecar is removed.
+async fn keep_validators(state: &AppState, key: &str, validators: &Validators) {
+    let sidecar = sidecar(key);
+    if validators.is_some() {
+        return write_validators(&state.storage, &sidecar, validators).await;
+    }
+    remove_sidecar(state, &sidecar).await;
+}
+
+/// Remove the validator sidecar `sidecar`; a missing one is already removed.
+async fn remove_sidecar(state: &AppState, sidecar: &str) {
+    match state.storage.delete(&validators_key(sidecar)).await {
+        Ok(()) | Err(crate::storage::StorageError::NotFound) => {}
+        Err(e) => tracing::warn!(key = %sidecar, error = ?e, "failed to remove validator sidecar"),
+    }
 }
 
 /// The upstream of a path under a `[raw.proxies]` prefix, and the path below that prefix.
@@ -219,10 +257,12 @@ pub(crate) struct RawSpool {
     content_length: Option<u64>,
 }
 
-/// The part of a fill only the request that opened it keeps: the upstream body still to read,
-/// the spool it goes into, the fill's progress, and the read handle of its own response.
+/// The part of a fill only the request that opened it keeps: the upstream body still to read and
+/// its validators, the spool it goes into, the fill's progress, and the read handle of its own
+/// response.
 struct OwnFill {
     response: reqwest::Response,
+    validators: Validators,
     spool: SpoolFile,
     progress: watch::Sender<SpoolStatus>,
     follower: tokio::fs::File,
@@ -365,6 +405,7 @@ async fn start_fill(
     Ok((
         share,
         OwnFill {
+            validators: validators_of(response.headers()),
             response,
             spool,
             progress,
@@ -386,6 +427,7 @@ fn spawn_fill(
 ) -> tokio::fs::File {
     let OwnFill {
         response,
+        validators,
         spool,
         progress,
         follower,
@@ -401,7 +443,7 @@ fn spawn_fill(
         match write_spool(response, file, &progress, state.config.raw.max_file_size).await {
             Ok(sha256) => {
                 progress.send_modify(|s| s.done = Some(Ok(())));
-                store(&state, &key, &path, &sha256, &mut guard).await;
+                store(&state, &key, (&path, &sha256), &validators, &mut guard).await;
                 drop(lease);
             }
             Err(reason) => {
@@ -446,12 +488,13 @@ async fn write_spool(
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Store the spooled file at `path` as `key`, unless another request stored it first.
+/// Store the spooled file at `path` as `key`, unless another request stored it first, then its
+/// upstream `validators`.
 async fn store(
     state: &AppState,
     key: &str,
-    path: &std::path::Path,
-    sha256: &str,
+    (path, sha256): (&std::path::Path, &str),
+    validators: &Validators,
     guard: &mut TempFileGuard,
 ) {
     let lock = state.publish_lock(key);
@@ -463,6 +506,7 @@ async fn store(
         Ok(()) => {
             guard.disarm();
             state.repo_index.invalidate("raw");
+            keep_validators(state, key, validators).await;
         }
         Err(e) => tracing::error!(error = %e, key = %key, "Failed to store raw upstream file"),
     }
@@ -1002,6 +1046,9 @@ async fn delete_file(
     }
     match state.storage.delete(&key).await {
         Ok(()) => {
+            if proxied(&state, &path).is_some() {
+                remove_sidecar(&state, &sidecar(&key)).await;
+            }
             state.audit.log(AuditEntry::new(
                 "delete",
                 crate::auth::audit_actor(&user),
@@ -3372,6 +3419,90 @@ mod proxy_tests {
         assert_eq!(delete.status(), StatusCode::NOT_FOUND);
         let put = send(&ctx.app, Method::PUT, "/raw/up/tool.zip", "x").await;
         assert_eq!(put.status(), StatusCode::CONFLICT);
+    }
+
+    async fn sidecar_of(ctx: &TestContext, key: &str) -> Option<crate::registry::Validators> {
+        crate::registry::read_validators(&ctx.state.storage, &super::sidecar(key)).await
+    }
+
+    async fn tool_upstream(body: &[u8], validators: &[(&str, &str)]) -> MockServer {
+        let upstream = MockServer::start().await;
+        let answer = validators.iter().fold(
+            ResponseTemplate::new(200).set_body_bytes(body.to_vec()),
+            |answer, (name, value)| answer.insert_header(*name, *value),
+        );
+        Mock::given(method("GET"))
+            .and(path("/tool.zip"))
+            .respond_with(answer)
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
+    #[tokio::test]
+    async fn a_fill_keeps_the_upstream_validators_outside_the_raw_files() {
+        let upstream = tool_upstream(
+            b"tool",
+            &[
+                ("etag", "\"v1\""),
+                ("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT"),
+            ],
+        )
+        .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        ctx.state.cache_writes.settled().await;
+
+        let kept = sidecar_of(&ctx, "raw/up/tool.zip").await.unwrap();
+        assert_eq!(kept.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(
+            kept.last_modified.as_deref(),
+            Some("Wed, 01 Jan 2025 00:00:00 GMT")
+        );
+        assert_eq!(
+            ctx.state.storage.list("").await.unwrap(),
+            vec!["raw/up/tool.zip".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fill_without_validators_removes_an_older_sidecar() {
+        let upstream = tool_upstream(b"tool", &[]).await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        let old = crate::registry::Validators {
+            etag: Some("\"old\"".into()),
+            ..Default::default()
+        };
+        crate::registry::write_validators(
+            &ctx.state.storage,
+            &super::sidecar("raw/up/tool.zip"),
+            &old,
+        )
+        .await;
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        ctx.state.cache_writes.settled().await;
+
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_some());
+        assert_eq!(sidecar_of(&ctx, "raw/up/tool.zip").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_purge_of_a_proxied_file_removes_its_validators() {
+        let upstream = tool_upstream(b"tool", &[("etag", "\"v1\"")]).await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(&body_bytes(get).await[..], b"tool");
+        ctx.state.cache_writes.settled().await;
+        assert!(sidecar_of(&ctx, "raw/up/tool.zip").await.is_some());
+
+        let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+        assert_eq!(sidecar_of(&ctx, "raw/up/tool.zip").await, None);
     }
 
     #[tokio::test]

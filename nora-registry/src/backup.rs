@@ -57,7 +57,10 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
     // list() hides. Without them a restored owned scope is not trusted — refetched from
     // its owner, and served by no one while that owner is down — and every npm release
     // age starts over.
-    for prefix in crate::registry::npm::INTERNAL_PREFIXES {
+    for prefix in crate::registry::npm::INTERNAL_PREFIXES
+        .iter()
+        .chain([&crate::registry::raw::VALIDATORS_PREFIX])
+    {
         keys.extend(
             storage
                 .list_internal(prefix)
@@ -503,6 +506,31 @@ mod tests {
         assert_eq!(
             &restored.get(&first_seen_key(key)).await.unwrap()[..],
             br#"{"1.0.0":1700000000}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn test_backup_restore_carries_raw_proxy_validators() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let sidecar = format!(
+            "{}raw/up/tool.zip.meta",
+            crate::registry::raw::VALIDATORS_PREFIX
+        );
+        storage.put("raw/up/tool.zip", b"tool").await.unwrap();
+        storage
+            .put(&sidecar, br#"{"etag":"\"v1\""}"#)
+            .await
+            .unwrap();
+
+        let backup_file = dir.path().join("backup.tar.gz");
+        create_backup(&storage, &backup_file).await.unwrap();
+        let restored = Storage::new_local(dir.path().join("restored").to_str().unwrap());
+        restore_backup(&restored, &backup_file).await.unwrap();
+
+        assert_eq!(
+            &restored.get(&sidecar).await.unwrap()[..],
+            br#"{"etag":"\"v1\""}"#
         );
     }
 
