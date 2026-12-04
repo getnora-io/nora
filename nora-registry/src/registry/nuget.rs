@@ -7798,17 +7798,26 @@ mod review_1233_second_pass {
 
     #[async_trait::async_trait]
     impl StorageBackend for HostedListingFails {
-        async fn put(&self, key: &str, data: &[u8], _sha256: &str) -> crate::storage::Result<()> {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            _sha256: &str,
+            _annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
             self.inner.put(key, data).await
         }
         async fn get(
             &self,
             key: &str,
-        ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
-            Ok((self.inner.get(key).await?, None))
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
+            Ok((
+                self.inner.get(key).await?,
+                crate::storage::Recorded::default(),
+            ))
         }
-        async fn pin(&self, key: &str) -> Option<String> {
-            self.inner.pin(key).await
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
         }
         async fn delete(&self, key: &str) -> crate::storage::Result<()> {
             self.inner.delete(key).await
@@ -7836,8 +7845,11 @@ mod review_1233_second_pass {
             key: &str,
             src: &Path,
             sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> crate::storage::Result<()> {
-            self.inner.put_from_path(key, src, sha256).await
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
         }
         async fn copy(
             &self,
@@ -7852,7 +7864,7 @@ mod review_1233_second_pass {
             key: &str,
         ) -> crate::storage::Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.inner.get_reader(key).await
