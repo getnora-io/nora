@@ -1487,9 +1487,12 @@ pub(crate) async fn read_validators(storage: &crate::Storage, key: &str) -> Opti
 /// sidecar never advertises freshness for a body that is not there. A no-op
 /// when there is nothing to store.
 pub(crate) async fn write_validators(storage: &crate::Storage, key: &str, v: &Validators) {
-    if !v.is_some() {
-        return;
+    if v.is_some() {
+        write_validator_sidecar(storage, key, v).await;
     }
+}
+
+pub(crate) async fn write_validator_sidecar(storage: &crate::Storage, key: &str, v: &Validators) {
     if let Ok(data) = serde_json::to_vec(v) {
         if let Err(e) = storage.put(&validators_key(key), &data).await {
             tracing::warn!(key = %key, error = ?e, "failed to write validator sidecar");

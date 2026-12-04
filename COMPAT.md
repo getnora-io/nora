@@ -197,9 +197,8 @@ path keeps that path; no query string is sent.
 - A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
   with `.`, and not `-`. Any other key stops the start.
 - A stored file is checked once on each read, with no retry. An upstream `404` or `410` removes
-  the stored copy and answers 404; a stored file without upstream validators (uploaded before the
-  prefix became a proxy, or downloaded without an `ETag` or `Last-Modified`) answers 404 and is
-  kept, for `GET` and `HEAD`. Each other failure (unreachable, timeout, 5xx, 401, 403, any
+  a downloaded copy and answers 404; a file uploaded before the prefix became a proxy answers 404
+  and is kept, for `GET` and `HEAD`. Each other failure (unreachable, timeout, 5xx, 401, 403, any
   other 4xx, 429, an open circuit breaker) serves the stored copy with `x-nora-stale: true`. A
   changed file that declares a length above `raw.max_file_size` is 413, and the stored copy stays.
   An upstream that sends neither `ETag` nor `Last-Modified` gets a plain `GET`, so the file is

@@ -10,7 +10,7 @@ use crate::proxy_coalesce::{Flight, Lease};
 use crate::registry::spool::{spool_follower, SpoolFile, SpoolStatus};
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
-    read_validators, sha256_of_file, stream_body_to_file, validators_key, write_validators,
+    read_validators, sha256_of_file, stream_body_to_file, validators_key, write_validator_sidecar,
     ProxyError, Retry, StreamOutcome, TempFileGuard, Timeouts, UpstreamMiss, Validators,
 };
 use crate::validation::validate_storage_key;
@@ -75,15 +75,6 @@ fn validators_of(headers: &reqwest::header::HeaderMap) -> Validators {
         last_modified: value(header::LAST_MODIFIED),
         checked: None,
     }
-}
-
-/// Keep `validators` as those of the stored file `key`; with none, an older sidecar is removed.
-async fn keep_validators(state: &AppState, key: &str, validators: &Validators) {
-    let sidecar = sidecar(key);
-    if validators.is_some() {
-        return write_validators(&state.storage, &sidecar, validators).await;
-    }
-    remove_sidecar(state, &sidecar).await;
 }
 
 /// Remove the validator sidecar `sidecar`; a missing one is already removed.
@@ -649,7 +640,7 @@ async fn store(
         Ok(()) => {
             guard.disarm();
             state.repo_index.invalidate("raw");
-            keep_validators(state, key, validators).await;
+            write_validator_sidecar(&state.storage, &sidecar(key), validators).await;
         }
         Err(e) => tracing::error!(error = %e, key = %key, "Failed to store raw upstream file"),
     }
@@ -3652,7 +3643,7 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_fill_without_validators_removes_an_older_sidecar() {
+    async fn a_fill_without_validators_replaces_an_older_sidecar_with_an_empty_one() {
         let upstream = tool_upstream(b"tool", &[]).await;
         let ctx = proxied(&upstream.uri(), |_| {});
         let old = crate::registry::Validators {
@@ -3671,7 +3662,10 @@ mod proxy_tests {
         ctx.state.cache_writes.settled().await;
 
         assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_some());
-        assert_eq!(sidecar_of(&ctx, "raw/up/tool.zip").await, None);
+        assert_eq!(
+            sidecar_of(&ctx, "raw/up/tool.zip").await,
+            Some(crate::registry::Validators::default())
+        );
     }
 
     #[tokio::test]
@@ -3937,6 +3931,40 @@ mod proxy_tests {
             assert_eq!(get.status(), StatusCode::NOT_FOUND, "{code}");
             assert!(ctx.state.storage.stat(&key).await.is_none(), "{code}");
             assert_eq!(sidecar_of(&ctx, &key).await, None, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upstream_404_removes_a_copy_downloaded_without_validators() {
+        let upstream = MockServer::start().await;
+        for file in ["/GET.zip", "/HEAD.zip"] {
+            Mock::given(method("GET"))
+                .and(path(file))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tool".to_vec()))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&upstream)
+                .await;
+        }
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        for method in [Method::GET, Method::HEAD] {
+            let path = format!("/raw/up/{method}.zip");
+            let key = format!("raw/up/{method}.zip");
+            let fill = send(&ctx.app, Method::GET, &path, "").await;
+            assert_eq!(&body_bytes(fill).await[..], b"tool", "{method}");
+            ctx.state.cache_writes.settled().await;
+            assert!(sidecar_of(&ctx, &key).await.is_some(), "{method}");
+
+            let resp = send(&ctx.app, method.clone(), &path, "").await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+            assert!(ctx.state.storage.stat(&key).await.is_none(), "{method}");
+            assert_eq!(sidecar_of(&ctx, &key).await, None, "{method}");
         }
     }
 
