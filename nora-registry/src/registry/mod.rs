@@ -22,6 +22,7 @@ mod pypi;
 pub(crate) mod range;
 pub(crate) mod raw;
 pub(crate) mod rpm;
+mod spool;
 pub(crate) mod terraform;
 
 // Cross-registry regression suite for namespace isolation on metadata paths (#732).
@@ -607,8 +608,13 @@ pub(crate) async fn proxy_fetch_hop(
 ) -> Result<Hopped, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
-        (timeout, Retry::Once, On429::NotFound),
+        (&reqwest::Method::GET, url),
+        (
+            Timeouts::whole(timeout),
+            Retry::Once,
+            On429::NotFound,
+            On4xx::NotFound,
+        ),
         auth,
         None,
         (
@@ -637,8 +643,13 @@ where
 {
     proxy_fetch_core_with(
         client,
-        url,
-        (timeout, Retry::Once, On429::NotFound),
+        (&reqwest::Method::GET, url),
+        (
+            Timeouts::whole(timeout),
+            Retry::Once,
+            On429::NotFound,
+            On4xx::NotFound,
+        ),
         auth,
         extra_headers,
         (extract, |_: &reqwest::Response| None),
@@ -656,6 +667,16 @@ pub(crate) enum On429 {
     /// A rate limit: the upstream's window is recorded, every attempt checks it first, and the
     /// caller's miss answers `429` with `Retry-After`.
     RateLimited,
+}
+
+/// What an upstream 4xx other than a rate-limited `429` is to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum On4xx {
+    /// A "not found", whatever its status.
+    NotFound,
+    /// `Upstream` of its status: for a caller that tells a file the upstream no longer has from
+    /// a request it refused.
+    Status,
 }
 
 /// Whether an upstream request that failed — a 5xx, a network error, a timeout — is sent once
@@ -689,13 +710,28 @@ impl Retry {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timeouts {
+    pub(crate) whole: Duration,
+    pub(crate) headers: Option<Duration>,
+}
+
+impl Timeouts {
+    pub(crate) fn whole(whole: Duration) -> Self {
+        Self {
+            whole,
+            headers: None,
+        }
+    }
+}
+
 /// [`proxy_fetch_core`] reading a response with `(extract, redirected)`: a redirect handed back
 /// unfollowed is answered by `redirected` when it makes something of it, else an `Upstream`
 /// error of its status.
 async fn proxy_fetch_core_with<T, F, Fut, R>(
     client: &reqwest::Client,
-    url: &str,
-    (timeout, retry, on_429): (Duration, Retry, On429),
+    (method, url): (&reqwest::Method, &str),
+    (timeouts, retry, on_429, on_4xx): (Timeouts, Retry, On429, On4xx),
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
     (extract, redirected): (F, R),
@@ -726,7 +762,7 @@ where
                 return Err(e);
             }
         }
-        let mut request = client.get(url).timeout(timeout);
+        let mut request = client.request(method.clone(), url).timeout(timeouts.whole);
         if let Some(value) = &auth_header {
             request = request.header(header::AUTHORIZATION, value.clone());
         }
@@ -735,7 +771,15 @@ where
         }
 
         let upstream_start = Instant::now();
-        match request.send().await {
+        let send = request.send();
+        let sent = match timeouts.headers {
+            Some(limit) => tokio::time::timeout(limit, send)
+                .await
+                .map_err(|_| (true, format!("no upstream headers within {limit:?}")))
+                .and_then(|sent| sent.map_err(|e| (e.is_timeout(), e.to_string()))),
+            None => send.await.map_err(|e| (e.is_timeout(), e.to_string())),
+        };
+        match sent {
             Ok(response) => {
                 let elapsed = upstream_start.elapsed().as_secs_f64();
                 if response.status().is_success() {
@@ -801,7 +845,10 @@ where
                         return Err(e);
                     }
                     cb.record_alive(&cb_key, probe);
-                    return Err(ProxyError::NotFound);
+                    return Err(match on_4xx {
+                        On4xx::NotFound => ProxyError::NotFound,
+                        On4xx::Status => ProxyError::Upstream(status),
+                    });
                 }
                 if !last {
                     UPSTREAM_REQUEST_DURATION
@@ -817,19 +864,19 @@ where
                 cb.record_failure(&cb_key, probe);
                 return Err(ProxyError::Upstream(status));
             }
-            Err(e) => {
+            Err((timed_out, error)) => {
                 let elapsed = upstream_start.elapsed().as_secs_f64();
-                let status_label = if e.is_timeout() { "timeout" } else { "error" };
+                let status_label = if timed_out { "timeout" } else { "error" };
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
                     .observe(elapsed);
                 if !last {
-                    tracing::debug!(url, error = %e, "upstream error, retrying in 1s");
+                    tracing::debug!(url, error = %error, "upstream error, retrying in 1s");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
                 cb.record_failure(&cb_key, probe);
-                return Err(ProxyError::Network(e.to_string()));
+                return Err(ProxyError::Network(error));
             }
         }
     }
@@ -871,8 +918,13 @@ pub(crate) async fn proxy_fetch_on_429(
 ) -> Result<Vec<u8>, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
-        (timeout, Retry::Once, on_429),
+        (&reqwest::Method::GET, url),
+        (
+            Timeouts::whole(timeout),
+            Retry::Once,
+            on_429,
+            On4xx::NotFound,
+        ),
         auth,
         None,
         (
@@ -880,6 +932,34 @@ pub(crate) async fn proxy_fetch_on_429(
             |_: &reqwest::Response| None,
         ),
         (cb, scope.into()),
+    )
+    .await
+}
+
+/// Send `method` to `url` with the request header `header`, and hand back the response once the
+/// headers are in, for a caller that reads the body itself. The breaker's verdict is given at the
+/// headers: a body that breaks off later is the caller's. `timeouts.whole` bounds the body too. An
+/// upstream `429` is a rate limit; each other 4xx, and each 3xx not followed (a `304`), is
+/// `Upstream` of its status.
+pub(crate) async fn proxy_fetch_response(
+    client: &reqwest::Client,
+    (method, url): (&reqwest::Method, &str),
+    (timeouts, retry): (Timeouts, Retry),
+    auth: Option<UpstreamAuth<'_>>,
+    header: Option<(&str, &str)>,
+    (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
+) -> Result<reqwest::Response, ProxyError> {
+    proxy_fetch_core_with(
+        client,
+        (method, url),
+        (timeouts, retry, On429::RateLimited, On4xx::Status),
+        auth,
+        header,
+        (
+            |r: reqwest::Response| std::future::ready(Ok(r)),
+            |_: &reqwest::Response| None,
+        ),
+        (cb, scope),
     )
     .await
 }
@@ -898,8 +978,13 @@ pub(crate) async fn proxy_fetch_text_with_retry(
 ) -> Result<String, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
-        (timeout, retry, On429::NotFound),
+        (&reqwest::Method::GET, url),
+        (
+            Timeouts::whole(timeout),
+            retry,
+            On429::NotFound,
+            On4xx::NotFound,
+        ),
         auth,
         extra_headers,
         (
@@ -1402,9 +1487,12 @@ pub(crate) async fn read_validators(storage: &crate::Storage, key: &str) -> Opti
 /// sidecar never advertises freshness for a body that is not there. A no-op
 /// when there is nothing to store.
 pub(crate) async fn write_validators(storage: &crate::Storage, key: &str, v: &Validators) {
-    if !v.is_some() {
-        return;
+    if v.is_some() {
+        write_validator_sidecar(storage, key, v).await;
     }
+}
+
+pub(crate) async fn write_validator_sidecar(storage: &crate::Storage, key: &str, v: &Validators) {
     if let Ok(data) = serde_json::to_vec(v) {
         if let Err(e) = storage.put(&validators_key(key), &data).await {
             tracing::warn!(key = %key, error = ?e, "failed to write validator sidecar");
