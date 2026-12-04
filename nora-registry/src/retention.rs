@@ -80,6 +80,9 @@ pub struct DeletionPlan {
     pub keys: Vec<String>,
     pub size: u64,
     pub reason: String,
+    /// The version's `modified` the plan was made from: a version whose writers hold a lock
+    /// other than its keys' is deleted only if it still reads the same under that lock.
+    pub modified: u64,
 }
 
 /// Plan which versions to delete based on retention rules.
@@ -157,6 +160,7 @@ pub fn plan_deletions(
                 keys: version.keys.clone(),
                 size: version.size,
                 reason: reason_parts.join(", "),
+                modified: version.modified,
             });
         }
         non_excluded_pos += 1;
@@ -265,29 +269,23 @@ async fn collect_maven_versions(storage: &Storage) -> Vec<(String, Vec<VersionEn
     > = std::collections::HashMap::new();
 
     for key in &all_keys {
-        let parts: Vec<&str> = key
-            .strip_prefix("maven/")
-            .unwrap_or("")
-            .split('/')
-            .collect();
-        // maven/{group...}/{artifact}/{version}/{file}
-        // Minimum: maven/g/a/v/f = 4+ segments after maven/
-        if parts.len() < 4 {
+        // maven/{group...}/{artifact}/{version}/{file}, read the way the registry reads which
+        // versions an artifact stores (#1291).
+        let Some(file) = crate::registry::MavenVersionFile::parse(key) else {
             continue;
-        }
-        // Skip maven-metadata.xml at artifact level
-        if parts[parts.len() - 1].starts_with("maven-metadata") {
-            continue;
-        }
-        let version = parts[parts.len() - 2];
-        let artifact_path = parts[..parts.len() - 2].join("/");
+        };
         artifacts
-            .entry(artifact_path)
+            .entry(format!("{}/{}", file.group_path, file.artifact_id))
             .or_default()
-            .entry(version.to_string())
+            .entry(file.version.to_string())
             .or_default()
             .push(key.clone());
     }
+    // Metadata documents are never a version's keys: the path alone does not tell a version-level
+    // document (a SNAPSHOT's) from an artifact-level one (`g/a/maven-metadata.xml` reads as
+    // artifact `g`, version `a`), and only its content does. Retention reconciles both after the
+    // deletions: an artifact's document from its files, a retired SNAPSHOT's by removing it once
+    // no file of the version is left (#1281).
 
     let mut result = Vec::new();
     for (artifact, versions) in &artifacts {
@@ -312,19 +310,20 @@ async fn collect_maven_versions(storage: &Storage) -> Vec<(String, Vec<VersionEn
 /// version therefore requires the post-delete index regeneration in
 /// `run_retention`.
 async fn collect_rpm_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    collect_sidecar_versions(storage, "rpm", |v| {
-        let s = |f: &str| v.get(f).and_then(|x| x.as_str()).unwrap_or("").to_string();
-        SidecarVersion {
-            package: s("name"),
-            version: format!("{}-{}.{}", s("version"), s("release"), s("arch")),
-            arch: s("arch"),
-            href: s("href"),
-            size: v.get("size_package").and_then(|x| x.as_u64()).unwrap_or(0),
-            modified: v.get("file_time").and_then(|x| x.as_u64()),
-            placement: None,
-        }
-    })
-    .await
+    collect_sidecar_versions(storage, "rpm", rpm_sidecar_version).await
+}
+
+fn rpm_sidecar_version(v: &serde_json::Value) -> SidecarVersion {
+    let s = |f: &str| v.get(f).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    SidecarVersion {
+        package: s("name"),
+        version: format!("{}-{}.{}", s("version"), s("release"), s("arch")),
+        arch: s("arch"),
+        href: s("href"),
+        size: v.get("size_package").and_then(|x| x.as_u64()).unwrap_or(0),
+        modified: v.get("file_time").and_then(|x| x.as_u64()),
+        placement: None,
+    }
 }
 
 /// Collect deb package versions per repository — deb counterpart of
@@ -334,23 +333,24 @@ async fn collect_rpm_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntr
 /// `regenerate_indexes` rebuilds one index per distribution × architecture;
 /// flat-root packages group as `deb:{repo}/{arch}/{package}`.
 async fn collect_deb_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    collect_sidecar_versions(storage, "deb", |v| {
-        let s = |f: &str| v.get(f).and_then(|x| x.as_str()).unwrap_or("").to_string();
-        SidecarVersion {
-            package: s("package"),
-            version: format!("{}_{}", s("version"), s("arch")),
-            arch: s("arch"),
-            href: s("filename"),
-            size: v.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
-            modified: None, // deb sidecars carry no upload time; use sidecar mtime
-            placement: v.get("placement").and_then(|p| {
-                let d = p.get("distribution")?.as_str()?;
-                let c = p.get("component")?.as_str()?;
-                Some(format!("{d}/{c}"))
-            }),
-        }
-    })
-    .await
+    collect_sidecar_versions(storage, "deb", deb_sidecar_version).await
+}
+
+fn deb_sidecar_version(v: &serde_json::Value) -> SidecarVersion {
+    let s = |f: &str| v.get(f).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    SidecarVersion {
+        package: s("package"),
+        version: format!("{}_{}", s("version"), s("arch")),
+        arch: s("arch"),
+        href: s("filename"),
+        size: v.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+        modified: None, // deb sidecars carry no upload time; use sidecar mtime
+        placement: v.get("placement").and_then(|p| {
+            let d = p.get("distribution")?.as_str()?;
+            let c = p.get("component")?.as_str()?;
+            Some(format!("{d}/{c}"))
+        }),
+    }
 }
 
 struct SidecarVersion {
@@ -375,7 +375,7 @@ struct SidecarVersion {
 async fn collect_sidecar_versions(
     storage: &Storage,
     registry: &str,
-    parse: impl Fn(&serde_json::Value) -> SidecarVersion,
+    parse: fn(&serde_json::Value) -> SidecarVersion,
 ) -> Vec<(String, Vec<VersionEntry>)> {
     let all_keys = storage
         .list(&format!("{registry}/"))
@@ -388,50 +388,60 @@ async fn collect_sidecar_versions(
     let mut groups: std::collections::HashMap<String, Vec<VersionEntry>> =
         std::collections::HashMap::new();
     for key in &all_keys {
-        // {registry}/{repo}/.nora-meta/{path}.json
-        let Some(rest) = key.strip_prefix(&format!("{registry}/")) else {
-            continue;
-        };
-        let Some((repo, meta_rest)) = rest.split_once("/.nora-meta/") else {
-            continue;
-        };
-        let Some(pkg_path) = meta_rest.strip_suffix(".json") else {
-            continue;
-        };
-        let Ok(data) = storage.get(key).await else {
-            tracing::warn!(key = %key, "retention: sidecar unreadable — version skipped (kept)");
-            continue;
-        };
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&data) else {
-            tracing::warn!(key = %key, "retention: sidecar unparsable — version skipped (kept)");
-            continue;
-        };
-        let sv = parse(&json);
-        if sv.package.is_empty() || sv.href != pkg_path {
-            // href/path divergence means the sidecar does not describe this
-            // package file — leave it for `-/reindex` to reconcile.
-            tracing::warn!(key = %key, "retention: sidecar/package mismatch — version skipped (kept)");
-            continue;
+        if let Some((group, entry)) = sidecar_version(storage, registry, key, parse).await {
+            groups.entry(group).or_default().push(entry);
         }
-        let package_key = format!("{registry}/{repo}/{pkg_path}");
-        let modified = match sv.modified {
-            Some(m) => m,
-            None => storage.stat(key).await.map(|m| m.modified).unwrap_or(0),
-        };
-        let group = match &sv.placement {
-            Some(placement) => {
-                format!("{registry}:{repo}/{placement}/{}/{}", sv.arch, sv.package)
-            }
-            None => format!("{registry}:{repo}/{}/{}", sv.arch, sv.package),
-        };
-        groups.entry(group).or_default().push(VersionEntry {
-            name: sv.version,
-            keys: vec![package_key, key.clone()],
-            modified,
-            size: sv.size,
-        });
     }
     groups.into_iter().collect()
+}
+
+/// The group and version a sidecar key (`{registry}/{repo}/.nora-meta/{path}.json`) stands for,
+/// read the way retention plans from it; `None` for any other key, and for a sidecar that is
+/// unreadable, unparsable or describes another file (the version is kept).
+async fn sidecar_version(
+    storage: &Storage,
+    registry: &str,
+    key: &str,
+    parse: fn(&serde_json::Value) -> SidecarVersion,
+) -> Option<(String, VersionEntry)> {
+    let rest = key.strip_prefix(registry)?.strip_prefix('/')?;
+    let (repo, meta_rest) = rest.split_once("/.nora-meta/")?;
+    let pkg_path = meta_rest.strip_suffix(".json")?;
+    let Ok(data) = storage.get(key).await else {
+        tracing::warn!(key = %key, "retention: sidecar unreadable — version skipped (kept)");
+        return None;
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&data) else {
+        tracing::warn!(key = %key, "retention: sidecar unparsable — version skipped (kept)");
+        return None;
+    };
+    let sv = parse(&json);
+    if sv.package.is_empty() || sv.href != pkg_path {
+        // href/path divergence means the sidecar does not describe this
+        // package file — leave it for `-/reindex` to reconcile.
+        tracing::warn!(key = %key, "retention: sidecar/package mismatch — version skipped (kept)");
+        return None;
+    }
+    let package_key = format!("{registry}/{repo}/{pkg_path}");
+    let modified = match sv.modified {
+        Some(m) => m,
+        None => storage.stat(key).await.map(|m| m.modified).unwrap_or(0),
+    };
+    let group = match &sv.placement {
+        Some(placement) => {
+            format!("{registry}:{repo}/{placement}/{}/{}", sv.arch, sv.package)
+        }
+        None => format!("{registry}:{repo}/{}/{}", sv.arch, sv.package),
+    };
+    Some((
+        group,
+        VersionEntry {
+            name: sv.version,
+            keys: vec![package_key, key.to_string()],
+            modified,
+            size: sv.size,
+        },
+    ))
 }
 
 /// Collect raw "versions" as depth-2 path prefixes: `raw/{top}/{version}/…`
@@ -691,6 +701,20 @@ async fn collect_pypi_versions(storage: &Storage) -> Vec<(String, Vec<VersionEnt
         }
     }
 
+    // Records that a file is NORA's own live outside `pypi/` too:
+    // `pypi-own/<project>/files/<filename>`. A retired file takes its record with it, so a
+    // file stored later under the same name is not taken for the project's own.
+    let own_root = crate::registry::PYPI_OWN_PREFIX;
+    let own_records: std::collections::HashSet<String> = storage
+        .list(own_root)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("Failed to list {} keys: {}", own_root, e);
+            Vec::new()
+        })
+        .into_iter()
+        .collect();
+
     let mut result = Vec::new();
     for (pkg, file_keys) in &packages {
         let mut entries = Vec::new();
@@ -704,6 +728,10 @@ async fn collect_pypi_versions(storage: &Storage) -> Vec<(String, Vec<VersionEnt
             }
             if let Some(file_markers) = markers.get(format!("{pkg}/{filename}").as_str()) {
                 keys.extend(file_markers.iter().cloned());
+            }
+            let own = crate::registry::pypi_own_file_key(pkg, filename);
+            if own_records.contains(&own) {
+                keys.push(own);
             }
             entries.push(VersionEntry {
                 name: filename.to_string(),
@@ -877,6 +905,9 @@ pub async fn run_retention(
     // npm packages retention touched, with the versions it removed from each.
     let mut npm_regen: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
         std::collections::BTreeMap::new();
+    // Maven artifacts (`group/path/artifact`) retention touched, with the versions it removed.
+    let mut maven_regen: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
     let mut regen: std::collections::BTreeSet<(&'static str, String)> =
         std::collections::BTreeSet::new();
 
@@ -888,14 +919,40 @@ pub async fn run_retention(
             None => continue,
         };
 
-        let plans = plan_deletions(versions, rule, now);
+        let mut plans = plan_deletions(versions, rule, now);
         if plans.is_empty() {
             continue;
         }
 
-        total_planned += plans.len();
-
         if !dry_run {
+            // Only the plans carried out are deleted versions: one whose version changed
+            // since it was planned is kept, and reported nowhere as deleted.
+            let mut deleted = Vec::with_capacity(plans.len());
+            for plan in plans {
+                let Some(keys) = delete_plan_keys(storage, publish_locks, &group_name, &plan).await
+                else {
+                    continue;
+                };
+                total_deleted_keys += keys;
+                total_bytes += plan.size;
+                info!(
+                    group = %group_name,
+                    version = %plan.version_name,
+                    reason = %plan.reason,
+                    "Retention: deleted"
+                );
+                deleted.push(plan);
+            }
+            plans = deleted;
+            if plans.is_empty() {
+                continue;
+            }
+            if let Some(artifact) = group_name.strip_prefix("maven:") {
+                maven_regen
+                    .entry(artifact.to_string())
+                    .or_default()
+                    .extend(plans.iter().map(|plan| plan.version_name.clone()));
+            }
             if let Some(package) = group_name.strip_prefix("npm:") {
                 npm_regen
                     .entry(package.to_string())
@@ -919,24 +976,6 @@ pub async fn run_retention(
                     repo.1,
                 ));
             }
-            for plan in &plans {
-                for key in &plan.keys {
-                    // Serialize with concurrent publish to prevent deleting
-                    // an artifact that is being referenced by a new publish.
-                    let lock = crate::acquire_publish_lock(publish_locks, key);
-                    let _guard = lock.lock().await;
-                    if storage.delete(key).await.is_ok() {
-                        total_deleted_keys += 1;
-                    }
-                }
-                total_bytes += plan.size;
-                info!(
-                    group = %group_name,
-                    version = %plan.version_name,
-                    reason = %plan.reason,
-                    "Retention: deleted"
-                );
-            }
         } else {
             for plan in &plans {
                 total_bytes += plan.size;
@@ -950,6 +989,7 @@ pub async fn run_retention(
             }
         }
 
+        total_planned += plans.len();
         all_plans.push((group_name, plans));
     }
 
@@ -997,6 +1037,8 @@ pub async fn run_retention(
         }
     }
 
+    reconcile_maven_metadata(storage, publish_locks, &maven_regen).await;
+
     // Rebuild + re-sign the indexes of every rpm/deb repo retention touched,
     // under the same per-repo publish lock the handlers use. Fail-open per
     // repo: a failed rebuild logs loudly and the next publish/reindex heals
@@ -1007,9 +1049,9 @@ pub async fn run_retention(
             Some(crate::registry_type::RegistryType::Rpm)
         );
         let lock_key = if is_rpm {
-            format!("rpm/{repo}/repodata/repomd.xml")
+            crate::registry::rpm::repo_publish_lock_key(repo)
         } else {
-            format!("deb/{repo}/Release")
+            crate::registry::deb::repo_publish_lock_key(repo)
         };
         let lock = crate::acquire_publish_lock(publish_locks, &lock_key);
         let _guard = lock.lock().await;
@@ -1053,6 +1095,279 @@ pub async fn run_retention(
         bytes_freed: total_bytes,
         duration_secs: duration,
         plans: all_plans,
+    }
+}
+
+/// How the writers of a group's versions are serialized, when it is not by the lock of each key:
+/// the lock they hold while they write a version, and with it how the version is read again
+/// under that lock. An rpm or deb upload stores the package and its sidecar under the
+/// repository's lock (#1298), a Maven deploy stores a file and its checksums under the artifact's
+/// metadata lock, a PyPI upload stores a file, its `.sha256`, its hash marker and the record that
+/// it is the project's own under the lock of the file's key (the plan's first).
+enum Writers {
+    /// An rpm or deb repository, and how its sidecars read.
+    Repository {
+        lock: String,
+        registry: crate::registry_type::RegistryType,
+        parse: fn(&serde_json::Value) -> SidecarVersion,
+    },
+    /// A Maven artifact.
+    MavenArtifact { lock: String },
+    /// A PyPI file of `project`.
+    PypiFile { lock: String, project: String },
+}
+
+impl Writers {
+    /// The writers of the versions of `group_name` (`{registry}:{name}`), `plan` being one of
+    /// them; `None` for a format whose versions are deleted under each key's lock alone.
+    fn of(group_name: &str, plan: &DeletionPlan) -> Option<Self> {
+        use crate::registry_type::RegistryType;
+        let (registry, name) = group_name.split_once(':')?;
+        let registry = RegistryType::from_str_opt(registry)?;
+        match registry {
+            RegistryType::Rpm => Some(Self::Repository {
+                lock: crate::registry::rpm::repo_publish_lock_key(name.split('/').next()?),
+                registry,
+                parse: rpm_sidecar_version,
+            }),
+            RegistryType::Deb => Some(Self::Repository {
+                lock: crate::registry::deb::repo_publish_lock_key(name.split('/').next()?),
+                registry,
+                parse: deb_sidecar_version,
+            }),
+            RegistryType::Maven => {
+                let (group_path, artifact_id) = name.rsplit_once('/')?;
+                Some(Self::MavenArtifact {
+                    lock: crate::registry::maven_artifact_metadata_lock_key(
+                        group_path,
+                        artifact_id,
+                    ),
+                })
+            }
+            RegistryType::PyPI => Some(Self::PypiFile {
+                lock: plan.keys.first()?.clone(),
+                project: name.to_string(),
+            }),
+            RegistryType::Docker
+            | RegistryType::Npm
+            | RegistryType::Cargo
+            | RegistryType::Go
+            | RegistryType::Raw
+            | RegistryType::Gems
+            | RegistryType::Terraform
+            | RegistryType::Ansible
+            | RegistryType::Nuget
+            | RegistryType::PubDart
+            | RegistryType::Conan
+            | RegistryType::Cpan
+            | RegistryType::Composer
+            | RegistryType::HuggingFace => None,
+        }
+    }
+
+    /// The key of the lock the writers hold.
+    fn lock_key(&self) -> &str {
+        match self {
+            Self::Repository { lock, .. }
+            | Self::MavenArtifact { lock }
+            | Self::PypiFile { lock, .. } => lock,
+        }
+    }
+}
+
+/// Whether a Maven version is still the files `plan` takes, as old as when it was planned. A
+/// deploy that rewrote one of them changed the version's `modified`; one that added a file to
+/// the version (a classifier's jar, the pom) changed its files, and deleting the planned ones
+/// would leave the added file alone. A version whose files cannot be listed is not known to be
+/// unchanged, and is kept.
+async fn maven_version_unchanged(storage: &Storage, plan: &DeletionPlan) -> bool {
+    let Some((dir, _)) = plan.keys.first().and_then(|key| key.rsplit_once('/')) else {
+        return false;
+    };
+    let Ok(listed) = storage.list(&format!("{dir}/")).await else {
+        return false;
+    };
+    // The version's own files: a deeper key is a file of another artifact's version.
+    let mut stored: Vec<&str> = listed
+        .iter()
+        .map(String::as_str)
+        .filter(|key| {
+            key.rsplit_once('/').map(|(parent, _)| parent) == Some(dir)
+                && crate::registry::MavenVersionFile::parse(key).is_some()
+        })
+        .collect();
+    stored.sort_unstable();
+    let mut planned: Vec<&str> = plan.keys.iter().map(String::as_str).collect();
+    planned.sort_unstable();
+    stored == planned && aggregate_meta(storage, &plan.keys).await.0 == plan.modified
+}
+
+/// Whether a PyPI file is still the keys `plan` takes, as old as when it was planned. An upload
+/// that replaced the file changed its `modified` (a file is as old as the file itself, the plan's
+/// first key); one that was still running when the plan was made has since stored the `.sha256`,
+/// the hash marker and the record beside the file, and deleting the planned keys would leave
+/// those alone. A file whose markers cannot be listed is not known to be unchanged, and is kept.
+async fn pypi_file_unchanged(storage: &Storage, project: &str, plan: &DeletionPlan) -> bool {
+    let Some(file_key) = plan.keys.first() else {
+        return false;
+    };
+    let filename = file_key.rsplit('/').next().unwrap_or("");
+    // The keys of the file, found the way `collect_pypi_versions` finds them.
+    let mut stored = vec![file_key.clone()];
+    let hash_key = format!("{file_key}.sha256");
+    if storage.stat(&hash_key).await.is_some() {
+        stored.push(hash_key);
+    }
+    let marker_root = crate::registry::PYPI_HASH_MARKER_PREFIX;
+    let Ok(markers) = storage
+        .list(&format!("{marker_root}{project}/{filename}/"))
+        .await
+    else {
+        return false;
+    };
+    stored.extend(markers);
+    let own = crate::registry::pypi_own_file_key(project, filename);
+    if storage.stat(&own).await.is_some() {
+        stored.push(own);
+    }
+    stored.sort_unstable();
+    let mut planned = plan.keys.clone();
+    planned.sort_unstable();
+    stored == planned
+        && aggregate_meta(storage, std::slice::from_ref(file_key))
+            .await
+            .0
+            == plan.modified
+}
+
+/// Whether the version `plan` takes still reads as it did when it was planned, read under the
+/// lock of its `writers` the way its collector read it: same group, name, keys and `modified`
+/// (the keys of an rpm or deb version follow from its sidecar's, which the plan names). A
+/// writer that rewrote the version since (a re-upload of the same path) changed its `modified`;
+/// a rewrite that leaves even that equal leaves every input of the plan equal, so the plan
+/// stands.
+async fn plan_still_current(
+    storage: &Storage,
+    writers: &Writers,
+    group_name: &str,
+    plan: &DeletionPlan,
+) -> bool {
+    match writers {
+        Writers::Repository {
+            registry, parse, ..
+        } => {
+            let Some(sidecar) = plan.keys.iter().find(|key| key.contains("/.nora-meta/")) else {
+                return false;
+            };
+            sidecar_version(storage, registry.as_str(), sidecar, *parse)
+                .await
+                .is_some_and(|(group, entry)| {
+                    group == group_name
+                        && entry.name == plan.version_name
+                        && entry.modified == plan.modified
+                })
+        }
+        Writers::MavenArtifact { .. } => maven_version_unchanged(storage, plan).await,
+        Writers::PypiFile { project, .. } => pypi_file_unchanged(storage, project, plan).await,
+    }
+}
+
+/// Delete the keys of one plan, so that no publish of them is interleaved: under the lock its
+/// writers hold ([`Writers`]) when that is not each key's own — and then only if the version is
+/// still the one planned — and each key under its own lock, as before. Returns the number of
+/// keys deleted, or `None` when the version changed since it was planned and is kept.
+async fn delete_plan_keys(
+    storage: &Storage,
+    publish_locks: &PublishLocks,
+    group_name: &str,
+    plan: &DeletionPlan,
+) -> Option<usize> {
+    // LOCK-SAFE: tokio mutexes. The writers' lock is taken before any key's, as the handlers
+    // take a shorter path's lock first; no holder of a key's lock waits for the writers' lock.
+    let writers = Writers::of(group_name, plan);
+    let writer_lock = writers
+        .as_ref()
+        .map(|writers| crate::acquire_publish_lock(publish_locks, writers.lock_key()));
+    let _writer_guard = match &writer_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    if let Some(writers) = &writers {
+        if !plan_still_current(storage, writers, group_name, plan).await {
+            info!(
+                group = %group_name,
+                version = %plan.version_name,
+                "Retention: version changed since it was planned — kept"
+            );
+            return None;
+        }
+    }
+    let writer_lock_key = writers.as_ref().map(Writers::lock_key);
+    let mut deleted = 0;
+    for key in &plan.keys {
+        // Serialize with concurrent publish to prevent deleting
+        // an artifact that is being referenced by a new publish. The writers' lock, when it is
+        // a key's own (a PyPI file's), is held already.
+        let lock = (writer_lock_key != Some(key.as_str()))
+            .then(|| crate::acquire_publish_lock(publish_locks, key));
+        let _guard = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if storage.delete(key).await.is_ok() {
+            deleted += 1;
+        }
+    }
+    Some(deleted)
+}
+
+/// Reconcile the Maven documents of the artifacts retention touched (#1281), `regen` mapping each
+/// artifact (`group/path/artifact`) to the versions it lost. The document is derived too, and a
+/// client resolving RELEASE, LATEST or a range from one that still lists a deleted version gets a
+/// 404. Under the artifact's metadata lock, the lock its deploys take: a retired SNAPSHOT's
+/// version-level document goes first (once no file of the version is left), then the artifact's
+/// document drops the deleted versions; versions a hosted+proxy read merged in from an upstream
+/// stay (#885). Fail-open per artifact: the deletions are already durable, a failure logs and
+/// leaves the document as it was.
+pub(crate) async fn reconcile_maven_metadata(
+    storage: &Storage,
+    publish_locks: &PublishLocks,
+    regen: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    for (artifact, retired) in regen {
+        let Some((group_path, artifact_id)) = artifact.rsplit_once('/') else {
+            continue;
+        };
+        let lock_key = crate::registry::maven_artifact_metadata_lock_key(group_path, artifact_id);
+        let lock = crate::acquire_publish_lock(publish_locks, &lock_key);
+        let _guard = lock.lock().await;
+        for version in retired {
+            if let Err(e) = crate::registry::maven_reconcile_version_metadata_after_retention(
+                storage,
+                group_path,
+                artifact_id,
+                version,
+            )
+            .await
+            {
+                tracing::error!(registry = "maven", artifact = %artifact, version = %version, error = %e,
+                    "retention: version-level maven-metadata.xml removal failed — it stays under the version");
+            }
+        }
+        match crate::registry::maven_reconcile_metadata_after_retention(
+            storage,
+            group_path,
+            artifact_id,
+            retired,
+        )
+        .await
+        {
+            Ok(()) => {
+                info!(registry = "maven", artifact = %artifact, "retention: maven-metadata.xml reconciled")
+            }
+            Err(e) => tracing::error!(registry = "maven", artifact = %artifact, error = %e,
+                "retention: maven-metadata.xml reconciliation failed — it still lists the deleted versions"),
+        }
     }
 }
 
@@ -1565,6 +1880,7 @@ mod tests {
                     keys: version.keys.clone(),
                     size: version.size,
                     reason: reason_parts.join(", "),
+                    modified: version.modified,
                 });
             }
         }
@@ -2169,6 +2485,7 @@ mod format_retention_tests {
     use super::*;
     use crate::test_helpers::{body_bytes, create_test_context, send};
     use axum::http::{Method, StatusCode};
+    use sha1::Digest as _;
 
     fn rule(
         registry: &str,
@@ -2464,6 +2781,10 @@ mod format_retention_tests {
                 .put(&format!("{marker_root}markpkg/{file}/{sha}"), b"")
                 .await
                 .unwrap();
+            storage
+                .put(&crate::registry::pypi_own_file_key("markpkg", file), b"")
+                .await
+                .unwrap();
         }
 
         let rules = vec![rule("pypi", None, Some(2), None)];
@@ -2497,12 +2818,28 @@ mod format_retention_tests {
             2,
             "one marker per surviving file: {markers:?}"
         );
-        for file in kept {
+        for file in &kept {
             assert!(
                 markers.iter().any(|m| m.contains(&format!("/{file}/"))),
                 "surviving {file} keeps its marker: {markers:?}"
             );
         }
+        // So does the record that a file is NORA's own: a file stored later under a retired
+        // name is not taken for one.
+        let mut own = storage
+            .list(&format!(
+                "{}markpkg/files/",
+                crate::registry::PYPI_OWN_PREFIX
+            ))
+            .await
+            .unwrap();
+        own.sort();
+        let mut expected: Vec<String> = kept
+            .iter()
+            .map(|file| crate::registry::pypi_own_file_key("markpkg", file))
+            .collect();
+        expected.sort();
+        assert_eq!(own, expected);
     }
 
     /// #961: retention deleted the tarball and left the packument advertising
@@ -2680,13 +3017,14 @@ mod format_retention_tests {
     }
 
     /// The per-version document of a cached upstream packument, as the proxy
-    /// stores it (tarball URL already rewritten to this registry).
+    /// stores it (tarball URL already rewritten to this registry: the test
+    /// context's public base URL, `http://127.0.0.1:0`).
     fn upstream_version_doc(package: &str, version: &str) -> serde_json::Value {
         serde_json::json!({
             "name": package,
             "version": version,
             "dist": {
-                "tarball": format!("http://localhost:4000/npm/{package}/-/{package}-{version}.tgz"),
+                "tarball": format!("http://127.0.0.1:0/npm/{package}/-/{package}-{version}.tgz"),
                 "shasum": format!("sha1-of-{version}"),
                 "integrity": format!("sha512-of-{version}"),
             }
@@ -2909,6 +3247,7 @@ mod format_retention_tests {
             &crate::registry::Validators {
                 etag: Some("\"upstream-etag\"".into()),
                 last_modified: None,
+                checked: None,
             },
         )
         .await;
@@ -3356,5 +3695,2168 @@ mod format_retention_tests {
             1,
             "one prefix version survives: {keys:?}"
         );
+    }
+
+    /// The rule from #1097: Maven prerelease builds are selected by name with `include_tags`
+    /// (`+` build metadata included, however the client encodes it); stable releases and a
+    /// SNAPSHOT that no pattern names are kept. Local and object store.
+    async fn maven_prerelease_rule_prunes_only_prereleases(ctx: crate::test_helpers::TestContext) {
+        const PRERELEASES: [&str; 4] = [
+            "0.14.0-dev.11+e47ab9f",
+            "1.2.0-alpha.1",
+            "1.2.0-beta.2",
+            "1.2.0-rc.1",
+        ];
+        const KEPT: [&str; 3] = ["0.13.0", "1.2.0", "1.3.0-SNAPSHOT"];
+        for v in KEPT.iter().chain(PRERELEASES.iter()) {
+            // A client may send the build-metadata `+` percent-encoded; it is the same version.
+            let path_v = v.replace('+', "%2B");
+            let r = send(
+                &ctx.app,
+                Method::PUT,
+                &format!("/maven2/com/example/app/{path_v}/app-{path_v}.jar"),
+                format!("jar {v}"),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::CREATED, "upload {v}");
+        }
+        let jar_key = |v: &str| format!("maven/com/example/app/{v}/app-{v}.jar");
+        for v in PRERELEASES {
+            assert!(
+                ctx.state.storage.stat(&jar_key(v)).await.is_some(),
+                "{v} stored under its decoded name"
+            );
+        }
+
+        let rule: RetentionRule = serde_json::from_value(serde_json::json!({
+            "registry": "maven",
+            "include_tags": ["*-dev.*+*", "*-alpha*", "*-beta*", "*-rc*"],
+            "keep_last": 0
+        }))
+        .unwrap();
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[rule],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, PRERELEASES.len(), "{:?}", result.plans);
+
+        for v in KEPT {
+            let jar = format!("/maven2/com/example/app/{v}/app-{v}.jar");
+            let r = send(&ctx.app, Method::GET, &jar, "").await;
+            assert_eq!(r.status(), StatusCode::OK, "{v} must survive");
+        }
+        for v in PRERELEASES {
+            assert!(
+                ctx.state.storage.stat(&jar_key(v)).await.is_none(),
+                "{v} must be deleted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_maven_prerelease_rule_local() {
+        maven_prerelease_rule_prunes_only_prereleases(create_test_context()).await;
+    }
+
+    #[tokio::test]
+    async fn test_maven_prerelease_rule_object_store() {
+        let storage = Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        maven_prerelease_rule_prunes_only_prereleases(
+            crate::test_helpers::create_test_context_with_storage(storage),
+        )
+        .await;
+    }
+
+    // ── #1281: Maven metadata after retention ──────────────────────────────────────────
+
+    fn maven_rule(include: &str) -> RetentionRule {
+        serde_json::from_value(serde_json::json!({
+            "registry": "maven", "include_tags": [include], "keep_last": 0
+        }))
+        .unwrap()
+    }
+
+    async fn maven_put(ctx: &crate::test_helpers::TestContext, path: &str, body: &str) {
+        let r = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/{path}"),
+            body.to_string(),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::CREATED, "upload {path}");
+    }
+
+    async fn maven_get(ctx: &crate::test_helpers::TestContext, path: &str) -> (StatusCode, String) {
+        let r = send(&ctx.app, Method::GET, &format!("/maven2/{path}"), "").await;
+        let status = r.status();
+        (
+            status,
+            String::from_utf8_lossy(&body_bytes(r).await).into_owned(),
+        )
+    }
+
+    fn xml_tag<'x>(xml: &'x str, tag: &str) -> &'x str {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = xml.find(&open).map(|i| i + open.len()).unwrap_or(0);
+        let end = xml[start..]
+            .find(&close)
+            .map(|i| start + i)
+            .unwrap_or(start);
+        &xml[start..end]
+    }
+
+    /// The artifact's `<latest>` and `<release>` jars answer 200, and the stored `.sha1` of
+    /// the document matches the document.
+    async fn assert_metadata_resolves(ctx: &crate::test_helpers::TestContext, artifact: &str) {
+        let doc_path = format!("com/example/{artifact}/maven-metadata.xml");
+        let (status, xml) = maven_get(ctx, &doc_path).await;
+        assert_eq!(status, StatusCode::OK);
+        for tag in ["latest", "release"] {
+            let v = xml_tag(&xml, tag);
+            assert!(!v.is_empty(), "<{tag}> empty:\n{xml}");
+            let (status, _) = maven_get(
+                ctx,
+                &format!("com/example/{artifact}/{v}/{artifact}-{v}.jar"),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "<{tag}>{v} does not resolve:\n{xml}"
+            );
+        }
+        let (status, sha1) = maven_get(ctx, &format!("{doc_path}.sha1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sha1, hex::encode(sha1::Sha1::digest(xml.as_bytes())));
+    }
+
+    /// Retention that deletes Maven versions must stop advertising them: the artifact's
+    /// `maven-metadata.xml` lists only versions still stored, `<latest>` and `<release>`
+    /// never name a deleted one, and the next deploy does not bring a deleted one back.
+    async fn maven_metadata_drops_retired_versions(ctx: crate::test_helpers::TestContext) {
+        for v in ["1.0.0", "1.1.0-rc.1"] {
+            maven_put(&ctx, &format!("com/example/meta/{v}/meta-{v}.jar"), v).await;
+        }
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[maven_rule("*-rc*")],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+
+        let (_, xml) = maven_get(&ctx, "com/example/meta/maven-metadata.xml").await;
+        assert!(xml.contains("<version>1.0.0</version>"), "{xml}");
+        assert!(
+            !xml.contains("1.1.0-rc.1"),
+            "retired version still advertised:\n{xml}"
+        );
+        assert_metadata_resolves(&ctx, "meta").await;
+
+        maven_put(&ctx, "com/example/meta/1.2.0/meta-1.2.0.jar", "1.2.0").await;
+        let (_, xml) = maven_get(&ctx, "com/example/meta/maven-metadata.xml").await;
+        assert!(
+            !xml.contains("1.1.0-rc.1"),
+            "next deploy brought it back:\n{xml}"
+        );
+        assert_metadata_resolves(&ctx, "meta").await;
+    }
+
+    #[tokio::test]
+    async fn test_maven_metadata_drops_retired_versions_local() {
+        maven_metadata_drops_retired_versions(create_test_context()).await;
+    }
+
+    #[tokio::test]
+    async fn test_maven_metadata_drops_retired_versions_object_store() {
+        let storage = Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        maven_metadata_drops_retired_versions(
+            crate::test_helpers::create_test_context_with_storage(storage),
+        )
+        .await;
+    }
+
+    /// A retired SNAPSHOT leaves nothing behind: its version-level `maven-metadata.xml` and
+    /// checksums go with it, so the version directory is gone and nothing lists it again.
+    async fn maven_retired_snapshot_leaves_no_version_metadata(
+        ctx: crate::test_helpers::TestContext,
+    ) {
+        let base = "com/example/snap/1.0-SNAPSHOT";
+        maven_put(
+            &ctx,
+            &format!("{base}/snap-1.0-20261117.120000-1.jar"),
+            "jar",
+        )
+        .await;
+        let version_meta = "<?xml version=\"1.0\"?><metadata modelVersion=\"1.1.0\"><groupId>com.example</groupId><artifactId>snap</artifactId><version>1.0-SNAPSHOT</version><versioning><snapshot><timestamp>20261117.120000</timestamp><buildNumber>1</buildNumber></snapshot><lastUpdated>20261117120000</lastUpdated></versioning></metadata>";
+        maven_put(&ctx, &format!("{base}/maven-metadata.xml"), version_meta).await;
+        maven_put(
+            &ctx,
+            &format!("{base}/maven-metadata.xml.sha1"),
+            &hex::encode(sha1::Sha1::digest(version_meta.as_bytes())),
+        )
+        .await;
+        maven_put(&ctx, "com/example/snap/1.1/snap-1.1.jar", "jar").await;
+
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[maven_rule("*-SNAPSHOT")],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+        let left = ctx
+            .state
+            .storage
+            .list("maven/com/example/snap/1.0-SNAPSHOT/")
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "retired SNAPSHOT left behind: {left:?}");
+
+        maven_put(&ctx, "com/example/snap/1.2/snap-1.2.jar", "jar").await;
+        let (_, xml) = maven_get(&ctx, "com/example/snap/maven-metadata.xml").await;
+        assert!(!xml.contains("1.0-SNAPSHOT"), "{xml}");
+        assert_metadata_resolves(&ctx, "snap").await;
+    }
+
+    #[tokio::test]
+    async fn test_maven_retired_snapshot_leaves_no_version_metadata_local() {
+        maven_retired_snapshot_leaves_no_version_metadata(create_test_context()).await;
+    }
+
+    #[tokio::test]
+    async fn test_maven_retired_snapshot_leaves_no_version_metadata_object_store() {
+        let storage = Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        maven_retired_snapshot_leaves_no_version_metadata(
+            crate::test_helpers::create_test_context_with_storage(storage),
+        )
+        .await;
+    }
+
+    /// A hosted+proxy document (#885) lists upstream versions this registry never stored.
+    /// Retention removes the versions it deleted and nothing else: the upstream ones stay.
+    #[tokio::test]
+    async fn test_maven_retention_keeps_upstream_versions_of_merged_metadata() {
+        use crate::config::MavenProxyEntry;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        let upstream_metadata = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata>
+  <groupId>com.example</groupId>
+  <artifactId>mixed</artifactId>
+  <versioning>
+    <latest>0.9.0</latest>
+    <release>0.9.0</release>
+    <versions>
+      <version>0.8.0</version>
+      <version>0.9.0</version>
+    </versions>
+    <lastUpdated>20260728010000</lastUpdated>
+  </versioning>
+</metadata>
+"#;
+        Mock::given(method("GET"))
+            .and(path("/com/example/mixed/maven-metadata.xml"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(upstream_metadata, "application/xml"),
+            )
+            .mount(&upstream)
+            .await;
+        let upstream_url = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_config(move |config| {
+            config.maven.proxies = vec![MavenProxyEntry::Simple(upstream_url)];
+            config.maven.metadata_ttl = 3600;
+        });
+
+        let (status, _) = maven_get(&ctx, "com/example/mixed/maven-metadata.xml").await;
+        assert_eq!(status, StatusCode::OK);
+        for v in ["1.0.0", "1.1.0-rc.1"] {
+            maven_put(&ctx, &format!("com/example/mixed/{v}/mixed-{v}.jar"), v).await;
+        }
+        let (_, merged) = maven_get(&ctx, "com/example/mixed/maven-metadata.xml").await;
+        for v in ["0.8.0", "0.9.0", "1.0.0", "1.1.0-rc.1"] {
+            assert!(
+                merged.contains(&format!("<version>{v}</version>")),
+                "{merged}"
+            );
+        }
+
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[maven_rule("*-rc*")],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+
+        let (_, xml) = maven_get(&ctx, "com/example/mixed/maven-metadata.xml").await;
+        for v in ["0.8.0", "0.9.0", "1.0.0"] {
+            assert!(
+                xml.contains(&format!("<version>{v}</version>")),
+                "version {v} dropped:\n{xml}"
+            );
+        }
+        assert!(!xml.contains("1.1.0-rc.1"), "{xml}");
+        assert_eq!(xml_tag(&xml, "latest"), "1.0.0", "{xml}");
+        assert_eq!(xml_tag(&xml, "release"), "1.0.0", "{xml}");
+        assert_eq!(
+            upstream.received_requests().await.unwrap().len(),
+            1,
+            "the document after retention must come from storage, not a fresh merge"
+        );
+    }
+
+    /// Retention whose last version goes leaves no artifact-level document advertising it.
+    #[tokio::test]
+    async fn test_maven_retention_of_every_version_removes_the_document() {
+        let ctx = create_test_context();
+        maven_put(
+            &ctx,
+            "com/example/gone/1.0.0-rc.1/gone-1.0.0-rc.1.jar",
+            "jar",
+        )
+        .await;
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[maven_rule("*-rc*")],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+        let left = ctx
+            .state
+            .storage
+            .list("maven/com/example/gone/")
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// An artifact's own `maven-metadata.xml` is never a version's key. Its path reads as
+    /// artifact `com/example`, version `<artifactId>`, so two artifacts of one group would form
+    /// a group of two "versions" a `keep_last` rule could prune, deleting one artifact's document.
+    #[tokio::test]
+    async fn test_maven_retention_never_takes_an_artifact_document_for_a_version() {
+        let ctx = create_test_context();
+        for artifact in ["left", "right"] {
+            for v in ["1.0.0", "2.0.0"] {
+                maven_put(
+                    &ctx,
+                    &format!("com/example/{artifact}/{v}/{artifact}-{v}.jar"),
+                    v,
+                )
+                .await;
+            }
+        }
+        let keep_one: RetentionRule = serde_json::from_value(serde_json::json!({
+            "registry": "maven", "keep_last": 1
+        }))
+        .unwrap();
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[keep_one],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 2, "one version of each artifact");
+        for artifact in ["left", "right"] {
+            let (status, xml) =
+                maven_get(&ctx, &format!("com/example/{artifact}/maven-metadata.xml")).await;
+            assert_eq!(status, StatusCode::OK, "{artifact}: document deleted");
+            assert_eq!(xml.matches("<version>").count(), 1, "{xml}");
+            assert_metadata_resolves(&ctx, artifact).await;
+        }
+    }
+
+    /// A SNAPSHOT version's `<version>` document, as maven-deploy writes it.
+    fn snapshot_document(artifact: &str, timestamp: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?><metadata modelVersion=\"1.1.0\"><groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>1.0-SNAPSHOT</version><versioning><snapshot><timestamp>{timestamp}</timestamp><buildNumber>1</buildNumber></snapshot><lastUpdated>{timestamp}</lastUpdated></versioning></metadata>"
+        )
+    }
+
+    /// `com.example:lib:tools` and `com.example.lib:tools:1.0` share the directory
+    /// `com/example/lib/tools/`: the document of the second sits where a version `tools` of the
+    /// first keeps its files. A rule for version `tools` must not take that document (#1281).
+    #[tokio::test]
+    async fn test_maven_retention_keeps_a_sibling_artifacts_document() {
+        let ctx = create_test_context();
+        maven_put(&ctx, "com/example/lib/tools/lib-tools.jar", "jar").await;
+        maven_put(&ctx, "com/example/lib/tools/1.0/tools-1.0.jar", "jar").await;
+        let rule: RetentionRule = serde_json::from_value(serde_json::json!({
+            "registry": "maven", "name_glob": "com/example/lib",
+            "include_tags": ["tools"], "keep_last": 0
+        }))
+        .unwrap();
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[rule],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1, "version `tools` of com.example:lib");
+        let (status, xml) = maven_get(&ctx, "com/example/lib/tools/maven-metadata.xml").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "sibling artifact's document deleted"
+        );
+        assert!(xml.contains("<artifactId>tools</artifactId>"), "{xml}");
+    }
+
+    /// A retired SNAPSHOT of `com.example:lib` shares its directory with the artifact-level
+    /// document of `com.example.lib:1.0-SNAPSHOT`. Only the document whose `<version>` is the
+    /// retired version belongs to that version; the sibling's must survive (#1281).
+    #[tokio::test]
+    async fn test_maven_retired_snapshot_keeps_a_sibling_artifacts_document() {
+        let ctx = create_test_context();
+        maven_put(
+            &ctx,
+            "com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar",
+            "jar",
+        )
+        .await;
+        maven_put(
+            &ctx,
+            "com/example/lib/1.0-SNAPSHOT/2.0/1.0-SNAPSHOT-2.0.jar",
+            "jar",
+        )
+        .await;
+        let rule: RetentionRule = serde_json::from_value(serde_json::json!({
+            "registry": "maven", "name_glob": "com/example/lib",
+            "include_tags": ["*-SNAPSHOT"], "keep_last": 0
+        }))
+        .unwrap();
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[rule],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+        assert!(
+            ctx.state
+                .storage
+                .stat("maven/com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar")
+                .await
+                .is_none(),
+            "retired SNAPSHOT jar kept"
+        );
+        let (status, xml) =
+            maven_get(&ctx, "com/example/lib/1.0-SNAPSHOT/maven-metadata.xml").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "sibling artifact's document deleted"
+        );
+        assert!(
+            xml.contains("<artifactId>1.0-SNAPSHOT</artifactId>"),
+            "{xml}"
+        );
+    }
+
+    /// `com.example:lib:1.0-SNAPSHOT` and `com.example.lib:1.0-SNAPSHOT:2.0` both stored: the files
+    /// of the second sit under `com/example/lib/1.0-SNAPSHOT/2.0/`. Once retention removes the
+    /// first's SNAPSHOT, the document of `com.example:lib` stops listing it: those files are a
+    /// version of another artifact, not of `lib` (#1291).
+    async fn maven_foreign_artifact_under_a_version_directory_is_not_that_version(
+        ctx: crate::test_helpers::TestContext,
+    ) {
+        maven_put(&ctx, "com/example/lib/0.9/lib-0.9.jar", "jar").await;
+        maven_put(
+            &ctx,
+            "com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar",
+            "jar",
+        )
+        .await;
+        maven_put(
+            &ctx,
+            "com/example/lib/1.0-SNAPSHOT/2.0/1.0-SNAPSHOT-2.0.jar",
+            "jar",
+        )
+        .await;
+        let (_, before) = maven_get(&ctx, "com/example/lib/maven-metadata.xml").await;
+        assert!(
+            before.contains("<version>1.0-SNAPSHOT</version>"),
+            "{before}"
+        );
+
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[maven_rule("*-SNAPSHOT")],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1, "only the SNAPSHOT of com.example:lib");
+
+        let (status, xml) = maven_get(&ctx, "com/example/lib/maven-metadata.xml").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !xml.contains("1.0-SNAPSHOT"),
+            "the retired SNAPSHOT is still listed:\n{xml}"
+        );
+        assert_metadata_resolves(&ctx, "lib").await;
+
+        maven_put(&ctx, "com/example/lib/1.1/lib-1.1.jar", "jar").await;
+        let (_, xml) = maven_get(&ctx, "com/example/lib/maven-metadata.xml").await;
+        assert!(
+            !xml.contains("1.0-SNAPSHOT"),
+            "the next deploy listed the retired SNAPSHOT again:\n{xml}"
+        );
+        assert_metadata_resolves(&ctx, "lib").await;
+        let (status, _) = maven_get(
+            &ctx,
+            "com/example/lib/1.0-SNAPSHOT/2.0/1.0-SNAPSHOT-2.0.jar",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the other artifact's file was deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_maven_foreign_artifact_under_a_version_directory_local() {
+        maven_foreign_artifact_under_a_version_directory_is_not_that_version(create_test_context())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_maven_foreign_artifact_under_a_version_directory_object_store() {
+        let storage = Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        maven_foreign_artifact_under_a_version_directory_is_not_that_version(
+            crate::test_helpers::create_test_context_with_storage(storage),
+        )
+        .await;
+    }
+
+    /// A SNAPSHOT redeployed while retention runs keeps its new document. The plan takes the old
+    /// files, a deploy writes new files and a new document under the same key, then the plan's
+    /// remaining keys go: the new document must survive (#1281).
+    #[tokio::test]
+    async fn test_maven_snapshot_redeployed_during_retention_keeps_its_document() {
+        let ctx = create_test_context();
+        let storage = &ctx.state.storage;
+        let base = "com/example/race/1.0-SNAPSHOT";
+        maven_put(
+            &ctx,
+            &format!("{base}/race-1.0-20261101.000000-1.jar"),
+            "old",
+        )
+        .await;
+        maven_put(
+            &ctx,
+            &format!("{base}/maven-metadata.xml"),
+            &snapshot_document("race", "20261101.000000"),
+        )
+        .await;
+        maven_put(&ctx, "com/example/race/1.1/race-1.1.jar", "release").await;
+
+        let groups = collect_maven_versions(storage).await;
+        let versions = groups
+            .into_iter()
+            .find(|(name, _)| name == "maven:com/example/race")
+            .expect("group")
+            .1;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let plans = plan_deletions(versions, &maven_rule("*-SNAPSHOT"), now);
+        assert_eq!(plans.len(), 1);
+        let (documents, files): (Vec<String>, Vec<String>) =
+            plans[0].keys.iter().cloned().partition(|key| {
+                key.rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.starts_with("maven-metadata"))
+            });
+        for key in &files {
+            storage.delete(key).await.unwrap();
+        }
+        maven_put(
+            &ctx,
+            &format!("{base}/race-1.0-20261117.120000-2.jar"),
+            "new",
+        )
+        .await;
+        maven_put(
+            &ctx,
+            &format!("{base}/maven-metadata.xml"),
+            &snapshot_document("race", "20261117.120000"),
+        )
+        .await;
+        for key in &documents {
+            storage.delete(key).await.unwrap();
+        }
+
+        let regen = std::collections::BTreeMap::from([(
+            "com/example/race".to_string(),
+            std::collections::BTreeSet::from(["1.0-SNAPSHOT".to_string()]),
+        )]);
+        reconcile_maven_metadata(storage, &ctx.state.publish_locks, &regen).await;
+
+        let doc = storage
+            .get(&format!("maven/{base}/maven-metadata.xml"))
+            .await;
+        assert!(
+            doc.is_ok(),
+            "the new deploy's document was deleted by the plan"
+        );
+        let doc = String::from_utf8(doc.unwrap().to_vec()).unwrap();
+        assert!(doc.contains("20261117.120000"), "{doc}");
+        assert!(
+            storage
+                .stat(&format!("maven/{base}/race-1.0-20261117.120000-2.jar"))
+                .await
+                .is_some(),
+            "the new deploy's jar is gone"
+        );
+    }
+
+    /// The metadata lock of `com.example:lock`, the key a deploy of its documents and retention's
+    /// reconciliation both take.
+    const LOCK_KEY: &str = "maven/com/example/lock/maven-metadata.xml";
+
+    /// A retired SNAPSHOT whose files are gone keeps only its document, until reconciliation
+    /// removes it. Reconciliation waits for the artifact's metadata lock while another writer
+    /// holds it (#1281).
+    #[tokio::test]
+    async fn test_maven_version_document_removal_waits_for_the_artifact_lock() {
+        let ctx = create_test_context();
+        let storage = ctx.state.storage.clone();
+        let locks = ctx.state.publish_locks.clone();
+        let doc = "maven/com/example/lock/1.0-SNAPSHOT/maven-metadata.xml";
+        storage
+            .put(doc, snapshot_document("lock", "20261117.120000").as_bytes())
+            .await
+            .unwrap();
+        let regen = std::collections::BTreeMap::from([(
+            "com/example/lock".to_string(),
+            std::collections::BTreeSet::from(["1.0-SNAPSHOT".to_string()]),
+        )]);
+
+        let held_lock = crate::acquire_publish_lock(&locks, LOCK_KEY);
+        let held = held_lock.lock().await;
+        let task = tokio::spawn({
+            let (storage, locks) = (storage.clone(), locks.clone());
+            async move { reconcile_maven_metadata(&storage, &locks, &regen).await }
+        });
+        // Yield until the task ends or the bound is spent: a blocked task never ends, an unlocked
+        // one ends well inside the bound (the HTTP path of a deploy takes ~18k turns).
+        let mut turns = 0u32;
+        while !task.is_finished() && turns < 50_000 {
+            tokio::task::yield_now().await;
+            turns += 1;
+        }
+        // Blocked on the lock, the task has not finished; without the lock it finishes in its
+        // first polls, before any of the yields above end.
+        assert!(
+            !task.is_finished(),
+            "reconciliation ran while the artifact lock was held"
+        );
+        assert!(
+            storage.stat(doc).await.is_some(),
+            "reconciliation removed the document while the artifact lock was held"
+        );
+        drop(held);
+        task.await.unwrap();
+        assert!(
+            storage.stat(doc).await.is_none(),
+            "retired version's document left behind"
+        );
+    }
+
+    /// A deploy of a version-level document takes the artifact's metadata lock, the lock the
+    /// reconciliation of that document takes: it waits while the lock is held (#1281).
+    #[tokio::test]
+    async fn test_maven_version_document_deploy_waits_for_the_artifact_lock() {
+        let ctx = create_test_context();
+        let storage = ctx.state.storage.clone();
+        let held_lock = crate::acquire_publish_lock(&ctx.state.publish_locks, LOCK_KEY);
+        let held = held_lock.lock().await;
+        let app = ctx.app.clone();
+        let body = snapshot_document("lock", "20261117.120000");
+        let deploy = tokio::spawn(async move {
+            crate::test_helpers::send(
+                &app,
+                Method::PUT,
+                "/maven2/com/example/lock/1.0-SNAPSHOT/maven-metadata.xml",
+                body,
+            )
+            .await
+            .status()
+        });
+        // Yield until the request ends or the bound is spent: a blocked request never ends, an
+        // unlocked one ends well inside the bound (a deploy's HTTP path takes ~18k turns).
+        let mut turns = 0u32;
+        while !deploy.is_finished() && turns < 50_000 {
+            tokio::task::yield_now().await;
+            turns += 1;
+        }
+        assert!(
+            !deploy.is_finished(),
+            "the document was deployed while the artifact lock was held"
+        );
+        assert!(
+            storage
+                .stat("maven/com/example/lock/1.0-SNAPSHOT/maven-metadata.xml")
+                .await
+                .is_none(),
+            "the document was written while the artifact lock was held"
+        );
+        drop(held);
+        assert_eq!(deploy.await.unwrap(), StatusCode::CREATED);
+    }
+
+    /// A file of another coordinate nested under a retired SNAPSHOT's directory does not keep the
+    /// version's document: the version still goes once its own files are gone (#1281).
+    #[tokio::test]
+    async fn test_maven_nested_foreign_file_does_not_keep_a_retired_snapshot_document() {
+        let ctx = create_test_context();
+        let storage = &ctx.state.storage;
+        let base = "com/example/nest/1.0-SNAPSHOT";
+        maven_put(&ctx, &format!("{base}/nest-1.0-SNAPSHOT.jar"), "jar").await;
+        maven_put(
+            &ctx,
+            &format!("{base}/maven-metadata.xml"),
+            &snapshot_document("nest", "20261117.120000"),
+        )
+        .await;
+        // Stored directly: a deploy of `nest:1.0-SNAPSHOT:9.0` would also write that artifact's
+        // document at the very key the version's document has.
+        storage
+            .put(&format!("maven/{base}/9.0/nest-9.0.jar"), b"foreign")
+            .await
+            .unwrap();
+        maven_put(&ctx, "com/example/nest/1.1/nest-1.1.jar", "release").await;
+
+        let result = run_retention(
+            storage,
+            &ctx.state.publish_locks,
+            None,
+            &[maven_rule("*-SNAPSHOT")],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+        assert!(
+            storage
+                .stat(&format!("maven/{base}/maven-metadata.xml"))
+                .await
+                .is_none(),
+            "retired SNAPSHOT's document kept by a nested file of another coordinate"
+        );
+        assert!(
+            storage
+                .stat(&format!("maven/{base}/9.0/nest-9.0.jar"))
+                .await
+                .is_some(),
+            "the nested foreign file was deleted"
+        );
+    }
+
+    /// Only a SNAPSHOT has a version-level document: a retired release version's directory keeps
+    /// its `maven-metadata.xml` whatever it declares (#1281).
+    #[tokio::test]
+    async fn test_maven_retired_release_keeps_its_directory_document() {
+        let ctx = create_test_context();
+        let storage = &ctx.state.storage;
+        maven_put(&ctx, "com/example/rel/1.0/rel-1.0.jar", "jar").await;
+        storage
+            .put(
+                "maven/com/example/rel/1.0/maven-metadata.xml",
+                b"<?xml version=\"1.0\"?><metadata><groupId>com.example</groupId><artifactId>rel</artifactId><version>1.0</version></metadata>",
+            )
+            .await
+            .unwrap();
+        maven_put(&ctx, "com/example/rel/2.0/rel-2.0.jar", "jar").await;
+
+        let result = run_retention(
+            storage,
+            &ctx.state.publish_locks,
+            None,
+            &[maven_rule("1.0")],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+        assert!(storage
+            .stat("maven/com/example/rel/1.0/rel-1.0.jar")
+            .await
+            .is_none());
+        assert!(
+            storage
+                .stat("maven/com/example/rel/1.0/maven-metadata.xml")
+                .await
+                .is_some(),
+            "a release version's directory document was removed"
+        );
+    }
+
+    /// A dry run deletes nothing and rewrites nothing.
+    #[tokio::test]
+    async fn test_maven_retention_dry_run_leaves_metadata_untouched() {
+        let ctx = create_test_context();
+        for v in ["1.0.0", "1.1.0-rc.1"] {
+            maven_put(&ctx, &format!("com/example/dry/{v}/dry-{v}.jar"), v).await;
+        }
+        let before = ctx
+            .state
+            .storage
+            .list("maven/com/example/dry/")
+            .await
+            .unwrap();
+        let mut snapshot = Vec::new();
+        for key in &before {
+            snapshot.push(ctx.state.storage.get(key).await.unwrap());
+        }
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &[maven_rule("*-rc*")],
+            true,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+        let after = ctx
+            .state
+            .storage
+            .list("maven/com/example/dry/")
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        for (key, data) in before.iter().zip(&snapshot) {
+            assert_eq!(&ctx.state.storage.get(key).await.unwrap(), data, "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod maven_proxy_document_and_retention {
+    //! A proxy fetch caching a SNAPSHOT's version-level `maven-metadata.xml` while retention
+    //! removes that document (#1291): the document and its checksums are written and removed
+    //! under one lock, so no checksum is left without its document.
+    use crate::storage::{FileMeta, LocalStorage, ObjectStorage, Result, StorageBackend};
+    use crate::Storage;
+    use axum::body::Bytes;
+    use axum::http::{Method, StatusCode};
+    use sha2::Digest as _;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    const DIR: &str = "maven/com/example/lib/1.0-SNAPSHOT/";
+    const DOCUMENT: &str = "maven/com/example/lib/1.0-SNAPSHOT/maven-metadata.xml";
+    const ARTIFACT_LOCK: &str = "maven/com/example/lib/maven-metadata.xml";
+
+    /// Holds the first `put` of `key` until released: the proxy write has stored the document
+    /// and not yet its checksums.
+    struct HeldPut {
+        inner: Arc<dyn StorageBackend>,
+        key: String,
+        armed: AtomicBool,
+        reached: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for HeldPut {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> Result<()> {
+            if key == self.key && self.armed.swap(false, Ordering::SeqCst) {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.put(key, data, sha256, annotations).await
+        }
+        async fn get(&self, key: &str) -> Result<(Bytes, crate::storage::Recorded)> {
+            self.inner.get(key).await
+        }
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix).await
+        }
+        async fn stat(&self, key: &str) -> Option<FileMeta> {
+            self.inner.stat(key).await
+        }
+        async fn health_check(&self) -> bool {
+            true
+        }
+        async fn total_size(&self) -> u64 {
+            0
+        }
+        fn backend_name(&self) -> &'static str {
+            "held-put"
+        }
+        async fn put_from_path(
+            &self,
+            key: &str,
+            src: &std::path::Path,
+            sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> Result<()> {
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
+        }
+        async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> Result<()> {
+            self.inner.copy(src, dst, sha256).await
+        }
+        async fn get_reader(
+            &self,
+            key: &str,
+        ) -> Result<(
+            u64,
+            crate::storage::Recorded,
+            std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        )> {
+            self.inner.get_reader(key).await
+        }
+    }
+
+    /// A GET through the proxy stores the document of retired `com.example:lib:1.0-SNAPSHOT` (no
+    /// file of the version is left) and is held before its checksums; retention's reconciliation
+    /// of the artifact starts; the GET goes on once the reconciliation has finished or waits
+    /// behind it. Every checksum left in the version directory has its document beside it and
+    /// matches it.
+    async fn no_checksum_outlives_its_document(inner: Arc<dyn StorageBackend>) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        let document = "<?xml version=\"1.0\"?><metadata modelVersion=\"1.1.0\"><groupId>com.example</groupId><artifactId>lib</artifactId><version>1.0-SNAPSHOT</version><versioning><snapshot><timestamp>20261117.120000</timestamp><buildNumber>1</buildNumber></snapshot><lastUpdated>20261117120000</lastUpdated></versioning></metadata>";
+        Mock::given(method("GET"))
+            .and(path("/com/example/lib/1.0-SNAPSHOT/maven-metadata.xml"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(document, "application/xml"))
+            .mount(&upstream)
+            .await;
+
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Storage::from_backend(Arc::new(HeldPut {
+            inner,
+            key: format!("{DOCUMENT}.md5"),
+            armed: AtomicBool::new(true),
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+        }));
+        let upstream_url = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
+            storage,
+            move |config| {
+                config.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(upstream_url)];
+            },
+        );
+
+        let app = ctx.app.clone();
+        let fetch = tokio::spawn(async move {
+            crate::test_helpers::send(
+                &app,
+                Method::GET,
+                "/maven2/com/example/lib/1.0-SNAPSHOT/maven-metadata.xml",
+                "",
+            )
+            .await
+            .status()
+        });
+        // Deadline, not a schedule: a proxy write that never reaches its checksums (a lock taken
+        // twice) fails here instead of hanging the suite.
+        let deadline = std::time::Duration::from_secs(60);
+        tokio::time::timeout(deadline, reached.notified())
+            .await
+            .expect("the proxy write never reached its checksums");
+        let storage = ctx.state.storage.clone();
+        assert!(
+            storage.stat(DOCUMENT).await.is_some(),
+            "the proxy write is held after its document"
+        );
+
+        let locks = ctx.state.publish_locks.clone();
+        let artifact_lock = crate::acquire_publish_lock(&locks, ARTIFACT_LOCK);
+        let regen = BTreeMap::from([(
+            "com/example/lib".to_string(),
+            BTreeSet::from(["1.0-SNAPSHOT".to_string()]),
+        )]);
+        let retention = tokio::spawn({
+            let (storage, locks) = (storage.clone(), locks.clone());
+            async move { super::reconcile_maven_metadata(&storage, &locks, &regen).await }
+        });
+        // The reconciliation either finishes (it does not wait for the proxy write) or queues on
+        // the artifact lock the proxy write holds: then four handles of that lock are out (the
+        // lock map, this test, the proxy write, the reconciliation).
+        let mut turns = 0u64;
+        while !retention.is_finished() && Arc::strong_count(&artifact_lock) < 4 {
+            tokio::task::yield_now().await;
+            turns += 1;
+            assert!(
+                turns < 10_000_000,
+                "the reconciliation neither finished nor queued on the artifact lock"
+            );
+        }
+        release.notify_one();
+        let status = tokio::time::timeout(deadline, fetch)
+            .await
+            .expect("the proxy GET never finished")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        tokio::time::timeout(deadline, retention)
+            .await
+            .expect("the reconciliation never finished")
+            .unwrap();
+
+        let left = storage.list(DIR).await.unwrap();
+        for key in &left {
+            let Some((document, suffix)) = key
+                .rsplit_once('.')
+                .filter(|(_, suffix)| matches!(*suffix, "md5" | "sha1" | "sha256" | "sha512"))
+            else {
+                continue;
+            };
+            let data = match storage.get(document).await {
+                Ok(data) => data,
+                Err(e) => panic!("checksum {key} left without its document ({e}); left: {left:?}"),
+            };
+            let expected = match suffix {
+                "md5" => hex::encode(md5::Md5::digest(&data)),
+                "sha1" => hex::encode(sha1::Sha1::digest(&data)),
+                "sha256" => hex::encode(sha2::Sha256::digest(&data)),
+                _ => hex::encode(sha2::Sha512::digest(&data)),
+            };
+            let sum = storage.get(key).await.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&sum),
+                expected,
+                "{key} does not match its document"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_maven_proxy_document_write_and_retention_local() {
+        let dir = tempfile::tempdir().unwrap();
+        no_checksum_outlives_its_document(Arc::new(LocalStorage::new(
+            dir.path().to_str().unwrap(),
+        )))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_maven_proxy_document_write_and_retention_object_store() {
+        no_checksum_outlives_its_document(Arc::new(ObjectStorage::in_memory())).await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod upload_racing_retention {
+    //! An upload of a package path that retention is deleting (#1298). The upload holds the
+    //! repository's lock while it stores the package, then its metadata sidecar; retention, which
+    //! planned from what was stored before, must not delete the package in between. Either the
+    //! upload's package survives (and the index lists it), or the deletion ran first and the
+    //! upload stored the package again after it.
+    use super::*;
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage_and_config, local_outage_storage,
+        outage_storage, send, StorageOutage, TestContext,
+    };
+    use axum::http::{Method, StatusCode};
+    use sha2::Digest as _;
+    use std::time::Duration;
+
+    fn rule(registry: &str, keep: Option<u32>, days: Option<u32>) -> RetentionRule {
+        RetentionRule {
+            registry: registry.into(),
+            name_glob: None,
+            keep_last: keep,
+            older_than_days: days,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        }
+    }
+
+    fn build_rpm(name: &str, version: &str) -> Vec<u8> {
+        let pkg = rpm::PackageBuilder::new(name, version, "MIT", "x86_64", "t")
+            .release("1")
+            .build()
+            .unwrap();
+        let mut buf = Vec::new();
+        pkg.write(&mut buf).unwrap();
+        buf
+    }
+
+    /// A context over the in-memory object store, and its switch.
+    fn in_memory() -> (TestContext, StorageOutage, Option<tempfile::TempDir>) {
+        let (storage, outage) = outage_storage();
+        (
+            create_test_context_with_storage_and_config(storage, |_| {}),
+            outage,
+            None,
+        )
+    }
+
+    /// A context over a local directory, and its switch.
+    fn local() -> (TestContext, StorageOutage, Option<tempfile::TempDir>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let (storage, outage) = local_outage_storage(&path);
+        let ctx = create_test_context_with_storage_and_config(storage, |c| {
+            c.storage.path = path.clone();
+        });
+        (ctx, outage, Some(dir))
+    }
+
+    async fn text(ctx: &TestContext, uri: &str) -> String {
+        let response = send(&ctx.app, Method::GET, uri, "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        String::from_utf8(body_bytes(response).await.to_vec()).unwrap()
+    }
+
+    /// The rpm repository's primary.xml, read the way a client reads it: repomd.xml first.
+    async fn rpm_primary(ctx: &TestContext, repo: &str) -> String {
+        let repomd = text(ctx, &format!("/rpm/{repo}/repodata/repomd.xml")).await;
+        let start = repomd.find("primary").unwrap();
+        let href_at = repomd[start..].find("href=\"").unwrap() + start + 6;
+        let end = repomd[href_at..].find('"').unwrap() + href_at;
+        let gz = body_bytes(
+            send(
+                &ctx.app,
+                Method::GET,
+                &format!("/rpm/{repo}/{}", &repomd[href_at..end]),
+                "",
+            )
+            .await,
+        )
+        .await;
+        let mut primary = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gz[..]), &mut primary)
+            .unwrap();
+        primary
+    }
+
+    /// Re-upload `uri` while retention runs `rules`: the upload's write of its new `sidecar` is
+    /// held at the store — the package is already stored and the repository's lock held — until
+    /// retention has read what it plans from of the sidecar stored before (`planning_reads`
+    /// reads, `get` and `stat` counted); then the write goes on. Without serialization the
+    /// upload may also fail its index rebuild, the sidecars deleted under it — the same defect.
+    /// Both must finish within the deadline.
+    async fn reupload_racing_retention(
+        ctx: &TestContext,
+        outage: &StorageOutage,
+        uri: &str,
+        body: Vec<u8>,
+        sidecar: &str,
+        planning_reads: usize,
+        rules: Vec<RetentionRule>,
+    ) -> RetentionResult {
+        // Every rpm and deb sidecar names the package's architecture.
+        let held = outage.hold_write_of(sidecar, b"\"arch\"");
+        let planned_from = outage.watch_reads_of(sidecar, planning_reads);
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            // The package's key is the upload's path: `/rpm/{repo}/{path}` → `rpm/{repo}/{path}`.
+            let package = uri.trim_start_matches('/').to_string();
+            let app = ctx.app.clone();
+            let uri = uri.to_string();
+            let put = async move { send(&app, Method::PUT, &uri, body).await.status() };
+            let upload = tokio::spawn(put);
+            held.reached().await;
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            // Retention read the old sidecar: its plan takes the package, whatever runs next.
+            planned_from.answered().await;
+            // Unserialized, retention deletes the package within milliseconds; serialized, it
+            // waits for the repository's lock, and this wait is spent.
+            let started = std::time::Instant::now();
+            while ctx.state.storage.stat(&package).await.is_some()
+                && started.elapsed() < Duration::from_millis(200)
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            held.release();
+            assert_eq!(upload.await.unwrap(), StatusCode::CREATED, "upload");
+            retention.await.unwrap()
+        })
+        .await
+        .expect("the upload and retention both finished")
+    }
+
+    /// A version retention planned from its old state and kept is not reported as deleted: not
+    /// in the count the audit trail records, not in the keys or bytes.
+    fn assert_nothing_reported_deleted(result: &RetentionResult) {
+        assert_eq!(
+            (result.planned, result.deleted_keys, result.bytes_freed),
+            (0, 0, 0),
+            "a kept version reported as deleted: {:?}",
+            result.plans
+        );
+    }
+
+    async fn rpm_reupload_keeps_its_package(ctx: TestContext, outage: StorageOutage) {
+        let path = "pkg-1.0-1.x86_64.rpm";
+        let uri = format!("/rpm/prod/{path}");
+        let package = format!("rpm/prod/{path}");
+        let sidecar = format!("rpm/prod/.nora-meta/{path}.json");
+        let body = build_rpm("pkg", "1.0");
+        let first = send(&ctx.app, Method::PUT, &uri, body.clone()).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        // The stored version is 40 days old (the collector reads its sidecar's file_time), so a
+        // 30-day rule plans its deletion; the re-upload is new and outside the rule.
+        let mut sc: serde_json::Value =
+            serde_json::from_slice(&ctx.state.storage.get(&sidecar).await.unwrap()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        sc["file_time"] = serde_json::json!(now - 40 * 86400);
+        ctx.state
+            .storage
+            .put(&sidecar, &serde_json::to_vec(&sc).unwrap())
+            .await
+            .unwrap();
+
+        let result = reupload_racing_retention(
+            &ctx,
+            &outage,
+            &uri,
+            body.clone(),
+            &sidecar,
+            // The sidecar's content: file_time is the version's age.
+            1,
+            vec![rule("rpm", None, Some(30))],
+        )
+        .await;
+        assert_nothing_reported_deleted(&result);
+
+        let stored = ctx.state.storage.get(&package).await.ok();
+        assert!(
+            stored.as_deref() == Some(&body[..]),
+            "the upload answered 201 and its package is gone (stored: {:?} bytes)",
+            stored.map(|b| b.len())
+        );
+        assert!(
+            ctx.state.storage.stat(&sidecar).await.is_some(),
+            "the package's sidecar is gone"
+        );
+        let primary = rpm_primary(&ctx, "prod").await;
+        assert!(
+            primary.contains("packages=\"1\"") && primary.contains(path),
+            "the repodata does not list the uploaded package: {primary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpm_reupload_during_retention_keeps_its_package_local() {
+        let (ctx, outage, _dir) = local();
+        rpm_reupload_keeps_its_package(ctx, outage).await;
+    }
+
+    #[tokio::test]
+    async fn rpm_reupload_during_retention_keeps_its_package_object_store() {
+        let (ctx, outage, _dir) = in_memory();
+        rpm_reupload_keeps_its_package(ctx, outage).await;
+    }
+
+    async fn deb_reupload_keeps_its_package(ctx: TestContext, outage: StorageOutage) {
+        let uri = "/deb/prod/pool/pkg_1.0.deb";
+        let package = "deb/prod/pool/pkg_1.0.deb";
+        let sidecar = "deb/prod/.nora-meta/pool/pkg_1.0.deb.json";
+        let body = crate::registry::deb::test_fixtures::build_deb("pkg", "1.0");
+        // A deb version is as old as its sidecar's write time, in whole seconds: 1.0 is written
+        // a second before 2.0, so keep_last=1 plans 1.0's deletion, and the re-upload a second
+        // after 2.0 makes 1.0 the newest.
+        let first = send(&ctx.app, Method::PUT, uri, body.clone()).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let newer = send(
+            &ctx.app,
+            Method::PUT,
+            "/deb/prod/pool/pkg_2.0.deb",
+            crate::registry::deb::test_fixtures::build_deb("pkg", "2.0"),
+        )
+        .await;
+        assert_eq!(newer.status(), StatusCode::CREATED);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        let result = reupload_racing_retention(
+            &ctx,
+            &outage,
+            uri,
+            body.clone(),
+            sidecar,
+            // The sidecar's content, then its write time: the version's age.
+            2,
+            vec![rule("deb", Some(1), None)],
+        )
+        .await;
+        assert_nothing_reported_deleted(&result);
+
+        let stored = ctx.state.storage.get(package).await.ok();
+        assert!(
+            stored.as_deref() == Some(&body[..]),
+            "the upload answered 201 and its package is gone (stored: {:?} bytes)",
+            stored.map(|b| b.len())
+        );
+        assert!(
+            ctx.state.storage.stat(sidecar).await.is_some(),
+            "the package's sidecar is gone"
+        );
+        let packages = text(&ctx, "/deb/prod/Packages").await;
+        assert!(
+            packages.contains("Version: 1.0"),
+            "the Packages index does not list the uploaded package: {packages}"
+        );
+    }
+
+    /// Maven: a deploy of a version's file holds its artifact's metadata lock while it stores the
+    /// file, then the file's checksums. A SNAPSHOT deployed under its plain name rewrites the same
+    /// path. Retention deleting the old version is paused after the jar, before its checksums
+    /// (the test holds the lock of the `.md5` key, the one retention takes before deleting it),
+    /// while the redeploy runs: the redeploy must not end up as a jar without its checksums.
+    async fn maven_redeploy_keeps_its_file(ctx: TestContext) {
+        let base = "com/example/race";
+        let jar = format!("{base}/1.0-SNAPSHOT/race-1.0-SNAPSHOT.jar");
+        let uri = format!("/maven2/{jar}");
+        let package = format!("maven/{jar}");
+        let body = b"snapshot-jar".to_vec();
+        let first = send(&ctx.app, Method::PUT, &uri, body.clone()).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let newer = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/{base}/1.1-SNAPSHOT/race-1.1-SNAPSHOT.jar"),
+            b"newer".to_vec(),
+        )
+        .await;
+        assert_eq!(newer.status(), StatusCode::CREATED);
+        let mut snapshots = rule("maven", None, None);
+        snapshots.include_tags = vec!["1.0-SNAPSHOT".to_string()];
+        snapshots.keep_last = Some(0);
+
+        let md5_lock =
+            crate::acquire_publish_lock(&ctx.state.publish_locks, &format!("{package}.md5"));
+        let md5_guard = md5_lock.lock().await;
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let rules = vec![snapshots];
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            // Retention deletes the jar first, then waits for the `.md5` lock.
+            while ctx.state.storage.stat(&package).await.is_some() && !retention.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let app = ctx.app.clone();
+            let (uri, redeployed) = (uri.clone(), body.clone());
+            let put = async move { send(&app, Method::PUT, &uri, redeployed).await.status() };
+            let deploy = tokio::spawn(put);
+            // Unserialized, the deploy stores the jar and its checksums now; serialized with the
+            // deletion, it waits for it. (A deploy's HTTP path takes milliseconds.)
+            let started = std::time::Instant::now();
+            while !deploy.is_finished() && started.elapsed() < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(md5_guard);
+            assert_eq!(deploy.await.unwrap(), StatusCode::CREATED, "deploy");
+            let result = retention.await.unwrap();
+            // Planned from the version as stored, and carried out before the deploy.
+            assert_eq!(result.planned, 1, "{:?}", result.plans);
+        })
+        .await
+        .expect("the deploy and retention both finished");
+
+        let stored = ctx.state.storage.get(&package).await.ok();
+        assert!(
+            stored.as_deref() == Some(&body[..]),
+            "the deploy answered 201 and its file is gone (stored: {:?} bytes)",
+            stored.map(|b| b.len())
+        );
+        for suffix in ["md5", "sha1", "sha256", "sha512"] {
+            assert!(
+                ctx.state
+                    .storage
+                    .stat(&format!("{package}.{suffix}"))
+                    .await
+                    .is_some(),
+                "the deployed file's .{suffix} is gone"
+            );
+        }
+    }
+
+    /// Maven: retention planned 1.0-SNAPSHOT's deletion from its old files, then waits for the
+    /// artifact's lock, which a deploy holds while it rewrites the version's jar and checksums
+    /// (the test holds the lock and writes them as the deploy does). Under the lock the version
+    /// no longer reads as planned, so it is kept, and reported nowhere as deleted.
+    async fn maven_version_rewritten_after_planning_is_kept(
+        ctx: TestContext,
+        outage: StorageOutage,
+    ) {
+        let base = "com/example/race";
+        let jar = format!("maven/{base}/1.0-SNAPSHOT/race-1.0-SNAPSHOT.jar");
+        let first = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/{base}/1.0-SNAPSHOT/race-1.0-SNAPSHOT.jar"),
+            b"old".to_vec(),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        // Ages in whole seconds: 1.0-SNAPSHOT older than 1.1-SNAPSHOT, then rewritten newest.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let newer = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/{base}/1.1-SNAPSHOT/race-1.1-SNAPSHOT.jar"),
+            b"newer".to_vec(),
+        )
+        .await;
+        assert_eq!(newer.status(), StatusCode::CREATED);
+        let mut snapshots = rule("maven", Some(1), None);
+        snapshots.include_tags = vec!["*-SNAPSHOT".to_string()];
+
+        let artifact_lock = crate::acquire_publish_lock(
+            &ctx.state.publish_locks,
+            &crate::registry::maven_artifact_metadata_lock_key("com/example", "race"),
+        );
+        let deploy_guard = artifact_lock.lock().await;
+        // The jar and its four checksums: the version's age is the newest of them.
+        let planned_from = outage.watch_reads_of(".jar.sha512", 2);
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let rules = vec![snapshots];
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            // Both versions' files were read (stat of each `.sha512`): the plan is made.
+            planned_from.answered().await;
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let body = b"redeployed".to_vec();
+            ctx.state.storage.put(&jar, &body).await.unwrap();
+            for suffix in ["md5", "sha1", "sha256", "sha512"] {
+                let sum = match suffix {
+                    "md5" => hex::encode(md5::Md5::digest(&body)),
+                    "sha1" => hex::encode(sha1::Sha1::digest(&body)),
+                    "sha256" => hex::encode(sha2::Sha256::digest(&body)),
+                    _ => hex::encode(sha2::Sha512::digest(&body)),
+                };
+                ctx.state
+                    .storage
+                    .put(&format!("{jar}.{suffix}"), sum.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            drop(deploy_guard);
+            retention.await.unwrap()
+        })
+        .await
+        .expect("retention finished");
+
+        assert_eq!(
+            ctx.state.storage.get(&jar).await.ok().as_deref(),
+            Some(&b"redeployed"[..]),
+            "the rewritten version was deleted by a plan made before it"
+        );
+        for suffix in ["md5", "sha1", "sha256", "sha512"] {
+            assert!(
+                ctx.state
+                    .storage
+                    .stat(&format!("{jar}.{suffix}"))
+                    .await
+                    .is_some(),
+                ".{suffix} gone"
+            );
+        }
+        assert_eq!(
+            result.planned, 0,
+            "a kept version reported as deleted: {:?}",
+            result.plans
+        );
+    }
+
+    #[tokio::test]
+    async fn maven_version_rewritten_after_planning_is_kept_local() {
+        let (ctx, outage, _dir) = local();
+        maven_version_rewritten_after_planning_is_kept(ctx, outage).await;
+    }
+
+    #[tokio::test]
+    async fn maven_version_rewritten_after_planning_is_kept_object_store() {
+        let (ctx, outage, _dir) = in_memory();
+        maven_version_rewritten_after_planning_is_kept(ctx, outage).await;
+    }
+
+    /// Maven: retention planned 1.0-SNAPSHOT's deletion from the files it had, then waits for the
+    /// artifact's lock, which a deploy holds while it adds a file to the version (a `-sources.jar`
+    /// beside the jar; the test holds the lock and writes as the deploy does). The files planned
+    /// are untouched, but the version is no longer the one planned: it is kept whole, not left as
+    /// the added file alone.
+    async fn maven_version_given_a_file_after_planning_is_kept(
+        ctx: TestContext,
+        outage: StorageOutage,
+    ) {
+        let base = "com/example/race";
+        let dir = format!("maven/{base}/1.0-SNAPSHOT");
+        let jar = format!("{dir}/race-1.0-SNAPSHOT.jar");
+        let first = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/{base}/1.0-SNAPSHOT/race-1.0-SNAPSHOT.jar"),
+            b"old".to_vec(),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        // Ages in whole seconds: 1.0-SNAPSHOT older than 1.1-SNAPSHOT.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let newer = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/{base}/1.1-SNAPSHOT/race-1.1-SNAPSHOT.jar"),
+            b"newer".to_vec(),
+        )
+        .await;
+        assert_eq!(newer.status(), StatusCode::CREATED);
+        let mut snapshots = rule("maven", Some(1), None);
+        snapshots.include_tags = vec!["*-SNAPSHOT".to_string()];
+
+        let artifact_lock = crate::acquire_publish_lock(
+            &ctx.state.publish_locks,
+            &crate::registry::maven_artifact_metadata_lock_key("com/example", "race"),
+        );
+        let deploy_guard = artifact_lock.lock().await;
+        // The jar and its four checksums: the version's age is the newest of them.
+        let planned_from = outage.watch_reads_of(".jar.sha512", 2);
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let rules = vec![snapshots];
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            // Both versions' files were read (stat of each `.sha512`): the plan is made.
+            planned_from.answered().await;
+            // The added file makes 1.0-SNAPSHOT the newest version, a second after 1.1-SNAPSHOT.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let sources = format!("{dir}/race-1.0-SNAPSHOT-sources.jar");
+            let body = b"sources".to_vec();
+            ctx.state.storage.put(&sources, &body).await.unwrap();
+            let sum = hex::encode(sha2::Sha256::digest(&body));
+            ctx.state
+                .storage
+                .put(&format!("{sources}.sha256"), sum.as_bytes())
+                .await
+                .unwrap();
+            drop(deploy_guard);
+            retention.await.unwrap()
+        })
+        .await
+        .expect("retention finished");
+
+        assert_eq!(
+            ctx.state.storage.get(&jar).await.ok().as_deref(),
+            Some(&b"old"[..]),
+            "a version that was given a file was deleted around it by a plan made before"
+        );
+        for suffix in ["md5", "sha1", "sha256", "sha512"] {
+            assert!(
+                ctx.state
+                    .storage
+                    .stat(&format!("{jar}.{suffix}"))
+                    .await
+                    .is_some(),
+                ".{suffix} gone"
+            );
+        }
+        assert_eq!(
+            result.planned, 0,
+            "a kept version reported as deleted: {:?}",
+            result.plans
+        );
+    }
+
+    #[tokio::test]
+    async fn maven_version_given_a_file_after_planning_is_kept_local() {
+        let (ctx, outage, _dir) = local();
+        maven_version_given_a_file_after_planning_is_kept(ctx, outage).await;
+    }
+
+    #[tokio::test]
+    async fn maven_version_given_a_file_after_planning_is_kept_object_store() {
+        let (ctx, outage, _dir) = in_memory();
+        maven_version_given_a_file_after_planning_is_kept(ctx, outage).await;
+    }
+
+    /// Maven: a client uploads a file's checksum while retention deletes the file's version.
+    /// Retention is paused after the jar, before its checksums (the test holds the lock of the
+    /// `.md5` key, the one retention takes before deleting it), while the `.sha256` is uploaded:
+    /// the upload must not answer 201 for a checksum the deletion then takes.
+    async fn maven_checksum_upload_keeps_its_checksum(ctx: TestContext) {
+        let base = "com/example/race";
+        let jar = format!("{base}/1.0-SNAPSHOT/race-1.0-SNAPSHOT.jar");
+        let uri = format!("/maven2/{jar}");
+        let package = format!("maven/{jar}");
+        let body = b"snapshot-jar".to_vec();
+        let first = send(&ctx.app, Method::PUT, &uri, body.clone()).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let mut snapshots = rule("maven", None, None);
+        snapshots.include_tags = vec!["1.0-SNAPSHOT".to_string()];
+        snapshots.keep_last = Some(0);
+
+        let md5_lock =
+            crate::acquire_publish_lock(&ctx.state.publish_locks, &format!("{package}.md5"));
+        let md5_guard = md5_lock.lock().await;
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let rules = vec![snapshots];
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            // Retention deletes the jar first, then waits for the `.md5` lock.
+            while ctx.state.storage.stat(&package).await.is_some() && !retention.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let app = ctx.app.clone();
+            let sum_uri = format!("{uri}.sha256");
+            let sum = hex::encode(sha2::Sha256::digest(&body));
+            let put = async move { send(&app, Method::PUT, &sum_uri, sum).await.status() };
+            let upload = tokio::spawn(put);
+            // Unserialized, the upload stores the checksum now; serialized with the deletion,
+            // it waits for it. (An upload's HTTP path takes milliseconds.)
+            let started = std::time::Instant::now();
+            while !upload.is_finished() && started.elapsed() < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(md5_guard);
+            assert_eq!(
+                upload.await.unwrap(),
+                StatusCode::CREATED,
+                "checksum upload"
+            );
+            let result = retention.await.unwrap();
+            // Planned from the version as stored, and carried out before the upload.
+            assert_eq!(result.planned, 1, "{:?}", result.plans);
+        })
+        .await
+        .expect("the upload and retention both finished");
+
+        assert!(
+            ctx.state
+                .storage
+                .stat(&format!("{package}.sha256"))
+                .await
+                .is_some(),
+            "the upload answered 201 and its checksum is gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn maven_checksum_upload_during_retention_keeps_its_checksum_local() {
+        let (ctx, _outage, _dir) = local();
+        maven_checksum_upload_keeps_its_checksum(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn maven_checksum_upload_during_retention_keeps_its_checksum_object_store() {
+        let (ctx, _outage, _dir) = in_memory();
+        maven_checksum_upload_keeps_its_checksum(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn maven_redeploy_during_retention_keeps_its_file_local() {
+        let (ctx, _outage, _dir) = local();
+        maven_redeploy_keeps_its_file(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn maven_redeploy_during_retention_keeps_its_file_object_store() {
+        let (ctx, _outage, _dir) = in_memory();
+        maven_redeploy_keeps_its_file(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn deb_reupload_during_retention_keeps_its_package_local() {
+        let (ctx, outage, _dir) = local();
+        deb_reupload_keeps_its_package(ctx, outage).await;
+    }
+
+    #[tokio::test]
+    async fn deb_reupload_during_retention_keeps_its_package_object_store() {
+        let (ctx, outage, _dir) = in_memory();
+        deb_reupload_keeps_its_package(ctx, outage).await;
+    }
+
+    /// Retention still deletes what its rule selects, on both stores, and the index stops listing
+    /// it: the repository's lock it now takes does not keep it from its work.
+    async fn rpm_and_deb_retention_still_delete(ctx: TestContext) {
+        for v in ["1.0", "2.0"] {
+            let rpm = send(
+                &ctx.app,
+                Method::PUT,
+                &format!("/rpm/prod/pkg-{v}-1.x86_64.rpm"),
+                build_rpm("pkg", v),
+            )
+            .await;
+            assert_eq!(rpm.status(), StatusCode::CREATED);
+            let deb = send(
+                &ctx.app,
+                Method::PUT,
+                &format!("/deb/prod/pool/pkg_{v}.deb"),
+                crate::registry::deb::test_fixtures::build_deb("pkg", v),
+            )
+            .await;
+            assert_eq!(deb.status(), StatusCode::CREATED);
+        }
+        // CANCEL-SAFETY: a watchdog: a retention pass that waits forever on a lock fails the
+        // test instead of stalling the run.
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            run_retention(
+                &ctx.state.storage,
+                &ctx.state.publish_locks,
+                ctx.state.signer.as_deref(),
+                &[rule("rpm", Some(1), None), rule("deb", Some(1), None)],
+                false,
+            ),
+        )
+        .await
+        .expect("retention finished");
+        assert_eq!(result.planned, 2, "{:?}", result.plans);
+        assert_eq!(result.deleted_keys, 4, "package and sidecar of each");
+        for gone in [
+            "rpm/prod/pkg-1.0-1.x86_64.rpm",
+            "rpm/prod/.nora-meta/pkg-1.0-1.x86_64.rpm.json",
+            "deb/prod/pool/pkg_1.0.deb",
+            "deb/prod/.nora-meta/pool/pkg_1.0.deb.json",
+        ] {
+            assert!(ctx.state.storage.stat(gone).await.is_none(), "{gone} kept");
+        }
+        let primary = rpm_primary(&ctx, "prod").await;
+        assert!(
+            primary.contains("packages=\"1\"") && primary.contains("pkg-2.0-1.x86_64.rpm"),
+            "{primary}"
+        );
+        let packages = text(&ctx, "/deb/prod/Packages").await;
+        assert!(
+            packages.contains("Version: 2.0") && !packages.contains("Version: 1.0"),
+            "{packages}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpm_and_deb_retention_still_delete_local() {
+        let (ctx, _outage, _dir) = local();
+        rpm_and_deb_retention_still_delete(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn rpm_and_deb_retention_still_delete_object_store() {
+        let (ctx, _outage, _dir) = in_memory();
+        rpm_and_deb_retention_still_delete(ctx).await;
+    }
+
+    /// The multipart form `twine` posts to upload `filename` of `name` 1.0.0 with `content`.
+    fn pypi_upload_form(name: &str, filename: &str, content: &str) -> (String, Vec<u8>) {
+        let b = "NORA-RETENTION-RACE-BOUNDARY";
+        let form = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\":action\"\r\n\r\nfile_upload\r\n\
+--{b}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n\
+--{b}\r\nContent-Disposition: form-data; name=\"version\"\r\n\r\n1.0.0\r\n\
+--{b}\r\nContent-Disposition: form-data; name=\"content\"; filename=\"{filename}\"\r\n\
+Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
+        );
+        (
+            format!("multipart/form-data; boundary={b}"),
+            form.into_bytes(),
+        )
+    }
+
+    async fn pypi_upload(ctx: &TestContext, filename: &str, content: &str) -> StatusCode {
+        let (ctype, body) = pypi_upload_form("racepkg", filename, content);
+        crate::test_helpers::send_with_headers(
+            &ctx.app,
+            Method::POST,
+            "/simple/",
+            vec![("content-type", ctype.as_str())],
+            body,
+        )
+        .await
+        .status()
+    }
+
+    /// PyPI: an upload stores the file, its `.sha256`, its hash marker and, last, the record that
+    /// the file is the project's own, all under the lock of the file's key; a hosted project lists
+    /// a file only once it is recorded. Retention deleting the file is paused before the record
+    /// (the test holds the record key's lock, the one retention takes before deleting it) while an
+    /// upload of the same name runs: the upload must not end up unrecorded and unlisted.
+    async fn pypi_reupload_keeps_its_record(ctx: TestContext) {
+        let filename = "racepkg-1.0.0.tar.gz";
+        let file_key = format!("pypi/racepkg/{filename}");
+        let record_key = crate::registry::pypi_own_file_key("racepkg", filename);
+        assert_eq!(pypi_upload(&ctx, filename, "first").await, StatusCode::OK);
+        let rules = vec![rule("pypi", Some(0), None)];
+
+        let record_lock = crate::acquire_publish_lock(&ctx.state.publish_locks, &record_key);
+        let record_guard = record_lock.lock().await;
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            // Retention deletes the file first, then waits for the record's lock.
+            while ctx.state.storage.stat(&file_key).await.is_some() && !retention.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let upload = tokio::spawn({
+                let app = ctx.app.clone();
+                async move {
+                    let (ctype, body) = pypi_upload_form("racepkg", filename, "second");
+                    let headers = vec![("content-type", ctype.as_str())];
+                    crate::test_helpers::send_with_headers(
+                        &app,
+                        Method::POST,
+                        "/simple/",
+                        headers,
+                        body,
+                    )
+                    .await
+                    .status()
+                }
+            });
+            // Unserialized, the upload stores everything now; serialized with the deletion, it
+            // waits for it. (An upload's HTTP path takes milliseconds.)
+            let started = std::time::Instant::now();
+            while !upload.is_finished() && started.elapsed() < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(record_guard);
+            assert_eq!(upload.await.unwrap(), StatusCode::OK, "upload");
+            let result = retention.await.unwrap();
+            assert_eq!(result.planned, 1, "{:?}", result.plans);
+        })
+        .await
+        .expect("the upload and retention both finished");
+
+        assert!(
+            ctx.state.storage.stat(&file_key).await.is_some(),
+            "the upload answered 200 and its file is gone"
+        );
+        assert!(
+            ctx.state
+                .storage
+                .stat(&format!("{file_key}.sha256"))
+                .await
+                .is_some(),
+            "the uploaded file's .sha256 is gone"
+        );
+        assert!(
+            ctx.state.storage.stat(&record_key).await.is_some(),
+            "the uploaded file's own-file record is gone"
+        );
+        let index = text(&ctx, "/simple/racepkg/").await;
+        assert!(
+            index.contains(filename),
+            "the index does not list the upload: {index}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pypi_reupload_during_retention_keeps_its_record_local() {
+        let (ctx, _outage, _dir) = local();
+        pypi_reupload_keeps_its_record(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn pypi_reupload_during_retention_keeps_its_record_object_store() {
+        let (ctx, _outage, _dir) = in_memory();
+        pypi_reupload_keeps_its_record(ctx).await;
+    }
+
+    /// PyPI: retention planned a file's deletion from its stored state, then waits for the file's
+    /// lock, which an upload replacing the file holds while it rewrites it (the test holds the lock
+    /// and writes as the upload does). Under the lock the file no longer reads as planned, so it is
+    /// kept, and reported nowhere as deleted.
+    async fn pypi_file_rewritten_after_planning_is_kept(ctx: TestContext, outage: StorageOutage) {
+        let filename = "racepkg-1.0.0.tar.gz";
+        let file_key = format!("pypi/racepkg/{filename}");
+        assert_eq!(pypi_upload(&ctx, filename, "first").await, StatusCode::OK);
+        // Ages in whole seconds: the rewrite is a second younger than the planned file.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let file_lock = crate::acquire_publish_lock(&ctx.state.publish_locks, &file_key);
+        let upload_guard = file_lock.lock().await;
+        let planned_from = outage.watch_reads_of(&file_key, 1);
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let rules = vec![rule("pypi", Some(0), None)];
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            // The file's age was read (its stat): the plan is made.
+            planned_from.answered().await;
+            ctx.state.storage.put(&file_key, b"second").await.unwrap();
+            let sha = hex::encode(sha2::Sha256::digest(b"second"));
+            ctx.state
+                .storage
+                .put(&format!("{file_key}.sha256"), sha.as_bytes())
+                .await
+                .unwrap();
+            drop(upload_guard);
+            retention.await.unwrap()
+        })
+        .await
+        .expect("retention finished");
+
+        assert_eq!(
+            ctx.state.storage.get(&file_key).await.ok().as_deref(),
+            Some(&b"second"[..]),
+            "the rewritten file was deleted by a plan made before it"
+        );
+        assert_eq!(
+            result.planned, 0,
+            "a kept file reported as deleted: {:?}",
+            result.plans
+        );
+    }
+
+    #[tokio::test]
+    async fn pypi_file_rewritten_after_planning_is_kept_local() {
+        let (ctx, outage, _dir) = local();
+        pypi_file_rewritten_after_planning_is_kept(ctx, outage).await;
+    }
+
+    #[tokio::test]
+    async fn pypi_file_rewritten_after_planning_is_kept_object_store() {
+        let (ctx, outage, _dir) = in_memory();
+        pypi_file_rewritten_after_planning_is_kept(ctx, outage).await;
+    }
+
+    /// PyPI: retention plans from a file whose first upload is still running — the file is
+    /// stored, its `.sha256`, hash marker and record are not yet — and waits for the file's lock,
+    /// which the upload holds. The plan takes the file alone; what the upload leaves is the file
+    /// and what it wrote beside it, so the file is kept, not deleted from under them.
+    async fn pypi_file_planned_during_its_upload_is_kept(ctx: TestContext, outage: StorageOutage) {
+        let filename = "racepkg-1.0.0.tar.gz";
+        let file_key = format!("pypi/racepkg/{filename}");
+        let hash_key = format!("{file_key}.sha256");
+        let digest = hex::encode(sha2::Sha256::digest(b"first"));
+        let held = outage.hold_write_of(&hash_key, digest.as_bytes());
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let upload = tokio::spawn({
+                let app = ctx.app.clone();
+                async move {
+                    let (ctype, body) = pypi_upload_form("racepkg", filename, "first");
+                    let headers = vec![("content-type", ctype.as_str())];
+                    crate::test_helpers::send_with_headers(
+                        &app,
+                        Method::POST,
+                        "/simple/",
+                        headers,
+                        body,
+                    )
+                    .await
+                    .status()
+                }
+            });
+            held.reached().await;
+            // Retention looks for the file's `.sha256` after it read the file's age: once that
+            // is answered, the plan is made from the file alone.
+            let planned_from = outage.watch_reads_of(&hash_key, 1);
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let rules = vec![rule("pypi", Some(0), None)];
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            planned_from.answered().await;
+            held.release();
+            assert_eq!(upload.await.unwrap(), StatusCode::OK, "upload");
+            retention.await.unwrap()
+        })
+        .await
+        .expect("the upload and retention both finished");
+
+        assert!(
+            ctx.state.storage.stat(&file_key).await.is_some(),
+            "the upload answered 200 and its file is gone"
+        );
+        assert!(
+            ctx.state.storage.stat(&hash_key).await.is_some(),
+            "the uploaded file's .sha256 is gone"
+        );
+        let index = text(&ctx, "/simple/racepkg/").await;
+        assert!(
+            index.contains(filename),
+            "the index does not list the upload: {index}"
+        );
+        assert_eq!(
+            result.planned, 0,
+            "a kept file reported as deleted: {:?}",
+            result.plans
+        );
+    }
+
+    #[tokio::test]
+    async fn pypi_file_planned_during_its_upload_is_kept_local() {
+        let (ctx, outage, _dir) = local();
+        pypi_file_planned_during_its_upload_is_kept(ctx, outage).await;
+    }
+
+    #[tokio::test]
+    async fn pypi_file_planned_during_its_upload_is_kept_object_store() {
+        let (ctx, outage, _dir) = in_memory();
+        pypi_file_planned_during_its_upload_is_kept(ctx, outage).await;
+    }
+
+    /// A format whose writers hold the lock of the key they write (raw): retention deletes each
+    /// key of a version under that key's own lock, so while a writer holds it the key stays.
+    async fn a_key_is_deleted_under_its_own_lock(ctx: TestContext) {
+        let old = "raw/top/v1/file.bin";
+        ctx.state.storage.put(old, b"1").await.unwrap();
+        // Ages in whole seconds: v1 older than v2, so keep_last=1 plans v1's deletion.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        ctx.state
+            .storage
+            .put("raw/top/v2/file.bin", b"2")
+            .await
+            .unwrap();
+        let key_lock = crate::acquire_publish_lock(&ctx.state.publish_locks, old);
+        let writer_guard = key_lock.lock().await;
+        // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
+        // stalling the run; nothing is ordered by it.
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let (storage, locks, signer) = (
+                ctx.state.storage.clone(),
+                ctx.state.publish_locks.clone(),
+                ctx.state.signer.clone(),
+            );
+            let rules = vec![rule("raw", Some(1), None)];
+            let retention = tokio::spawn(async move {
+                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+            });
+            // Unserialized, retention deletes the key within milliseconds; serialized, it waits
+            // for the key's lock, and this wait is spent.
+            let started = std::time::Instant::now();
+            while !retention.is_finished() && started.elapsed() < Duration::from_millis(500) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                ctx.state.storage.stat(old).await.is_some(),
+                "the key was deleted while its writer held the key's lock"
+            );
+            drop(writer_guard);
+            retention.await.unwrap()
+        })
+        .await
+        .expect("retention finished");
+        assert_eq!(result.planned, 1, "{:?}", result.plans);
+        assert!(ctx.state.storage.stat(old).await.is_none(), "{old} kept");
+        assert!(ctx
+            .state
+            .storage
+            .stat("raw/top/v2/file.bin")
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_key_is_deleted_under_its_own_lock_local() {
+        let (ctx, _outage, _dir) = local();
+        a_key_is_deleted_under_its_own_lock(ctx).await;
+    }
+
+    #[tokio::test]
+    async fn a_key_is_deleted_under_its_own_lock_object_store() {
+        let (ctx, _outage, _dir) = in_memory();
+        a_key_is_deleted_under_its_own_lock(ctx).await;
     }
 }

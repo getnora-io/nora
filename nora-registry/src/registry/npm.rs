@@ -9,8 +9,8 @@ use crate::config::npm_scope_of;
 use crate::metrics::{METADATA_CORRUPT_TOTAL, PACKUMENT_REBUILT_TOTAL};
 use crate::registry::{
     circuit_open_response, method_not_allowed, nora_base_url, proxy_fetch, proxy_fetch_conditional,
-    proxy_forward_post, read_validators, validators_key, write_validators, ProxyError,
-    Revalidation, Validators,
+    proxy_fetch_hop, proxy_forward_post, read_validators, validators_key, write_validators, Hopped,
+    ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
 use crate::AppState;
@@ -23,6 +23,10 @@ use axum::{
     Extension, Router,
 };
 use base64::Engine;
+use nora_registry::npm_links::{
+    self, github_packages_tarball, link_host, max_semver, replace_upstream_bytes, Hop, Links,
+    Placed, Refetched, TarballAsk, TarballStep, Unrewritable,
+};
 use sha2::Digest;
 use std::sync::Arc;
 use std::time::Duration;
@@ -111,7 +115,9 @@ async fn handle_npm_post(
     // `200 {}`, which npm and yarn render as "0 vulnerabilities" (Pavel 10.10). 4xx,
     // not 5xx: pnpm retries a 5xx for about 70 s before failing anyway, and every
     // client prints the error text on a 4xx (kit npm-audit-matrix).
-    let forward_body: Vec<u8> = if !filter_active {
+    // A bulk body is always read: the names of packages published here are stripped from it
+    // whether or not a namespace filter is configured.
+    let forward_body: Vec<u8> = if !filter_active && !is_bulk {
         body.to_vec()
     } else if is_quick || is_full {
         return audit_refused(
@@ -150,14 +156,15 @@ async fn handle_npm_post(
                 )
             }
         };
-        match strip_internal_bulk(&plain, engine, &owned_scopes) {
-            Some(stripped) => stripped,
-            None => {
-                return audit_refused(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "audit body is not the expected JSON object of package versions",
-                )
-            }
+        let Some(stripped) = strip_internal_bulk(&plain, engine, &owned_scopes) else {
+            return audit_refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "audit body is not the expected JSON object of package versions",
+            );
+        };
+        match strip_published_bulk(&state, stripped).await {
+            Ok(stripped) => stripped,
+            Err(response) => return response,
         }
     };
 
@@ -301,102 +308,93 @@ fn strip_internal_bulk(
     }
 }
 
-/// GitHub Packages' tarball path, `download/<@scope/name>/<version>/<sha1>`: the package
-/// name and version, or `None` for any other path. It has no `/-/`, so without this it
-/// would be taken for the packument of a package named `download/…` and skip every
-/// tarball check, curation included.
-fn github_packages_tarball(path: &str) -> Option<(&str, &str)> {
-    let rest = path.strip_prefix("download/")?;
-    let mut segments = rest.split('/');
-    let (scope, name, version, sha) = (
-        segments.next()?,
-        segments.next()?,
-        segments.next()?,
-        segments.next()?,
-    );
-    if segments.next().is_some()
-        || scope.len() < 2
-        || !scope.starts_with('@')
-        || name.is_empty()
-        || version.is_empty()
-        || sha.is_empty()
-        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return None;
+/// The most packages a bulk audit may name: each is a listing of the store to tell whether it is
+/// published here. Lockfiles of large monorepos name a few thousand.
+const NPM_AUDIT_MAX_PACKAGES: usize = 10_000;
+
+/// Strip the packages published here from a bulk-advisories body that [`strip_internal_bulk`]
+/// returned: a published name is NORA's, and an upstream that learns it can register it. The
+/// body is forwarded unchanged when it names none. A name whose published state cannot be read
+/// refuses the audit (503): forwarding it could hand the name over, and dropping it would hide
+/// its advisories.
+async fn strip_published_bulk(state: &AppState, body: Vec<u8>) -> Result<Vec<u8>, Response> {
+    use futures::StreamExt;
+    let Ok(mut map) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+    else {
+        return Err(audit_refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "audit body is not the expected JSON object of package versions",
+        ));
+    };
+    if map.len() > NPM_AUDIT_MAX_PACKAGES {
+        return Err(audit_refused(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "audit body names more packages than NORA checks (10000)",
+        ));
     }
-    Some((&rest[..scope.len() + 1 + name.len()], version))
-}
-
-/// Rewrite tarball URLs in npm metadata to point to NORA.
-///
-/// Replaces upstream registry URLs (e.g. `https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz`)
-/// with NORA URLs (e.g. `http://nora:5000/npm/lodash/-/lodash-4.17.21.tgz`).
-///
-/// Two-layer approach (#439):
-/// 1. Targeted: parse JSON, rewrite `versions.*.dist.tarball`
-/// 2. Safety net: byte-level replace of upstream URL prefix in serialized output
-fn rewrite_tarball_urls(data: &[u8], nora_base: &str, upstream_url: &str) -> Result<Vec<u8>, ()> {
-    let mut json: serde_json::Value = serde_json::from_slice(data).map_err(|e| {
-        tracing::warn!(error = %e, "npm: JSON parse failed in rewrite_tarball_urls");
-    })?;
-
-    let upstream_trimmed = upstream_url.trim_end_matches('/');
-    let nora_npm_base = format!("{}/npm", nora_base.trim_end_matches('/'));
-
-    if let Some(versions) = json.get_mut("versions").and_then(|v| v.as_object_mut()) {
-        for (_ver, version_data) in versions.iter_mut() {
-            if let Some(tarball_url) = version_data
-                .get("dist")
-                .and_then(|d| d.get("tarball"))
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_string())
-            {
-                let rewritten = tarball_url.replace(upstream_trimmed, &nora_npm_base);
-                if let Some(dist) = version_data.get_mut("dist") {
-                    dist["tarball"] = serde_json::Value::String(rewritten);
-                }
+    let states: Vec<(String, Published)> = futures::stream::iter(map.keys().cloned())
+        .map(|name| async move {
+            // A name that is no valid key cannot be published here.
+            let prefix = format!("npm/{name}/versions/");
+            let published = match crate::validation::validate_storage_key(
+                crate::validation::listing_key(&prefix),
+            ) {
+                Ok(()) => published_state(&state.storage, &name).await,
+                Err(_) => Published::No,
+            };
+            (name, published)
+        })
+        .buffer_unordered(32)
+        .collect()
+        .await;
+    let mut stripped = false;
+    for (name, published) in states {
+        match published {
+            Published::Yes(_) => {
+                map.remove(&name);
+                stripped = true;
+            }
+            Published::No => {}
+            Published::Unknown => {
+                return Err(crate::registry::storage_unavailable(
+                    "npm",
+                    &format!("npm/{name}/versions/"),
+                ))
             }
         }
     }
-
-    let output = serde_json::to_vec(&json).map_err(|e| {
-        tracing::warn!(error = %e, "npm: JSON serialize failed in rewrite_tarball_urls");
-    })?;
-
-    // Safety net: byte-level replace of any remaining upstream URL prefix (#439).
-    // Catches edge cases where targeted rewrite missed (e.g. new npm metadata fields).
-    Ok(replace_upstream_bytes(
-        &output,
-        upstream_trimmed,
-        &nora_npm_base,
-    ))
+    if !stripped {
+        return Ok(body);
+    }
+    serde_json::to_vec(&map).map_err(|e| {
+        tracing::error!(error = %e, "npm audit: re-serializing the stripped body failed");
+        audit_refused(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "audit body could not be re-serialized",
+        )
+    })
 }
 
-/// Byte-level replace of upstream URL prefix in response body (#439).
-///
-/// Used as safety net after targeted JSON rewrite, and as fallback when JSON
-/// parsing fails. Replaces full URL prefix (e.g. `https://registry.npmjs.org`)
-/// rather than bare hostname to avoid corrupting unrelated fields.
-fn replace_upstream_bytes(data: &[u8], upstream_url: &str, nora_npm_base: &str) -> Vec<u8> {
-    if upstream_url.is_empty() {
-        return data.to_vec();
-    }
-    let needle = upstream_url.as_bytes();
-    if memchr::memmem::find(data, needle).is_none() {
-        return data.to_vec();
-    }
-    // Replace all occurrences of the upstream URL prefix
-    let replacement = nora_npm_base.as_bytes();
-    let mut result = Vec::with_capacity(data.len());
-    let mut start = 0;
-    let finder = memchr::memmem::Finder::new(needle);
-    while let Some(pos) = finder.find(&data[start..]) {
-        result.extend_from_slice(&data[start..start + pos]);
-        result.extend_from_slice(replacement);
-        start += pos + needle.len();
-    }
-    result.extend_from_slice(&data[start..]);
-    result
+/// [`npm_links::place_document`] with the server's storage-key check. `held` says which of the
+/// package's tarballs NORA holds: only a link of NORA's own form to one of them is NORA's (#1180).
+fn place_document(
+    data: &[u8],
+    nora_base: &str,
+    upstream_url: &str,
+    package_asked: Option<&str>,
+    links: Links,
+    held: &dyn Fn(&str) -> bool,
+) -> Result<Placed, Unrewritable> {
+    let key_ok = |key: &str| crate::validation::validate_storage_key(key).is_ok();
+    npm_links::place_document(
+        data,
+        nora_base,
+        upstream_url,
+        package_asked,
+        links,
+        &key_ok,
+        held,
+    )
 }
 
 /// npm whoami handler: returns `{"username": "..."}`
@@ -412,8 +410,15 @@ async fn handle_request(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path(path): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     Extension(user): Extension<AuthenticatedUser>,
 ) -> Response {
+    // A name or version with a byte the upstream URL drops or cuts at (`%09`, `%3F`) is no name
+    // of the registry: refused before curation, the cache or the upstream see it.
+    if !is_npm_path(&path) {
+        return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+    }
+
     // Handle npm whoami endpoint
     if path == "-/whoami" {
         return handle_whoami(&user).await;
@@ -468,7 +473,10 @@ async fn handle_request(
         return match classify_metadata_path(&path) {
             MetadataPath::Other => match dist_tags_package(&path) {
                 Some(name) => serve_dist_tags(&state, &headers, &path, name).await,
-                None => uncached_upstream_metadata(&state, &headers, &path, &package_name).await,
+                None => {
+                    let query = query.as_deref().filter(|q| !q.is_empty());
+                    uncached_upstream_metadata(&state, &headers, &path, &package_name, query).await
+                }
             },
             target => serve_metadata(&state, &headers, &path, target).await,
         };
@@ -501,42 +509,39 @@ async fn handle_request(
         None
     };
 
+    // #733: an internal-namespace package is operator-owned — skip curation; the cache-hit
+    // serve below handles a locally-published tarball, and the namespace guard at the
+    // cache-miss boundary (below) blocks the upstream branch for internal names.
+    let internal = is_internal(&state, &package_name);
+
     // Curation check — tarball downloads only (metadata passes through)
-    if is_tarball {
-        // #733: an internal-namespace package is operator-owned — skip curation; the cache-hit
-        // serve below handles a locally-published tarball, and the namespace guard at the
-        // cache-miss boundary (below) blocks the upstream branch for internal names.
-        if !crate::curation::is_internal_namespace(
+    if is_tarball && !internal {
+        // Without trusted dates a release is as old as NORA's first sight of it in a
+        // packument: the cache mtime above restarts at every refetch, so a client that
+        // asks more often than the minimum age never saw its release mature. The
+        // quarantine reads neither: a version listed long ago says nothing about bytes
+        // first fetched now, so without trusted dates it counts from the first fetch. A
+        // version the ledger lacks keeps the mtime date.
+        let mut release_date = publish_date;
+        if let Some(ver) = tarball_version
+            .as_deref()
+            .filter(|_| first_seen_tracked(&state))
+        {
+            release_date =
+                first_seen_date(&state.storage, &upstream_packument_key(&package_name), ver)
+                    .await
+                    .or(publish_date);
+        }
+        if let Some(response) = crate::curation::check_download(
             &state.curation().curation_engine,
+            state.bypass_token().as_deref(),
+            &headers,
             crate::curation::RegistryType::Npm,
             &package_name,
+            crate::curation::RequestVersion::of_artifact(tarball_version.as_deref()),
+            release_date,
         ) {
-            // Without trusted dates a release is as old as NORA's first sight of it in a
-            // packument: the cache mtime above restarts at every refetch, so a client that
-            // asks more often than the minimum age never saw its release mature. The
-            // quarantine keeps `publish_date`: a version listed long ago says nothing about
-            // bytes first fetched now. A version the ledger lacks keeps the mtime date.
-            let mut release_date = publish_date;
-            if let Some(ver) = tarball_version
-                .as_deref()
-                .filter(|_| first_seen_tracked(&state))
-            {
-                release_date =
-                    first_seen_date(&state.storage, &upstream_packument_key(&package_name), ver)
-                        .await
-                        .or(publish_date);
-            }
-            if let Some(response) = crate::curation::check_download(
-                &state.curation().curation_engine,
-                state.bypass_token().as_deref(),
-                &headers,
-                crate::curation::RegistryType::Npm,
-                &package_name,
-                crate::curation::RequestVersion::of_artifact(tarball_version.as_deref()),
-                release_date,
-            ) {
-                return response;
-            }
+            return response;
         }
     }
 
@@ -612,35 +617,55 @@ async fn handle_request(
     // and the metadata serve (unpinned, Unpinned arm) flow the discharged bytes. The
     // .sha256 sidecar check below stays: it is the integrity check on S3 (storage
     // pins are local-only).
-    let cached = if cache_trusted {
-        state.storage.get_verified(&key).await.ok()
+    let (cached, read_failure) = if cache_trusted {
+        crate::registry::cached_read(state.storage.get_verified(&key).await)
     } else {
-        None
+        (None, None)
     };
-    if let Some(outcome) = cached {
-        use nora_registry::verified::{verified_body, GateOutcome};
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
-
-        // Tarball: integrity check if hash exists
-        let hash_key = format!("{}.sha256", key);
-        if let Ok(stored_hash) = state.storage.get(&hash_key).await {
-            let computed = hex::encode(sha2::Sha256::digest(&data));
-            let expected = String::from_utf8_lossy(&stored_hash);
-            if computed != expected.as_ref() {
-                tracing::error!(
-                    key = %key,
-                    expected = %expected,
-                    computed = %computed,
-                    "SECURITY: npm tarball integrity check FAILED — possible tampering"
-                );
-                return (StatusCode::INTERNAL_SERVER_ERROR, "Integrity check failed")
-                    .into_response();
+    let cached = match cached {
+        Some(outcome) => {
+            use nora_registry::verified::{verified_body, GateOutcome};
+            let data = match outcome {
+                GateOutcome::Verified(blob) => verified_body(blob),
+                GateOutcome::Unpinned(blob) => blob.into_inner(),
+            };
+            // Tarball: integrity check against the sidecar written with it.
+            match crate::registry::check_sidecar(&state.storage, &key, &data).await {
+                crate::registry::Sidecar::Holds => Some(data),
+                crate::registry::Sidecar::Differs { expected, computed } => {
+                    tracing::error!(
+                        key = %key,
+                        expected = %expected,
+                        computed = %computed,
+                        "SECURITY: npm tarball integrity check FAILED — possible tampering"
+                    );
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Integrity check failed")
+                        .into_response();
+                }
+                // A copy NORA owns has nowhere else to come from: unavailable, its bytes not sent.
+                // A proxied one is fetched again below and checked as on its first download.
+                crate::registry::Sidecar::Unreadable(e) => {
+                    let own = internal
+                        || state.config.npm.route(&path).is_none()
+                        || !matches!(
+                            published_state(&state.storage, &package_name).await,
+                            Published::No
+                        );
+                    if own {
+                        return crate::registry::local_copy_unreadable(
+                            "npm",
+                            &format!("{key}.sha256"),
+                            &e,
+                        );
+                    }
+                    tracing::warn!(key = %key, error = %e, "npm: tarball sidecar unreadable, fetching the tarball again");
+                    None
+                }
             }
         }
-
+        None => None,
+    };
+    if let Some(data) = cached {
         // Curation integrity verification (issue #189)
         if let Some(response) = crate::curation::verify_integrity(
             &state.curation().curation_engine,
@@ -670,7 +695,10 @@ async fn handle_request(
             &q_mode,
             q_secs,
             "cache",
-            publish_date,
+            crate::digest_quarantine::first_seen_seed(
+                state.config.server.trust_upstream_dates,
+                publish_date,
+            ),
         ) {
             return resp;
         }
@@ -679,6 +707,11 @@ async fn handle_request(
             .headers_mut()
             .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return response;
+    }
+
+    // An internal package whose copy the store could not read is unavailable, not absent.
+    if let Some(e) = read_failure.as_ref().filter(|_| internal) {
+        return crate::registry::local_copy_unreadable("npm", &key, e);
     }
 
     // --- Namespace isolation: prevent proxying internal namespaces ---
@@ -693,21 +726,35 @@ async fn handle_request(
         return response;
     }
 
+    // A tarball of a published package that NORA does not store is no version of it: the upstream
+    // is not asked, so what it has under the name is neither served nor stored beside the published
+    // versions (as for cargo, #1158). The packument lists the published versions only, so only a
+    // direct or locked URL gets here. When the published versions cannot be listed NORA cannot
+    // tell whether the name is its own: unavailable (503), the upstream not asked.
+    match published_state(&state.storage, &package_name).await {
+        Published::Yes(_) => return StatusCode::NOT_FOUND.into_response(),
+        Published::Unknown => {
+            return crate::registry::storage_unavailable(
+                "npm",
+                &format!("npm/{package_name}/versions/"),
+            )
+        }
+        Published::No => {}
+    }
+
     // --- Proxy fetch path ---
     if let Some(upstream) = state.config.npm.route(&path) {
         let proxy_url = upstream.url;
-        let url = format!("{}/{}", proxy_url.trim_end_matches('/'), path);
-
-        match proxy_fetch(
-            &state.http_client,
-            &url,
-            Duration::from_secs(state.config.npm.proxy_timeout),
+        let (url, fetched) = fetch_upstream_tarball(
+            &state,
+            upstream.url,
             upstream.auth,
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::Npm, upstream.url),
+            &path,
+            TarballAsk::parse(&path).as_ref(),
         )
-        .await
-        {
+        .await;
+
+        match fetched {
             Ok(data) => {
                 // The allowlist's pinned integrity holds on the first download too, before anything
                 // is cached: the cache-hit branch checks the same rule.
@@ -726,7 +773,7 @@ async fn handle_request(
                 let hash = hex::encode(sha2::Sha256::digest(&data));
                 let hash_key = format!("{}.sha256", key);
                 let storage = state.storage.clone();
-                tokio::spawn(async move {
+                state.cache_writes.spawn("npm", async move {
                     if let Err(e) = storage.put(&hash_key, hash.as_bytes()).await {
                         tracing::warn!(key = %hash_key, error = ?e, "npm proxy: failed to cache hash sidecar");
                     }
@@ -752,7 +799,7 @@ async fn handle_request(
                 let key_clone = key.clone();
                 let repo_index = Arc::clone(&state.repo_index);
                 let origin = origin_of(proxy_url);
-                tokio::spawn(async move {
+                state.cache_writes.spawn("npm", async move {
                     if let Err(e) =
                         put_with_origin(&storage, &key_clone, &data_to_cache, &origin).await
                     {
@@ -782,7 +829,10 @@ async fn handle_request(
                         &q_mode,
                         q_secs,
                         &url,
-                        publish_date,
+                        crate::digest_quarantine::first_seen_seed(
+                            state.config.server.trust_upstream_dates,
+                            publish_date,
+                        ),
                     ) {
                         return resp;
                     }
@@ -794,7 +844,12 @@ async fn handle_request(
             Err(ProxyError::NotFound) => {}
             // The upstream is down or unreachable: a gateway failure, not a missing
             // package — npm retries a 502 and reports E502 instead of E404 (#1055).
-            Err(e @ (ProxyError::Upstream(_) | ProxyError::Network(_))) => {
+            Err(
+                e @ (ProxyError::Upstream(_)
+                | ProxyError::Network(_)
+                | ProxyError::CredentialsRefused
+                | ProxyError::RateLimited { .. }),
+            ) => {
                 tracing::warn!(registry = "npm", path = %path, error = ?e, "npm upstream failed, returning 502");
                 return StatusCode::BAD_GATEWAY.into_response();
             }
@@ -802,6 +857,210 @@ async fn handle_request(
     }
 
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// Fetch the tarball `ask` names from `upstream` where [`npm_links::tarball_step`] decides, with
+/// the upstream's credential: only for a version the owner's trusted packument lists, that
+/// packument fetched again once when it does not (the version may be newer than the copy).
+/// Returns what the download is recorded as, with what it gave; `None` (no tarball of a version)
+/// and a version not listed are `NotFound` without a request for the tarball.
+///
+/// The credential goes as far as the upstream's origin, the redirects followed by
+/// [`fetch_following`].
+async fn fetch_upstream_tarball(
+    state: &AppState,
+    upstream: &str,
+    auth: Option<crate::config::UpstreamAuth<'_>>,
+    path: &str,
+    ask: Option<&TarballAsk<'_>>,
+) -> (String, Result<Vec<u8>, ProxyError>) {
+    let at_upstream = format!("{}/{}", upstream.trim_end_matches('/'), path);
+    let Some(ask) = ask else {
+        return (at_upstream, Err(ProxyError::NotFound));
+    };
+    let nora_npm_base = format!("{}/npm", nora_base_url(state).trim_end_matches('/'));
+    let key_ok = |key: &str| crate::validation::validate_storage_key(key).is_ok();
+    let copy = trusted_copy(state, ask.package())
+        .await
+        .and_then(|copy| copy.listed_link(ask.version()));
+    let step = |refetched| {
+        npm_links::tarball_step(
+            ask,
+            upstream,
+            &nora_npm_base,
+            copy.as_deref(),
+            refetched,
+            &key_ok,
+        )
+    };
+    let mut decided = step(None);
+    if matches!(decided, TarballStep::Refetch) {
+        let key = upstream_packument_key(ask.package());
+        let refetched = match refetch_metadata(
+            state,
+            ask.package(),
+            &key,
+            (key.as_str(), None),
+            true,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(doc) => Refetched::Packument(npm_links::listed_link(&doc, ask.version())),
+            Err(ProxyError::NotFound) => Refetched::NoPackument,
+            Err(e) => Refetched::Failed(e),
+        };
+        decided = step(Some(refetched));
+    }
+    let (asked, named) = match decided {
+        TarballStep::Ask { asked, named } => (asked, named),
+        TarballStep::UpstreamFailed(e) => return (at_upstream, Err(e)),
+        TarballStep::NotFound | TarballStep::Refetch => {
+            tracing::info!(
+                registry = "npm",
+                package = %ask.package(),
+                version = %ask.version(),
+                "tarball not listed by its upstream's packument, not asked for"
+            );
+            return (at_upstream, Err(ProxyError::NotFound));
+        }
+    };
+    let fetched = fetch_following(state, upstream, &asked, auth, &nora_npm_base).await;
+    (named, fetched)
+}
+
+/// Download `asked` from `upstream` with its credential, following the redirects here, one at
+/// a time: the client follows none, so the whole chain has one budget and every hop is decided
+/// by [`npm_links::next_hop`] — ten redirects pass and the eleventh is a failure (502), and the
+/// credential goes only while the chain is on `asked`'s origin. A registry keeping its files on
+/// a storage host is reached without it, and so is its origin again from there: reqwest drops
+/// the header on the hop to another host but puts it back on the next hop within that host.
+/// The chain shares one `proxy_timeout`.
+async fn fetch_following(
+    state: &AppState,
+    upstream: &str,
+    asked: &str,
+    mut auth: Option<crate::config::UpstreamAuth<'_>>,
+    nora_npm_base: &str,
+) -> Result<Vec<u8>, ProxyError> {
+    let origin = reqwest::Url::parse(asked)
+        .map_err(|e| ProxyError::Network(format!("tarball URL not readable: {e}")))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(state.config.npm.proxy_timeout);
+    let mut url = asked.to_string();
+    let mut left_origin = false;
+    let mut hop = 0;
+    loop {
+        hop += 1;
+        let next = match proxy_fetch_hop(
+            &state.http_client_no_redirect,
+            &url,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            auth,
+            &state.circuit_breaker,
+            BreakerScope::upstream(RegistryType::Npm, upstream),
+        )
+        .await?
+        {
+            Hopped::Body(body) => return Ok(body),
+            Hopped::Redirect(next) => next,
+        };
+        url = match npm_links::next_hop(hop, &origin, left_origin, &next) {
+            // The URL asked carries the upstream's userinfo, if its URL has one; the hop on
+            // its origin carries it too.
+            Hop::WithCredential => {
+                npm_links::with_userinfo_of(next.as_str(), asked).unwrap_or_else(|| next.into())
+            }
+            Hop::WithoutCredential => {
+                if !left_origin {
+                    tracing::debug!(
+                        registry = "npm",
+                        to = %link_host(next.as_str(), nora_npm_base),
+                        "tarball on another origin, fetched without the upstream's credential"
+                    );
+                }
+                left_origin = true;
+                auth = None;
+                next.into()
+            }
+            Hop::Refuse => {
+                tracing::warn!(
+                    registry = "npm",
+                    hop,
+                    to = %link_host(next.as_str(), nora_npm_base),
+                    "tarball redirect not followed: past the redirect limit or not http(s)"
+                );
+                return Err(ProxyError::Network("redirect not followed".to_string()));
+            }
+        };
+    }
+}
+
+/// The client an upstream's metadata is fetched with. An upstream bound to a scope answers from
+/// its own origin only: a redirect off it is not followed, and the fetch fails with the 3xx (a
+/// 502 to the client), so neither the scope's package names nor the credential reach another
+/// origin. The default upstream follows redirects.
+fn metadata_client(state: &AppState, scoped: bool) -> &reqwest::Client {
+    if scoped {
+        &state.http_client_same_origin
+    } else {
+        &state.http_client
+    }
+}
+
+/// The trusted cached packument of `package`: the copy under the upstream key, else an older
+/// release's upstream cache under the legacy key (reached for a package not published here),
+/// each trusted on its own provenance ([`trusted::TrustedPackument::at`]).
+async fn trusted_copy(state: &AppState, package: &str) -> Option<trusted::TrustedPackument> {
+    for key in [upstream_packument_key(package), legacy_cache_key(package)] {
+        if let Some(copy) = trusted::TrustedPackument::at(state, package, &key).await {
+            return Some(copy);
+        }
+    }
+    None
+}
+
+mod trusted {
+    use crate::AppState;
+    use nora_registry::npm_links;
+
+    /// A cached packument its owner delivered: the only copy a tarball link is taken from.
+    /// Its one constructor checks the copy's provenance at the key it is read from.
+    pub(super) struct TrustedPackument(axum::body::Bytes);
+
+    impl TrustedPackument {
+        /// The copy at `key`, if [`super::cached_copy_trusted`] trusts it and it reads.
+        pub(super) async fn at(state: &AppState, package: &str, key: &str) -> Option<Self> {
+            if !super::cached_copy_trusted(state, package, key, package, None).await {
+                return None;
+            }
+            let (Some(outcome), _) =
+                crate::registry::cached_read(state.storage.get_verified(key).await)
+            else {
+                return None;
+            };
+            use nora_registry::verified::{verified_body, GateOutcome};
+            Some(Self(match outcome {
+                GateOutcome::Verified(blob) => verified_body(blob),
+                GateOutcome::Unpinned(blob) => blob.into_inner(),
+            }))
+        }
+
+        /// The link this copy names for the tarball of `version`, if it lists that version.
+        pub(super) fn listed_link(&self, version: &str) -> Option<String> {
+            npm_links::listed_link(&self.0, version)
+        }
+    }
+}
+
+/// Whether `name` is in an internal namespace: served from its local copies only, never asked of
+/// an upstream (#68, #733).
+fn is_internal(state: &AppState, name: &str) -> bool {
+    crate::curation::is_internal_namespace(
+        &state.curation().curation_engine,
+        crate::curation::RegistryType::Npm,
+        name,
+    )
 }
 
 /// Internal prefix holding npm cache provenance sidecars (#1055).
@@ -866,7 +1125,12 @@ fn packument_versions(body: &[u8]) -> Option<Vec<String>> {
 /// ledger existed starts the versions it lists at its file time, when NORA last wrote it —
 /// never earlier than NORA saw them. Awaited before the packument is served, so a client
 /// cannot ask for a version the ledger does not hold yet.
-async fn record_first_seen(state: &AppState, key: &str, body: &[u8], seed_from: Option<&str>) {
+async fn record_first_seen(
+    state: &AppState,
+    key: &str,
+    body: &[u8],
+    seed_from: Option<(&str, Option<&[u8]>)>,
+) {
     if !first_seen_tracked(state) {
         return;
     }
@@ -890,7 +1154,21 @@ async fn record_first_seen(state: &AppState, key: &str, body: &[u8], seed_from: 
         // No ledger yet: a cached packument (this key's, or what an older release cached)
         // starts its versions at its own write time.
         Err(crate::storage::StorageError::NotFound) => match seed_from {
-            Some(seed) => (cached_first_seen(&state.storage, seed).await, false),
+            Some((seed_key, seed_body)) => {
+                // Read here, and only here, when the caller did not hold the copy (#1064).
+                let read;
+                let body: &[u8] = match seed_body {
+                    Some(body) => body,
+                    None => {
+                        read = state.storage.get(seed_key).await.unwrap_or_default();
+                        &read
+                    }
+                };
+                (
+                    cached_first_seen(&state.storage, seed_key, body).await,
+                    false,
+                )
+            }
             None => (FirstSeen::new(), false),
         },
         // The bytes do not match their pin: the ledger is known bad, not merely unread.
@@ -906,7 +1184,7 @@ async fn record_first_seen(state: &AppState, key: &str, body: &[u8], seed_from: 
             return;
         }
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::datetime::now_unix();
     let known = ledger.len();
     for version in versions {
         ledger.entry(version).or_insert(now);
@@ -926,17 +1204,66 @@ async fn record_first_seen(state: &AppState, key: &str, body: &[u8], seed_from: 
     }
 }
 
-/// First-seen times of a packument cached before the ledger: every version it lists at its
-/// file time. The body is read before the time, so a write landing in between can only make
-/// the time later.
-async fn cached_first_seen(storage: &crate::Storage, key: &str) -> FirstSeen {
-    let Ok(body) = storage.get(key).await else {
+/// What the validator sidecar of a copy says about the copy's confirmation (#1064).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidecarState {
+    /// No sidecar: a copy from before sidecars. Its body's write time is its date, as on main.
+    Absent,
+    /// A sidecar that exists and cannot be read or parsed: the confirmation it held is unknown.
+    Unreadable,
+    /// A sidecar emptied to `{}` by a 304 that could not confirm: the confirmation it held is gone.
+    Emptied,
+    /// Validators without a confirmation time: a sidecar from before `checked`.
+    Unchecked,
+    /// The time the copy was last confirmed upstream.
+    Checked(u64),
+}
+
+/// The date of a copy, in Unix seconds, from its sidecar state, its body's write time and now.
+/// Pure: the one rule that dates a copy for the ledger's seed, curation's fallback date and the
+/// release-age gate. It is never older than the body's write time, and a lost confirmation dates
+/// the copy now: information that is missing makes a release younger, never older.
+fn copy_date(state: SidecarState, written: u64, now: u64) -> u64 {
+    match state {
+        SidecarState::Absent | SidecarState::Unchecked => written,
+        SidecarState::Checked(at) => at.max(written),
+        SidecarState::Emptied | SidecarState::Unreadable => now.max(written),
+    }
+}
+
+/// The state of the sidecar at `key`: [`read_validators`] reads absent, emptied and unreadable alike.
+async fn sidecar_state(storage: &crate::Storage, key: &str) -> SidecarState {
+    match storage.get(&validators_key(key)).await {
+        Ok(data) => match serde_json::from_slice::<Validators>(&data) {
+            Ok(validators) => match (validators.checked, validators.is_some()) {
+                (Some(at), _) => SidecarState::Checked(at),
+                (None, true) => SidecarState::Unchecked,
+                (None, false) => SidecarState::Emptied,
+            },
+            Err(_) => SidecarState::Unreadable,
+        },
+        Err(crate::storage::StorageError::NotFound) => SidecarState::Absent,
+        Err(_) => SidecarState::Unreadable,
+    }
+}
+
+/// When the copy at `key` was last written or confirmed upstream, in Unix seconds: [`copy_date`]
+/// of its body's write time and its sidecar (#1064). Curation's fallback dates and the ledger's
+/// seed use it.
+async fn copy_time(storage: &crate::Storage, key: &str) -> Option<i64> {
+    let written = storage.stat(key).await?.modified;
+    let state = sidecar_state(storage, key).await;
+    Some(copy_date(state, written, crate::cache_ttl::now_unix()) as i64)
+}
+
+/// First-seen times of a packument cached before the ledger: every version `body` lists, which
+/// the caller has already read, at the copy's file time. The body was read before the time, so a
+/// write landing in between can only make the time later (#1064: no second read of the object).
+async fn cached_first_seen(storage: &crate::Storage, key: &str, body: &[u8]) -> FirstSeen {
+    let Some(written) = copy_time(storage, key).await else {
         return FirstSeen::new();
     };
-    let Some(written) = storage.stat(key).await.map(|m| m.modified as i64) else {
-        return FirstSeen::new();
-    };
-    packument_versions(&body)
+    packument_versions(body)
         .unwrap_or_default()
         .into_iter()
         .map(|version| (version, written))
@@ -1027,49 +1354,60 @@ async fn cached_copy_trusted(
     let Some(owner) = state.config.npm.route(path) else {
         return false;
     };
-    let Ok(recorded) = state.storage.get(&origin_key(key)).await else {
-        return false;
-    };
-    let Some((origin, digest)) = std::str::from_utf8(&recorded)
-        .ok()
-        .and_then(|record| record.split_once('\n'))
-    else {
-        return false;
-    };
-    origin == origin_of(owner.url) && state.storage.pin(key).await.as_deref() == Some(digest)
+    let recorded = state.storage.get(&origin_key(key)).await.ok();
+    let pin = state.storage.pin(key).await;
+    npm_links::copy_is_owners(recorded.as_deref(), pin.as_deref(), owner.url)
 }
 
-/// Refetch metadata from upstream, rewrite URLs, update cache.
-/// Returns None if upstream is unavailable (caller serves stale cache).
+/// Whether two validator sets name the same copy: the ETag and Last-Modified. `checked` records
+/// when the copy was last confirmed, which a 304 moves without changing the copy (#1064).
+fn same_copy(a: &Validators, b: &Validators) -> bool {
+    a.etag == b.etag && a.last_modified == b.last_modified
+}
+
+/// Refetch metadata from upstream, rewrite URLs, update cache. An error says why there is no
+/// document: `NotFound` for one the upstream does not have or NORA does not serve, the
+/// upstream's failure otherwise (a caller with a cached copy serves it stale).
 ///
 /// `key` is the cache written; `seed_key` holds the copy being revalidated (`key`, or what an
 /// older release cached), from which a missing first-seen ledger starts. `ledger` says whether
-/// the document is a packument, whose versions the ledger records.
+/// the document is a packument, whose versions the ledger records. `conditional` says whether the
+/// cached copy may be kept on a 304: not one holding a link past NORA.
+/// `held` is the body of `key` when the caller has read it already: a 304 serves that body
+/// and does not read the object a second time (#1064).
 async fn refetch_metadata(
     state: &AppState,
     path: &str,
     key: &str,
-    seed_key: &str,
+    seed: (&str, Option<Bytes>),
     ledger: bool,
-) -> Option<Vec<u8>> {
-    let upstream = state.config.npm.route(path)?;
+    conditional: bool,
+    held: Option<(Bytes, Validators)>,
+) -> Result<Vec<u8>, ProxyError> {
+    let (seed_key, seed_body) = seed;
+    let upstream = state.config.npm.route(path).ok_or(ProxyError::NotFound)?;
     let proxy_url = upstream.url;
     let url = format!("{}/{}", proxy_url.trim_end_matches('/'), path);
 
     // Revalidate with a conditional request when enabled and we have stored
     // validators. Empty validators ⇒ no conditional headers ⇒ always a 200,
     // which is also how the first fetch captures validators for next time (#596).
-    let validators = if state.config.npm.revalidate {
-        read_validators(&state.storage, key)
-            .await
-            .unwrap_or_default()
+    // The validators the held body was read with are the ones asked with: a write since then
+    // must not be confirmed by an answer about the older copy (#1064).
+    let validators = if state.config.npm.revalidate && conditional {
+        match &held {
+            Some((_, read_with)) => read_with.clone(),
+            None => read_validators(&state.storage, key)
+                .await
+                .unwrap_or_default(),
+        }
     } else {
         Validators::default()
     };
     let had_validators = validators.is_some();
 
     match proxy_fetch_conditional(
-        &state.http_client,
+        metadata_client(state, upstream.scoped),
         &url,
         Duration::from_secs(state.config.npm.proxy_timeout),
         upstream.auth,
@@ -1083,7 +1421,77 @@ async fn refetch_metadata(
         // refresh its freshness so we don't revalidate again until the next TTL
         // window. No body was downloaded.
         Ok(Revalidation::NotModified) => {
-            match state.storage.get(key).await {
+            // The validators now stored. Unchanged: the 304 is about the copy held, and that
+            // body is served and confirmed. Changed since the request: a write landed meanwhile,
+            // so the 304 says nothing about it; its copy is served as stored, unconfirmed by this
+            // request, and keeps its own record (#1064).
+            let current = read_validators(&state.storage, key)
+                .await
+                .unwrap_or_default();
+            let unchanged = same_copy(&current, &validators);
+            let origin = origin_of(proxy_url);
+            // The body held is served without a read of the store: that is checked below.
+            let held_served = unchanged && held.is_some();
+            let mut cached = match held {
+                Some((body, _)) if unchanged => Ok(body),
+                _ => state.storage.get(key).await,
+            };
+            // Confirmed only while the record of the stored bytes names the body served: a writer
+            // that replaced the body before its validators leaves a record for other bytes, and a
+            // 304 neither confirms that body nor overwrites the record (#1064). Then the stored
+            // copy is read and served as it is.
+            //
+            // `held_record` is what the record of the confirmed body reads: these bytes' own, or
+            // none at all. The confirmation is written only while the record still reads so
+            // (#1295), since a writer that replaced the body left its own.
+            let mut held_record = None;
+            let confirm = unchanged
+                && match &cached {
+                    // No record names any bytes (a copy from before provenance): nothing contradicts.
+                    Ok(body) => match state.storage.get(&origin_key(key)).await {
+                        Ok(record) => {
+                            let expected = provenance_record(&origin, body);
+                            let names_body = record.as_ref() == expected.as_bytes();
+                            held_record = Some(expected);
+                            names_body
+                        }
+                        Err(crate::storage::StorageError::NotFound) => true,
+                        Err(_) => false,
+                    },
+                    Err(_) => false,
+                };
+            // A held body the store no longer has is not confirmed: the read that finds nothing is
+            // what clears its validators (#867), so the store is asked whether the object is there.
+            if held_served && confirm && state.storage.stat(key).await.is_none() {
+                cached = Err(crate::storage::StorageError::NotFound);
+            }
+            if unchanged && !confirm {
+                // The record names other bytes than this body (a provenance write that was lost,
+                // or a writer between its body and its record): the sidecar is emptied to `{}`,
+                // which names no copy, so the next request is unconditional and writes the copy
+                // whole. Only while it still names the copy this 304 was asked with: a newer
+                // writer's sidecar stays (#1064).
+                let storage = state.storage.clone();
+                let key_clone = key.to_string();
+                let asked_with = validators.clone();
+                let lock = document_lock(state, key);
+                state.cache_writes.spawn("npm", async move {
+                    // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295):
+                    // the check and the write are one step. Nothing else is locked under it.
+                    let _guard = lock.lock().await;
+                    if same_copy(
+                        &read_validators(&storage, &key_clone)
+                            .await
+                            .unwrap_or_default(),
+                        &asked_with,
+                    ) {
+                        // The empty sidecar: `write_validators` would skip it, so it is written as is.
+                        let _ = storage.put(&validators_key(&key_clone), b"{}").await;
+                    }
+                });
+                cached = state.storage.get(key).await;
+            }
+            match cached {
                 Ok(cached) => {
                     crate::metrics::PROXY_UPSTREAM_304_TOTAL
                         .with_label_values(&["npm"])
@@ -1091,78 +1499,140 @@ async fn refetch_metadata(
                     crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
                         .with_label_values(&["npm"])
                         .inc_by(cached.len() as u64);
-                    // Re-put bumps the file mtime (the freshness source) without an
-                    // upstream download. The release ages are not in it: before the re-put,
-                    // the ledger takes over a cache from before it existed.
+                    // The release ages are not in the confirmation: before it, the ledger takes
+                    // over a cache from before it existed.
                     if ledger {
-                        record_first_seen(state, key, &cached, Some(seed_key)).await;
+                        record_first_seen(
+                            state,
+                            key,
+                            &cached,
+                            Some((seed_key, seed_body.as_deref())),
+                        )
+                        .await;
                     }
-                    let storage = state.storage.clone();
-                    let key_clone = key.to_string();
-                    let body = cached.clone();
-                    let origin = origin_of(proxy_url);
-                    tokio::spawn(async move {
-                        let _ = put_with_origin(&storage, &key_clone, &body, &origin).await;
-                    });
-                    Some(cached.to_vec())
+                    if confirm {
+                        // The body is not written again (#1064): the upstream confirmed it, and the
+                        // time of that confirmation goes to the validator sidecar, which the freshness
+                        // check reads. Its record already names these bytes, so only the sidecar is
+                        // written, and only if it still holds what the 304 was asked with.
+                        let confirmed = Validators {
+                            checked: Some(crate::cache_ttl::now_unix()),
+                            ..validators.clone()
+                        };
+                        //
+                        // The check and the write are one step under the document's lock (#1295):
+                        // a 200 that lands a newer body and its validators either comes before the
+                        // check, which then finds them and writes nothing, or after the write.
+                        let storage = state.storage.clone();
+                        let key_clone = key.to_string();
+                        let asked_with = validators.clone();
+                        let lock = document_lock(state, key);
+                        state.cache_writes.spawn("npm", async move {
+                            // LOCK-SAFE: tokio mutex, the one every write of this document holds.
+                            // Nothing else is locked under it.
+                            let _guard = lock.lock().await;
+                            if !same_copy(
+                                &read_validators(&storage, &key_clone)
+                                    .await
+                                    .unwrap_or_default(),
+                                &asked_with,
+                            ) {
+                                return;
+                            }
+                            // The stored bytes are still the body confirmed: a writer that replaced
+                            // them and left the validators (a first fetch, a prefetch for a
+                            // tarball) wrote a record of its own.
+                            let record = match storage.get(&origin_key(&key_clone)).await {
+                                Ok(record) => Some(record),
+                                Err(crate::storage::StorageError::NotFound) => None,
+                                Err(_) => return,
+                            };
+                            if record.as_deref() != held_record.as_ref().map(|r| r.as_bytes()) {
+                                return;
+                            }
+                            write_validators(&storage, &key_clone, &confirmed).await;
+                        });
+                    }
+                    Ok(cached.to_vec())
                 }
                 Err(_) => {
                     // Body gone (GC, retention, corruption). Delete the stale
                     // validator sidecar so the next revalidation cycle does a
                     // full unconditional fetch instead of looping on 304 (#867).
-                    let vkey = validators_key(key);
-                    let _ = state.storage.delete(&vkey).await;
+                    // Under the document's lock and only while the body is still gone: a writer
+                    // that stored a body and its validators meanwhile keeps them (#1295).
+                    // LOCK-SAFE: tokio mutex, the one every write of this document holds. Nothing
+                    // else is locked under it. CANCEL-SAFETY: dropped while waiting, it deletes
+                    // nothing; the next 304 for a gone body clears the sidecar.
+                    let lock = document_lock(state, key);
+                    let _guard = lock.lock().await;
+                    if state.storage.stat(key).await.is_none() {
+                        let _ = state.storage.delete(&validators_key(key)).await;
+                    }
                     tracing::warn!(
                         key = %key,
                         "304 but cached body missing; cleared validators for full refetch"
                     );
-                    None
+                    Err(ProxyError::NotFound)
                 }
             }
         }
         // New body — rewrite, cache it, then persist the fresh validators.
         Ok(Revalidation::Modified { body, validators }) => {
-            let nora_base = nora_base_url(state);
-            let rewritten =
-                rewrite_tarball_urls(&body, &nora_base, proxy_url).unwrap_or_else(|()| {
-                    tracing::warn!(
-                        path = %path,
-                        "npm metadata refetch: JSON parse failed, using byte-level URL rewrite"
-                    );
-                    let upstream_trimmed = proxy_url.trim_end_matches('/');
-                    let nora_npm_base = format!("{}/npm", nora_base.trim_end_matches('/'));
-                    replace_upstream_bytes(&body, upstream_trimmed, &nora_npm_base)
-                });
+            // A version manifest whose tarball is now outside the upstream is not cached.
+            let rewritten = rewrite_for_nora(state, &body, proxy_url, path, Links::Stored)
+                .ok_or(ProxyError::NotFound)?;
 
             // Before the cached copy is replaced: it may be the one a ledger starts from.
             if ledger {
-                record_first_seen(state, key, &rewritten, Some(seed_key)).await;
+                record_first_seen(
+                    state,
+                    key,
+                    &rewritten,
+                    Some((seed_key, seed_body.as_deref())),
+                )
+                .await;
             }
             let storage = state.storage.clone();
             let key_clone = key.to_string();
             let cache_data = rewritten.clone();
             let origin = origin_of(proxy_url);
-            tokio::spawn(async move {
+            let lock = document_lock(state, key);
+            state.cache_writes.spawn("npm", async move {
+                // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295): the
+                // body, its record and its validators land as one, never interleaved with another
+                // request's. Nothing else is locked under it.
+                let _guard = lock.lock().await;
                 // Body first; the validator sidecar must never advertise
                 // freshness for a body that isn't there (#596).
                 if let Err(e) = put_with_origin(&storage, &key_clone, &cache_data, &origin).await {
                     tracing::warn!(key = %key_clone, error = ?e, "npm proxy: failed to cache metadata");
                     return;
                 }
-                write_validators(&storage, &key_clone, &validators).await;
+                // The confirmation is this body's write (#1064). With no validators from the
+                // upstream there is no sidecar to keep: an old one would confirm the new body.
+                let confirmed = Validators {
+                    checked: Some(crate::cache_ttl::now_unix()),
+                    ..validators
+                };
+                if confirmed.is_some() {
+                    write_validators(&storage, &key_clone, &confirmed).await;
+                } else {
+                    let _ = storage.delete(&validators_key(&key_clone)).await;
+                }
             });
 
-            Some(rewritten)
+            Ok(rewritten)
         }
         // Upstream unavailable / error — fall back to the caller's serve_stale /
         // 502 path exactly as before.
-        Err(_) => {
+        Err(e) => {
             if had_validators {
                 crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
                     .with_label_values(&["npm"])
                     .inc();
             }
-            None
+            Err(e)
         }
     }
 }
@@ -1238,20 +1708,28 @@ async fn serve_dist_tags(
     name: &str,
 ) -> Response {
     let own = match published_state(&state.storage, name).await {
-        Published::Yes(_) => assemble_packument(&state.storage, name).await,
+        // Tags derived from the versions (`latest` when no pointer names it) need them all.
+        Published::Yes(published) => match assemble_packument(&state.storage, name).await {
+            Ok(bytes) if listed_versions(&bytes).as_ref() != Some(&published) => {
+                return published_versions_unreadable(state, name, &published, &bytes).await;
+            }
+            Ok(bytes) => Some(bytes),
+            Err(unassembled) => return unassembled.response(name),
+        },
         Published::Unknown => {
             let key = published_packument_key(name);
             match state.storage.get(&key).await {
                 Ok(data) if is_assembled_by_nora(&state.storage, &key, &data).await => {
                     Some(data.to_vec())
                 }
-                _ => None,
+                // Without one NORA cannot tell whether the tags are its own.
+                _ => return crate::registry::storage_unavailable("npm", &key),
             }
         }
         Published::No => None,
     };
     let Some(packument) = own else {
-        return uncached_upstream_metadata(state, headers, path, name).await;
+        return uncached_upstream_metadata(state, headers, path, name, None).await;
     };
     let tags = serde_json::from_slice::<serde_json::Value>(&packument)
         .ok()
@@ -1277,6 +1755,38 @@ pub(crate) fn published_packument_key(name: &str) -> String {
 /// Where the packument an upstream serves for a package NORA has not published is cached.
 pub(crate) fn upstream_packument_key(name: &str) -> String {
     format!("npm/{name}/upstream/packument.json")
+}
+
+/// The lock every writer of a package's cached documents holds (#1295): the package's own,
+/// the one publish, the rebuild and retention take, so that a cached body, its record and its
+/// validators are never written in between another writer's. A key outside `npm/<name>/upstream/`
+/// is its own lock.
+fn document_lock(state: &AppState, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    // The name is what precedes the last `/upstream/`: a package may itself be called `upstream`
+    // (`npm/@scope/upstream/upstream/packument.json`), and a manifest's spec has no `/`.
+    match key
+        .strip_prefix("npm/")
+        .and_then(|rest| rest.rsplit_once("/upstream/"))
+    {
+        Some((name, _)) => state.publish_lock(&published_packument_key(name)),
+        None => state.publish_lock(key),
+    }
+}
+
+/// Store a body that came without validators, and its record. A sidecar left is another body's,
+/// and a 304 for it would confirm this one, so it goes first: a reader in between finds the old
+/// body without validators and asks the upstream unconditionally. Under [`document_lock`].
+async fn put_without_validators(
+    storage: &crate::storage::Storage,
+    key: &str,
+    body: &[u8],
+    origin: &str,
+) -> crate::storage::Result<()> {
+    match storage.delete(&validators_key(key)).await {
+        Ok(()) | Err(crate::storage::StorageError::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    put_with_origin(storage, key, body, origin).await
 }
 
 /// Where one version's manifest that an upstream serves is cached.
@@ -1447,19 +1957,30 @@ async fn serve_metadata(
             Some(spec) => published_version_manifest(state, name, spec).await,
         },
         Published::No => {
-            upstream_metadata(state, headers, path, name, &cache_key, spec.is_none()).await
+            let document = match spec {
+                None => Document::Packument,
+                Some(_) => Document::Other,
+            };
+            upstream_metadata(state, headers, path, name, &cache_key, document).await
         }
         // The listing failed. A packument NORA assembled is still here: the package is published,
         // and its documents are served as they are, read only. Without one, or with an upstream copy
-        // in its place, the upstream answers this request and nothing is cached.
+        // in its place, the package is unavailable and no upstream is asked.
         Published::Unknown => {
             let key = published_packument_key(name);
             match state.storage.get(&key).await {
                 Ok(data) if is_assembled_by_nora(&state.storage, &key, &data).await => match spec {
-                    None => packument_response(headers, data),
+                    None => metadata_response(
+                        headers,
+                        Document::Packument,
+                        served_published(state, name, data),
+                    ),
                     Some(spec) => published_version_manifest(state, name, spec).await,
                 },
-                _ => uncached_upstream_metadata(state, headers, path, name).await,
+                // Without one NORA cannot tell whether the package is its own: unavailable (503), as
+                // cargo answers a crate it cannot tell is published. A published name is never an
+                // upstream's to answer for.
+                _ => crate::registry::storage_unavailable("npm", &key),
             }
         }
     }
@@ -1481,7 +2002,11 @@ async fn published_packument_response(
     if let Ok(data) = state.storage.get(&key).await {
         if current(&data) && is_assembled_by_nora(&state.storage, &key, &data).await {
             state.metrics.record_cache_hit("npm");
-            return packument_response(headers, data);
+            return metadata_response(
+                headers,
+                Document::Packument,
+                served_published(state, name, data),
+            );
         }
     }
     // LOCK-SAFE: tokio mutex, the one publish holds while it writes this package; a CI fleet
@@ -1498,23 +2023,19 @@ async fn published_packument_response(
     if let Ok(data) = state.storage.get(&key).await {
         if current(&data) && is_assembled_by_nora(&state.storage, &key, &data).await {
             state.metrics.record_cache_hit("npm");
-            return packument_response(headers, data);
+            return metadata_response(
+                headers,
+                Document::Packument,
+                served_published(state, name, data),
+            );
         }
     }
-    match assemble_packument(&state.storage, name).await.ok_or(()) {
+    match assemble_packument(&state.storage, name).await {
         // A version whose document cannot be read would silently leave the packument, and every
         // read would rebuild it again: the package is unavailable until it is repaired, and says
         // which versions keep it so.
         Ok(bytes) if listed_versions(&bytes).as_ref() != Some(published) => {
-            let assembled = listed_versions(&bytes).unwrap_or_default();
-            let unreadable: Vec<&String> = published.difference(&assembled).collect();
-            tracing::error!(
-                registry = "npm",
-                package = %name,
-                versions = ?unreadable,
-                "published versions cannot be read; packument not served"
-            );
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+            published_versions_unreadable(state, name, published, &bytes).await
         }
         Ok(bytes) => {
             PACKUMENT_REBUILT_TOTAL.with_label_values(&["npm"]).inc();
@@ -1523,62 +2044,313 @@ async fn published_packument_response(
                 tracing::warn!(registry = "npm", package = %name, error = %e, "rebuilt packument not stored; served anyway");
             }
             state.metrics.record_cache_hit("npm");
-            packument_response(headers, Bytes::from(bytes))
+            metadata_response(
+                headers,
+                Document::Packument,
+                served_published(state, name, Bytes::from(bytes)),
+            )
         }
-        Err(()) => {
-            tracing::warn!(registry = "npm", package = %name, "published packument cannot be assembled");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        Err(unassembled) => unassembled.response(name),
+    }
+}
+
+/// The answer for a published package whose assembled packument `bytes` left out some of its
+/// `published` versions: their documents could not be read. Each is read again and its failure
+/// says why — 500 for a copy that fails its integrity check, else 503. The package is
+/// unavailable until it is repaired, never served without the versions.
+async fn published_versions_unreadable(
+    state: &AppState,
+    name: &str,
+    published: &std::collections::BTreeSet<String>,
+    bytes: &[u8],
+) -> Response {
+    let assembled = listed_versions(bytes).unwrap_or_default();
+    let unreadable: Vec<&String> = published.difference(&assembled).collect();
+    tracing::error!(
+        registry = "npm",
+        package = %name,
+        versions = ?unreadable,
+        "published versions cannot be read; packument not served"
+    );
+    let mut failure = None;
+    for version in unreadable {
+        let key = format!("npm/{name}/versions/{version}.json");
+        match state.storage.get(&key).await {
+            Err(e @ crate::storage::StorageError::IntegrityViolation) => {
+                return crate::registry::local_copy_unreadable("npm", &key, &e);
+            }
+            Err(e) => failure = failure.or(Some((key, e))),
+            Ok(_) => {}
         }
+    }
+    match failure {
+        Some((key, e)) => crate::registry::local_copy_unreadable("npm", &key, &e),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
 /// The manifest of one version of a published package, by version or by dist-tag, from its
-/// own keys; 404 when neither names a published version. No upstream is asked.
+/// own keys; 404 when neither names a published version. No upstream is asked. A tag or a
+/// document the store cannot read is unavailable (503, 500 for a copy that fails its integrity
+/// check), not absent.
 async fn published_version_manifest(state: &AppState, name: &str, spec: &str) -> Response {
-    let version = match state
-        .storage
-        .get(&format!("npm/{name}/dist-tags/{spec}"))
-        .await
-    {
+    use crate::storage::StorageError;
+    let tag_key = format!("npm/{name}/dist-tags/{spec}");
+    let version = match state.storage.get(&tag_key).await {
         Ok(tagged) => String::from_utf8_lossy(&tagged).trim().to_string(),
-        Err(_) => spec.to_string(),
+        Err(StorageError::NotFound | StorageError::Validation(_)) => spec.to_string(),
+        Err(e) => return crate::registry::local_copy_unreadable("npm", &tag_key, &e),
     };
-    match state
-        .storage
-        .get(&format!("npm/{name}/versions/{version}.json"))
-        .await
-    {
+    let key = format!("npm/{name}/versions/{version}.json");
+    match state.storage.get(&key).await {
         Ok(doc) => (
             StatusCode::OK,
             [(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             )],
-            doc,
+            served_published(state, name, doc),
         )
             .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(StorageError::NotFound | StorageError::Validation(_)) => {
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Err(e) => crate::registry::local_copy_unreadable("npm", &key, &e),
     }
 }
 
-/// Rewrite an upstream document's tarball URLs to point at NORA.
-fn rewrite_for_nora(state: &AppState, data: &[u8], proxy_url: &str, path: &str) -> Vec<u8> {
-    let nora_base = nora_base_url(state);
-    rewrite_tarball_urls(data, &nora_base, proxy_url).unwrap_or_else(|()| {
-        tracing::warn!(path = %path, "npm metadata JSON parse failed, using byte-level URL rewrite");
-        let upstream_trimmed = proxy_url.trim_end_matches('/');
-        let nora_npm_base = format!("{}/npm", nora_base.trim_end_matches('/'));
-        replace_upstream_bytes(data, upstream_trimmed, &nora_npm_base)
-    })
+/// Rewrite an upstream document's tarball URLs to point at NORA, leaving out the versions whose
+/// tarball lies outside the upstream. `None` for a version manifest whose tarball does: no version
+/// NORA serves.
+fn rewrite_for_nora(
+    state: &AppState,
+    data: &[u8],
+    proxy_url: &str,
+    path: &str,
+    links: Links,
+) -> Option<Vec<u8>> {
+    place_for_nora(state, data, proxy_url, path, links, &|_: &str| false).map(|placed| placed.body)
 }
 
-/// The document an upstream serves for `path`, for this request only: nothing is cached. Used
-/// when NORA cannot tell whether the package is published, so no guess is stored.
+/// [`rewrite_for_nora`], saying whether a version was left out.
+fn place_for_nora(
+    state: &AppState,
+    data: &[u8],
+    proxy_url: &str,
+    path: &str,
+    links: Links,
+    held: &dyn Fn(&str) -> bool,
+) -> Option<Placed> {
+    let nora_base = nora_base_url(state);
+    let package = match classify_metadata_path(path) {
+        MetadataPath::Packument { name } | MetadataPath::VersionManifest { name, .. } => Some(name),
+        MetadataPath::Other => None,
+    };
+    match place_document(data, &nora_base, proxy_url, package, links, held) {
+        Ok(placed) => Some(placed),
+        Err(Unrewritable::OffUpstream) => None,
+        Err(Unrewritable::NotJson) => {
+            tracing::warn!(path = %path, "npm metadata JSON parse failed, using byte-level URL rewrite");
+            let upstream_trimmed = proxy_url.trim_end_matches('/');
+            let nora_npm_base = format!("{}/npm", nora_base.trim_end_matches('/'));
+            Some(Placed {
+                body: replace_upstream_bytes(data, upstream_trimmed, &nora_npm_base),
+                left_out: false,
+            })
+        }
+    }
+}
+
+/// What NORA serves of a published package's document: the tarball links NORA wrote, at the address
+/// of the instance that wrote them, move to this instance's `public_url`
+/// ([`npm_links::retarget_own_links`], #1180). A document already on this address is served as
+/// stored, so the rewrite costs nothing once the links are right.
+fn served_published(state: &AppState, package: &str, data: Bytes) -> Bytes {
+    let nora_base = nora_base_url(state);
+    if links_on_nora(&data, &nora_base, package) {
+        return data;
+    }
+    let nora_npm_base = format!("{}/npm", nora_base.trim_end_matches('/'));
+    match npm_links::retarget_own_links(&data, &nora_npm_base, package) {
+        Some(body) => Bytes::from(body),
+        None => data,
+    }
+}
+
+/// Whether every tarball link of a cached document is already on NORA, as NORA writes it. Only the
+/// links are read (the rest is skipped unbuilt), so a cached document is placed again
+/// ([`served_copy`]) only when it holds a link of another form (a relative one) or one past NORA,
+/// cached by a release that kept it — or does not read as a packument or manifest at all.
+fn links_on_nora(data: &[u8], nora_base: &str, package: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Dist {
+        tarball: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Version {
+        dist: Option<Dist>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Document {
+        versions: Option<std::collections::HashMap<String, Version>>,
+        dist: Option<Dist>,
+    }
+    let Ok(doc) = serde_json::from_slice::<Document>(data) else {
+        return false;
+    };
+    let nora_npm_base = format!("{}/npm", nora_base.trim_end_matches('/'));
+    // On NORA is a link NORA writes at this address: its own form for the package, under this base
+    // and no other. A prefix that only starts like the base is another address's (#1180).
+    let on_nora = |dist: &Option<Dist>| {
+        dist.as_ref()
+            .and_then(|d| d.tarball.as_deref())
+            .is_none_or(|link| npm_links::is_own_link_at(link, &nora_npm_base, package))
+    };
+    on_nora(&doc.dist) && doc.versions.iter().flatten().all(|(_, v)| on_nora(&v.dist))
+}
+
+/// What the store holds for the links of a copy that asks it (#1180): the files of the package
+/// NORA holds. Nothing is listed for a copy no link of which asks the store (a link of the upstream's
+/// own origin never does, nor a link of another origin).
+#[derive(Default)]
+struct StoreClaims {
+    held: std::collections::HashSet<String>,
+}
+
+impl StoreClaims {
+    /// Whether the store holds `file`.
+    fn holds(&self, file: &str) -> bool {
+        self.held.contains(file)
+    }
+}
+
+/// The store's claims for the copy `data` of `path` (see [`StoreClaims`]). The copy is placed once
+/// with nothing held, to see which of its links ask the store, and only those files are listed.
+/// `on_nora` is [`copy_on_nora`] of the copy: a copy whose links are all NORA's asks nothing.
+async fn store_claims(
+    state: &AppState,
+    path: &str,
+    package: &str,
+    data: &[u8],
+    on_nora: bool,
+) -> StoreClaims {
+    if on_nora {
+        return StoreClaims::default();
+    }
+    let upstream = state
+        .config
+        .npm
+        .route(path)
+        .map(|u| u.url)
+        .unwrap_or_default();
+    let asked = std::cell::Cell::new(false);
+    {
+        let record = |_file: &str| {
+            asked.set(true);
+            false
+        };
+        let _ = place_for_nora(state, data, upstream, path, Links::Served, &record);
+    }
+    if !asked.get() {
+        return StoreClaims::default();
+    }
+    StoreClaims {
+        held: held_tarballs(state, package).await,
+    }
+}
+
+/// The tarball files NORA holds for `package`, by file name. A link of NORA's own form to one of
+/// them is NORA's, whatever address wrote it (#1180); a failed listing holds none, so nothing is
+/// taken on trust.
+async fn held_tarballs(state: &AppState, package: &str) -> std::collections::HashSet<String> {
+    let prefix = format!("npm/{package}/tarballs/");
+    state
+        .storage
+        .list(&prefix)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+        .collect()
+}
+
+/// Whether every tarball link of the cached copy `data` of `path` is NORA's ([`links_on_nora`]).
+/// Read once per copy and handed to [`store_claims`] and [`served_copy`]: on a large packument the
+/// read walks every version (#1305).
+fn copy_on_nora(state: &AppState, path: &str, data: &[u8]) -> bool {
+    let package = match classify_metadata_path(path) {
+        MetadataPath::Packument { name } | MetadataPath::VersionManifest { name, .. } => name,
+        MetadataPath::Other => "",
+    };
+    links_on_nora(data, &nora_base_url(state), package)
+}
+
+/// What NORA serves of an upstream document it cached: the document itself when every tarball
+/// link in it is NORA's (`on_nora`, [`copy_on_nora`] of `data`), else the document placed again,
+/// as a fresh one is — the versions whose tarball lies outside the upstream left out. `None` for a
+/// version manifest whose tarball does. The flag says whether the copy held such a link (cached by
+/// a release that kept one).
+fn served_copy(
+    state: &AppState,
+    path: &str,
+    data: Bytes,
+    on_nora: bool,
+    held: &dyn Fn(&str) -> bool,
+) -> (Option<Bytes>, bool) {
+    if on_nora {
+        // The copy's record is kept by the copy, not served: taken out of the bytes (#1180).
+        return (Some(without_record_bytes(data)), false);
+    }
+    let upstream = state
+        .config
+        .npm
+        .route(path)
+        .map(|u| u.url)
+        .unwrap_or_default();
+    match place_for_nora(state, &data, upstream, path, Links::Served, held) {
+        Some(placed) => (Some(Bytes::from(placed.body)), placed.left_out),
+        None => (None, true),
+    }
+}
+
+/// A stored copy's bytes with its record taken out, for serving (#1180). A copy without a
+/// record is served as it is.
+///
+/// The record is the document's first member, so the document goes on after it at the comma
+/// that ends it: that comma becomes the opening brace, in place, when the bytes are this
+/// request's alone (as a read of the store hands them over), and the bytes before it are left
+/// out of view. Bytes shared with another holder are copied, as before (#1305).
+fn without_record_bytes(data: Bytes) -> Bytes {
+    let Some((_, end)) = npm_links::split_record(&data) else {
+        return data;
+    };
+    let data = if data.get(end) == Some(&b',') {
+        match data.try_into_mut() {
+            Ok(mut document) => {
+                document[end] = b'{';
+                return document.split_off(end).freeze();
+            }
+            Err(shared) => shared,
+        }
+    } else {
+        data
+    };
+    match npm_links::without_record(&data) {
+        Some(plain) => Bytes::from(plain),
+        None => data,
+    }
+}
+
+/// The document an upstream serves for `path` and the client's `query`, for this request only:
+/// nothing is cached. Used for registry endpoints such as search, and for the dist-tags of a
+/// package NORA has not published. The query goes as the client sent it (#1148), unless it
+/// names a private package (ADR-8, [`search_names_private`]).
 async fn uncached_upstream_metadata(
     state: &AppState,
     headers: &HeaderMap,
     path: &str,
     name: &str,
+    query: Option<&str>,
 ) -> Response {
     if let Some(response) = crate::curation::check_namespace_isolation(
         &state.curation().curation_engine,
@@ -1587,12 +2359,23 @@ async fn uncached_upstream_metadata(
     ) {
         return response;
     }
+    if query.is_some_and(|q| search_names_private(state, q)) {
+        return audit_refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "this search names an internal package or a scope of a private upstream; \
+             NORA does not send such names to the upstream",
+        );
+    }
     let Some(upstream) = state.config.npm.route(path) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let url = format!("{}/{}", upstream.url.trim_end_matches('/'), path);
+    let mut url = format!("{}/{}", upstream.url.trim_end_matches('/'), path);
+    if let Some(query) = query {
+        url.push('?');
+        url.push_str(query);
+    }
     match proxy_fetch(
-        &state.http_client,
+        metadata_client(state, upstream.scoped),
         &url,
         Duration::from_secs(state.config.npm.proxy_timeout),
         upstream.auth,
@@ -1601,64 +2384,182 @@ async fn uncached_upstream_metadata(
     )
     .await
     {
-        Ok(data) => packument_response(
-            headers,
-            Bytes::from(rewrite_for_nora(state, &data, upstream.url, path)),
-        ),
+        Ok(data) => match rewrite_for_nora(state, &data, upstream.url, path, Links::Served) {
+            Some(rewritten) => metadata_response(headers, Document::Other, Bytes::from(rewritten)),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
 
+/// Whether a query names a package that must not reach the upstream: under a namespace filter
+/// or a scope owned by a private upstream, a word of any value (`text=react @corp/x`,
+/// `scope:corp`, `keywords:corp-x`) that is an internal name, or an owned scope. A value that
+/// does not decode as UTF-8 cannot be checked and counts as naming one (fail closed). With no
+/// filter and no owned scope, nothing is private.
+fn search_names_private(state: &AppState, query: &str) -> bool {
+    let engine = &state.curation().curation_engine;
+    let owned: Vec<&str> = state.config.npm.owned_scopes().collect();
+    if !crate::curation::namespace_filter_active(engine) && owned.is_empty() {
+        return false;
+    }
+    let internal = |name: &str| {
+        crate::curation::is_internal_namespace(engine, crate::curation::RegistryType::Npm, name)
+    };
+    let scope_is_private =
+        |scope: &str| owned.contains(&scope) || internal(&format!("{scope}/x")) || internal(scope);
+    query.split('&').any(|pair| {
+        let value = pair
+            .split_once('=')
+            .map_or("", |(_, v)| v)
+            .replace('+', " ");
+        let Ok(value) = percent_encoding::percent_decode_str(&value).decode_utf8() else {
+            return true;
+        };
+        value.split_whitespace().any(|word| {
+            let (qualifier, term) = word.split_once(':').unwrap_or(("", word));
+            if qualifier == "scope" {
+                let scope = format!("@{}", term.trim_start_matches('@'));
+                return scope_is_private(&scope);
+            }
+            let scope = if term.starts_with('@') {
+                term.split('/').next()
+            } else {
+                None
+            };
+            internal(term) || scope.is_some_and(scope_is_private)
+        })
+    })
+}
+
+/// [`metadata_response`] for a cached upstream document, as [`served_copy`] has it; 404 for a
+/// version manifest whose tarball lies outside the upstream.
+fn served_metadata(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    document: Document,
+    data: Bytes,
+    on_nora: bool,
+    held: &dyn Fn(&str) -> bool,
+) -> Response {
+    match served_copy(state, path, data, on_nora, held) {
+        (Some(data), _) => metadata_response(headers, document, data),
+        (None, _) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Whether a cached packument is within the metadata TTL. Its freshness is the last upstream
+/// confirmation, which a 304 records in the validator sidecar: a 304 does not write the body again
+/// (#1064). A copy with no confirmation, or whose body was written after the last one, takes the
+/// body's write time, as it always did.
+async fn packument_fresh(state: &AppState, key: &str) -> bool {
+    let ttl = state.config.npm.metadata_ttl;
+    let confirmed = read_validators(&state.storage, key)
+        .await
+        .and_then(|validators| validators.checked);
+    if confirmed.is_some_and(|at| crate::cache_ttl::is_within_ttl(at, ttl)) {
+        return true;
+    }
+    state
+        .storage
+        .stat(key)
+        .await
+        .is_some_and(|meta| crate::cache_ttl::is_within_ttl(meta.modified, ttl))
+}
+
 /// A packument or version manifest of a package NORA has not published: from its cache under
 /// `npm/<name>/upstream/` (or, until that is written, what an older release cached), revalidated
-/// after the metadata TTL, else fetched from the upstream and cached. `packument` says whether
-/// the document is a packument, whose versions the first-seen ledger records.
+/// after the metadata TTL, else fetched from the upstream and cached. A packument's versions are
+/// recorded in the first-seen ledger, and only a packument is served abbreviated.
 async fn upstream_metadata(
     state: &AppState,
     headers: &HeaderMap,
     path: &str,
     name: &str,
     cache_key: &str,
-    packument: bool,
+    document: Document,
 ) -> Response {
     let legacy_key = legacy_cache_key(path);
+    // The validators are read before the body: a 304 is asked with these, and the body held is
+    // confirmed only while they still describe the stored copy (#1064).
+    let read_with = read_validators(&state.storage, cache_key)
+        .await
+        .unwrap_or_default();
     let mut cached = None;
+    let mut read_failure = None;
     for key in [cache_key, legacy_key.as_str()] {
         if !cached_copy_trusted(state, path, key, name, None).await {
             continue;
         }
-        if let Ok(outcome) = state.storage.get_verified(key).await {
-            use nora_registry::verified::{verified_body, GateOutcome};
-            let data = match outcome {
-                GateOutcome::Verified(blob) => verified_body(blob),
-                GateOutcome::Unpinned(blob) => blob.into_inner(),
-            };
-            cached = Some((data, key.to_string()));
-            break;
+        match crate::registry::cached_read(state.storage.get_verified(key).await) {
+            (Some(outcome), _) => {
+                use nora_registry::verified::{verified_body, GateOutcome};
+                let data = match outcome {
+                    GateOutcome::Verified(blob) => verified_body(blob),
+                    GateOutcome::Unpinned(blob) => blob.into_inner(),
+                };
+                cached = Some((data, key.to_string()));
+                break;
+            }
+            (None, failure) => {
+                read_failure = read_failure.or_else(|| failure.map(|e| (key.to_string(), e)));
+            }
         }
     }
 
     if let Some((data, from_key)) = cached {
-        let fresh = state.storage.stat(&from_key).await.is_some_and(|meta| {
-            crate::cache_ttl::is_within_ttl(meta.modified, state.config.npm.metadata_ttl)
-        });
+        // A copy holding a link past NORA (cached by a release that kept one) is served placed
+        // again, and refetched in full whatever its age: a 304 would keep it as it is.
+        let on_nora = copy_on_nora(state, path, &data);
+        let claims = store_claims(state, path, name, &data, on_nora).await;
         // #68 namespace isolation: an internal-namespace package is never revalidated upstream.
-        if fresh
-            || crate::curation::is_internal_namespace(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Npm,
-                name,
-            )
-        {
-            return packument_response(headers, data);
+        let internal = crate::curation::is_internal_namespace(
+            &state.curation().curation_engine,
+            crate::curation::RegistryType::Npm,
+            name,
+        );
+        // A copy whose links are all NORA's leaves nothing out, so its age alone says whether it
+        // is served as it is. Served before a revalidation takes a second handle on its bytes, the
+        // record is cut off them in place rather than the document copied (#1305).
+        let fresh_on_nora = on_nora && packument_fresh(state, &from_key).await;
+        if fresh_on_nora || (on_nora && internal) {
+            let (served, _) =
+                served_copy(state, path, data, on_nora, &|file: &str| claims.holds(file));
+            return match served {
+                Some(data) => metadata_response(headers, document, data),
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
+        }
+        // The body already read: a 304 serves it, rather than reading the same object again (#1064).
+        let seed_body = data.clone();
+        let held = (from_key == cache_key).then(|| (data.clone(), read_with.clone()));
+        let (served, past_nora) =
+            served_copy(state, path, data, on_nora, &|file: &str| claims.holds(file));
+        // A copy of NORA's links was found stale above; any other is fresh only placed whole.
+        let fresh = !on_nora && !past_nora && packument_fresh(state, &from_key).await;
+        if fresh || internal {
+            return match served {
+                Some(data) => metadata_response(headers, document, data),
+                None => StatusCode::NOT_FOUND.into_response(),
+            };
         }
         // Single-flight: a CI fleet stampeding one expired packument revalidates it once (#595).
         let refetch = || async {
-            refetch_metadata(state, path, cache_key, &from_key, packument)
-                .await
-                .map(Bytes::from)
+            refetch_metadata(
+                state,
+                path,
+                cache_key,
+                (from_key.as_str(), Some(seed_body.clone())),
+                document == Document::Packument,
+                !past_nora,
+                held.clone(),
+            )
+            .await
+            .ok()
+            .map(Bytes::from)
         };
         let refreshed = if state.config.server.proxy_coalesce {
             let budget = crate::proxy_coalesce::follower_budget(state.config.npm.proxy_timeout);
@@ -1670,11 +2571,26 @@ async fn upstream_metadata(
             refetch().await
         };
         if let Some(refreshed) = refreshed {
-            return packument_response(headers, refreshed);
+            // A 304 hands back the stored copy, which names the store's own tarballs: they are
+            // held, so the copy is placed with them (#1180).
+            let on_nora = copy_on_nora(state, path, &refreshed);
+            let claims = store_claims(state, path, name, &refreshed, on_nora).await;
+            return served_metadata(
+                state,
+                headers,
+                path,
+                document,
+                refreshed,
+                on_nora,
+                &|file: &str| claims.holds(file),
+            );
         }
         if state.config.npm.serve_stale {
             tracing::warn!(registry = "npm", path = %path, "npm upstream unavailable, serving stale metadata");
-            let (stale_body, stale_type) = packument_body(headers, data);
+            let Some(data) = served else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let (stale_body, stale_type) = metadata_body(headers, document, data);
             return (
                 StatusCode::OK,
                 [
@@ -1696,6 +2612,10 @@ async fn upstream_metadata(
         return StatusCode::BAD_GATEWAY.into_response();
     }
 
+    // An internal package whose cached copy the store could not read is unavailable, not absent.
+    if let Some((key, e)) = read_failure.as_ref().filter(|_| is_internal(state, name)) {
+        return crate::registry::local_copy_unreadable("npm", key, e);
+    }
     if let Some(response) = crate::curation::check_namespace_isolation(
         &state.curation().curation_engine,
         crate::curation::RegistryType::Npm,
@@ -1708,7 +2628,7 @@ async fn upstream_metadata(
     };
     let url = format!("{}/{}", upstream.url.trim_end_matches('/'), path);
     match proxy_fetch(
-        &state.http_client,
+        metadata_client(state, upstream.scoped),
         &url,
         Duration::from_secs(state.config.npm.proxy_timeout),
         upstream.auth,
@@ -1718,27 +2638,39 @@ async fn upstream_metadata(
     .await
     {
         Ok(data) => {
-            let rewritten = rewrite_for_nora(state, &data, upstream.url, path);
-            if packument {
+            let Some(rewritten) = rewrite_for_nora(state, &data, upstream.url, path, Links::Stored)
+            else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if document == Document::Packument {
                 record_first_seen(state, cache_key, &rewritten, None).await;
             }
-            use futures::FutureExt as _;
-            use std::panic::AssertUnwindSafe;
+            // One body for the cache write and the answer, shared rather than copied (#1305).
+            let rewritten = Bytes::from(rewritten);
+            let on_nora = copy_on_nora(state, path, &rewritten);
             let storage = state.storage.clone();
             let key = cache_key.to_string();
             let body = rewritten.clone();
             let origin = origin_of(upstream.url);
+            let lock = document_lock(state, cache_key);
             let task = async move {
-                if let Err(e) = put_with_origin(&storage, &key, &body, &origin).await {
+                // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295).
+                // Nothing else is locked under it.
+                let _guard = lock.lock().await;
+                if let Err(e) = put_without_validators(&storage, &key, &body, &origin).await {
                     tracing::warn!(key = %key, error = ?e, "npm proxy: failed to cache metadata");
                 }
             };
-            tokio::spawn(AssertUnwindSafe(task).catch_unwind().map(|done| {
-                if let Err(panic) = done {
-                    tracing::error!(panic = ?panic, "npm metadata cache task panicked");
-                }
-            }));
-            packument_response(headers, Bytes::from(rewritten))
+            state.cache_writes.spawn("npm", task);
+            served_metadata(
+                state,
+                headers,
+                path,
+                document,
+                rewritten,
+                on_nora,
+                &|_: &str| false,
+            )
         }
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
@@ -1754,6 +2686,22 @@ async fn upstream_metadata(
 // ============================================================================
 
 /// Validate attachment filename: only safe characters, no path traversal.
+/// Whether a request path holds only what an npm package name, scope, version, tarball file name
+/// and dist-tag hold: ASCII letters and digits, `.`, `-`, `_`, `~`, `+` (semver build metadata),
+/// `@` (the scope), `/`, and `! * ' ( )`. A dist-tag may hold any character `encodeURIComponent`
+/// leaves alone (npm-package-arg `lib/npa.js`: a tag with any other character is refused), and
+/// those five are among them; the URL parser keeps them. A control byte, `?` or `#` is dropped or
+/// cut by the upstream URL.
+fn is_npm_path(path: &str) -> bool {
+    path.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'-' | b'_' | b'~' | b'+' | b'@' | b'/' | b'!' | b'*' | b'\'' | b'(' | b')'
+            )
+    })
+}
+
 fn is_valid_attachment_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("..")
@@ -1763,6 +2711,172 @@ fn is_valid_attachment_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@'))
+}
+
+/// Why an npm tarball cannot be imported as a published version.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ImportedTarballError {
+    #[error("{0} is not the key of an npm tarball")]
+    NotATarball(String),
+    #[error("the tarball holds no package.json")]
+    NoManifest,
+    #[error("reading the tarball: {0}")]
+    Read(#[from] std::io::Error),
+    #[error("package.json: {0}")]
+    Manifest(#[from] serde_json::Error),
+    #[error("package.json names {found}, the tarball's key {expected}")]
+    Mismatch { found: String, expected: String },
+}
+
+/// The most bytes of `package.json` an imported tarball is read for.
+const IMPORTED_MANIFEST_MAX: u64 = 16 * 1024 * 1024;
+
+/// The package, version and file name an npm tarball key (`npm/<name>/tarballs/<file>`) names.
+fn tarball_key_parts(tarball_key: &str) -> Option<(&str, String, &str)> {
+    let (name, file) = tarball_key
+        .strip_prefix("npm/")?
+        .rsplit_once("/tarballs/")?;
+    let version = crate::curation::parse_npm_tarball_version(name, file)?;
+    Some((name, version, file))
+}
+
+/// The key of the version document that publishes the npm tarball at `tarball_key`.
+pub(crate) fn imported_version_key(tarball_key: &str) -> Option<String> {
+    let (name, version, _) = tarball_key_parts(tarball_key)?;
+    Some(format!("npm/{name}/versions/{version}.json"))
+}
+
+/// What an npm tarball imported from another registry publishes: the key of its version
+/// document, and the document — the tarball's own `package.json` with the `dist` a publish
+/// records: the tarball's URL at `public_base`, its SHA-1 (`shasum`) and SHA-512 (`integrity`).
+/// The manifest must name the package and version the key does. Once the document is stored the
+/// package is published: its packument is assembled from its own keys and never asked of an
+/// upstream (see [`published_state`]).
+pub(crate) fn imported_version_document(
+    tarball_key: &str,
+    tarball: impl std::io::Read,
+    sha1_hex: &str,
+    sha512: &[u8],
+    public_base: &str,
+) -> Result<(String, Vec<u8>), ImportedTarballError> {
+    use std::io::Read;
+    use std::path::Component;
+    let (name, version, file) = tarball_key_parts(tarball_key)
+        .ok_or_else(|| ImportedTarballError::NotATarball(tarball_key.to_string()))?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tarball));
+    let mut manifest = None;
+    for entry in archive.entries()? {
+        let entry = entry?;
+        // `npm pack` puts the manifest at `package/package.json`; older tarballs use another
+        // top directory.
+        let at_top = {
+            let path = entry.path()?;
+            let mut parts = path.components();
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(Component::Normal(_)), Some(Component::Normal(file)), None)
+                    if file == "package.json"
+            )
+        };
+        if at_top {
+            let mut text = Vec::new();
+            entry.take(IMPORTED_MANIFEST_MAX).read_to_end(&mut text)?;
+            manifest = Some(serde_json::from_slice::<serde_json::Value>(&text)?);
+            break;
+        }
+    }
+    let mut doc = manifest.ok_or(ImportedTarballError::NoManifest)?;
+    let found = format!(
+        "{}@{}",
+        doc.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
+        doc.get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    );
+    let expected = format!("{name}@{version}");
+    let Some(obj) = doc.as_object_mut().filter(|_| found == expected) else {
+        return Err(ImportedTarballError::Mismatch { found, expected });
+    };
+    obj.insert("_id".to_string(), serde_json::Value::String(expected));
+    obj.insert(
+        "dist".to_string(),
+        serde_json::json!({
+            "tarball": format!("{}/npm/{name}/-/{file}", public_base.trim_end_matches('/')),
+            "shasum": sha1_hex,
+            "integrity": format!(
+                "sha512-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha512)
+            ),
+        }),
+    );
+    Ok((
+        format!("npm/{name}/versions/{version}.json"),
+        serde_json::to_vec(&doc)?,
+    ))
+}
+
+/// Why a publish's attachments were refused.
+#[derive(Debug, thiserror::Error)]
+enum AttachmentRefused {
+    #[error("Invalid attachment filename")]
+    InvalidName,
+    #[error("attachment {0} is not the tarball of a version this publish carries")]
+    NotThisPublish(String),
+    #[error("Invalid base64 in attachment")]
+    Base64(#[from] base64::DecodeError),
+}
+
+/// The file name a publish's attachment `filename` is stored under: the tarball
+/// (`<name>-<version>.tgz`, the name with or without its scope) of one of the `versions` the
+/// payload publishes. Anything else — another version's tarball, a key beside one, a path,
+/// another scope's or another package's tarball — is refused.
+fn tarball_of_this_publish<'a>(
+    package_name: &str,
+    filename: &'a str,
+    versions: &serde_json::Map<String, serde_json::Value>,
+) -> Result<&'a str, AttachmentRefused> {
+    // A scoped package's attachment may carry its scope (`@scope/name-1.0.0.tgz`); without it
+    // the name must be flat, with no path separator to traverse with.
+    let (scope, short_name) = match package_name.split_once('/') {
+        Some((scope, name)) => (Some(scope), name),
+        None => (None, package_name),
+    };
+    let normalized_name = scope
+        .and_then(|scope| filename.strip_prefix(scope)?.strip_prefix('/'))
+        .unwrap_or(filename);
+    if !is_valid_attachment_name(normalized_name) {
+        return Err(AttachmentRefused::InvalidName);
+    }
+    if !versions
+        .keys()
+        .any(|version| normalized_name == format!("{short_name}-{version}.tgz"))
+    {
+        return Err(AttachmentRefused::NotThisPublish(
+            normalized_name.to_string(),
+        ));
+    }
+    Ok(normalized_name)
+}
+
+/// The tarballs a publish stores: each attachment decoded, under its tarball key. Every attachment,
+/// with bytes or without, must be [`tarball_of_this_publish`]; one that is not refuses the whole
+/// publish before anything is stored, so a publish cannot replace bytes clients installed or the
+/// pin they are checked against.
+fn publish_tarballs(
+    package_name: &str,
+    attachments: &serde_json::Map<String, serde_json::Value>,
+    versions: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<(String, Vec<u8>)>, AttachmentRefused> {
+    let mut tarballs = Vec::with_capacity(attachments.len());
+    for (filename, attachment) in attachments {
+        let tarball = tarball_of_this_publish(package_name, filename, versions)?;
+        let Some(data) = attachment.get("data").and_then(|d| d.as_str()) else {
+            continue;
+        };
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+        tarballs.push((format!("npm/{package_name}/tarballs/{tarball}"), bytes));
+    }
+    Ok(tarballs)
 }
 
 async fn handle_publish(
@@ -1816,6 +2930,19 @@ async fn handle_publish(
     let new_versions = match payload.get("versions").and_then(|v| v.as_object()) {
         Some(v) => v,
         None => return (StatusCode::BAD_REQUEST, "Missing versions").into_response(),
+    };
+
+    // Every attachment is checked, and decoded, before anything is stored.
+    let tarballs = match publish_tarballs(&package_name, attachments, new_versions) {
+        Ok(tarballs) => tarballs,
+        Err(refused) => {
+            tracing::warn!(
+                package = %package_name,
+                reason = %refused,
+                "SECURITY: npm publish rejected — attachment refused"
+            );
+            return (StatusCode::BAD_REQUEST, refused.to_string()).into_response();
+        }
     };
 
     // Lock per package to serialize the packument regeneration within one process.
@@ -1910,47 +3037,14 @@ async fn handle_publish(
     }
 
     // Store tarballs
-    for (filename, attachment_data) in attachments {
-        // Scoped packages (e.g. @scope/name) may have attachment filenames
-        // like "@scope/name-1.0.0.tgz". Strip the scope prefix since it is
-        // already captured in the package name — the filename part must be a
-        // flat name without path separators to prevent path traversal.
-        let normalized_name = if let Some(scope_end) = package_name.find('/') {
-            let scope_prefix = &package_name[..=scope_end];
-            filename.strip_prefix(scope_prefix).unwrap_or(filename)
-        } else {
-            filename
-        };
-
-        if !is_valid_attachment_name(normalized_name) {
-            tracing::warn!(
-                filename = %filename,
-                package = %package_name,
-                "SECURITY: npm publish rejected — invalid attachment filename"
-            );
-            return (StatusCode::BAD_REQUEST, "Invalid attachment filename").into_response();
-        }
-
-        let base64_data = match attachment_data.get("data").and_then(|d| d.as_str()) {
-            Some(d) => d,
-            None => continue,
-        };
-
-        let tarball_bytes = match base64::engine::general_purpose::STANDARD.decode(base64_data) {
-            Ok(b) => b,
-            Err(_) => {
-                return (StatusCode::BAD_REQUEST, "Invalid base64 in attachment").into_response()
-            }
-        };
-
-        let tarball_key = format!("npm/{}/tarballs/{}", package_name, normalized_name);
-        if let Err(e) = state.storage.put(&tarball_key, &tarball_bytes).await {
+    for (tarball_key, tarball_bytes) in &tarballs {
+        if let Err(e) = state.storage.put(tarball_key, tarball_bytes).await {
             tracing::error!(key = %tarball_key, error = ?e, "npm publish: failed to store tarball");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
 
         // Store sha256
-        let hash = hex::encode(sha2::Sha256::digest(&tarball_bytes));
+        let hash = hex::encode(sha2::Sha256::digest(tarball_bytes));
         let hash_key = format!("{}.sha256", tarball_key);
         if let Err(e) = state.storage.put(&hash_key, hash.as_bytes()).await {
             tracing::warn!(key = %hash_key, error = ?e, "npm publish: failed to store hash sidecar");
@@ -2085,25 +3179,67 @@ pub(crate) async fn regenerate_packument(
     storage: &crate::storage::Storage,
     package_name: &str,
 ) -> Result<(), ()> {
-    let bytes = assemble_packument(storage, package_name).await.ok_or(())?;
+    let bytes = match assemble_packument(storage, package_name).await {
+        Ok(bytes) => bytes,
+        Err(unassembled) => {
+            tracing::error!(registry = "npm", package = %package_name, reason = %unassembled, "packument not regenerated");
+            return Err(());
+        }
+    };
     store_assembled_packument(storage, package_name, &bytes)
         .await
         .map_err(|_| ())
 }
 
+/// Why a published package's packument could not be assembled.
+#[derive(Debug, thiserror::Error)]
+enum Unassembled {
+    /// The store could not read this key (or list this prefix).
+    #[error("{0} cannot be read: {1}")]
+    Unreadable(String, crate::storage::StorageError),
+    /// The package fields are not a JSON object.
+    #[error("the package fields are not a JSON object")]
+    Malformed,
+    /// The assembled document could not be encoded.
+    #[error("the packument cannot be encoded: {0}")]
+    Encode(#[from] serde_json::Error),
+}
+
+impl Unassembled {
+    /// The answer for a read that needed the packument: 503, 500 for a copy that fails its
+    /// integrity check.
+    fn response(&self, name: &str) -> Response {
+        match self {
+            Unassembled::Unreadable(key, e) => {
+                crate::registry::local_copy_unreadable("npm", key, e)
+            }
+            Unassembled::Malformed | Unassembled::Encode(_) => {
+                tracing::warn!(registry = "npm", package = %name, reason = %self, "published packument cannot be assembled");
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        }
+    }
+}
+
 /// The packument of a published package, assembled from its published keys (`versions/`,
-/// `dist-tags/`, `pkg.json`).
+/// `dist-tags/`, `pkg.json`). A key the store cannot read fails it: a document without a tag or
+/// the package fields would be served, or stored, as complete.
 async fn assemble_packument(
     storage: &crate::storage::Storage,
     package_name: &str,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, Unassembled> {
+    let unreadable = |(key, e)| Unassembled::Unreadable(key, e);
     // versions map, keyed by the filename (version) without the .json suffix. Read
     // concurrently: on an object store every version is a round-trip, and this path now
     // runs on a read (#956), so a package with thousands of versions used to pay them
-    // one after another. An unreadable or unparsable key is skipped, as before.
+    // one after another. An unparsable document is skipped; the reader that compares the
+    // versions with the published ones refuses the packument.
     let versions_prefix = format!("npm/{}/versions/", package_name);
     let mut versions = serde_json::Map::new();
-    for (key, data) in super::read_keyed_blobs(storage, &versions_prefix).await {
+    for (key, data) in super::read_keyed_blobs(storage, &versions_prefix)
+        .await
+        .map_err(unreadable)?
+    {
         let Ok(vd) = serde_json::from_slice::<serde_json::Value>(&data) else {
             continue;
         };
@@ -2115,7 +3251,10 @@ async fn assemble_packument(
     // dist-tags from the pointer keys (+ derive `latest` if publish left it unset).
     let dt_prefix = format!("npm/{}/dist-tags/", package_name);
     let mut dist_tags = serde_json::Map::new();
-    for (key, data) in super::read_keyed_blobs(storage, &dt_prefix).await {
+    for (key, data) in super::read_keyed_blobs(storage, &dt_prefix)
+        .await
+        .map_err(unreadable)?
+    {
         if let (Some(tag), Ok(ver)) = (key.rsplit('/').next(), String::from_utf8(data.to_vec())) {
             dist_tags.insert(tag.to_string(), serde_json::Value::String(ver));
         }
@@ -2127,11 +3266,13 @@ async fn assemble_packument(
     }
 
     // Package-level fields + the assembled maps -> the packument.
-    let mut packument = match storage.get(&format!("npm/{}/pkg.json", package_name)).await {
+    let pkg_key = format!("npm/{}/pkg.json", package_name);
+    let mut packument = match storage.get(&pkg_key).await {
         Ok(d) => serde_json::from_slice(&d).unwrap_or_else(|_| serde_json::json!({})),
-        Err(_) => serde_json::json!({}),
+        Err(crate::storage::StorageError::NotFound) => serde_json::json!({}),
+        Err(e) => return Err(Unassembled::Unreadable(pkg_key, e)),
     };
-    let obj = packument.as_object_mut()?;
+    let obj = packument.as_object_mut().ok_or(Unassembled::Malformed)?;
     obj.insert(
         "name".to_string(),
         serde_json::Value::String(package_name.to_string()),
@@ -2142,7 +3283,7 @@ async fn assemble_packument(
     );
     obj.insert("versions".to_string(), serde_json::Value::Object(versions));
 
-    serde_json::to_vec(&packument).ok()
+    Ok(serde_json::to_vec(&packument)?)
 }
 
 /// Why retention could not bring a packument back in line with storage.
@@ -2305,21 +3446,6 @@ async fn migrate_embedded_packument(
     }
 }
 
-/// Highest version by a naive numeric semver comparison (a release outranks a prerelease at the
-/// same core). Used only as the `latest` dist-tag fallback when publish did not set one.
-fn max_semver<'a>(versions: impl Iterator<Item = &'a String>) -> Option<String> {
-    versions
-        .max_by(|a, b| semver_key(a).cmp(&semver_key(b)))
-        .cloned()
-}
-
-fn semver_key(v: &str) -> (u64, u64, u64, bool) {
-    let core = v.split(['-', '+']).next().unwrap_or(v);
-    let mut it = core.trim_start_matches('v').split('.');
-    let n = |x: Option<&str>| x.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    (n(it.next()), n(it.next()), n(it.next()), !v.contains('-'))
-}
-
 /// Self-prime `npm/{name}/metadata.json` so the release-age date (#748) is
 /// available on the tarball download path itself.
 ///
@@ -2364,7 +3490,7 @@ async fn ensure_npm_metadata_cached(state: &AppState, package_name: &str) {
     let proxy_url = upstream.url;
     let url = format!("{}/{}", proxy_url.trim_end_matches('/'), package_name);
     if let Ok(data) = proxy_fetch(
-        &state.http_client,
+        metadata_client(state, upstream.scoped),
         &url,
         Duration::from_secs(state.config.npm.proxy_timeout),
         upstream.auth,
@@ -2376,17 +3502,25 @@ async fn ensure_npm_metadata_cached(state: &AppState, package_name: &str) {
         // Rewrite tarball URLs to point at NORA, exactly as the proxy path and
         // refetch_metadata do, so a subsequent client reading the cached
         // packument is not sent back to the upstream.
-        let nora_base = nora_base_url(state);
-        let rewritten = rewrite_tarball_urls(&data, &nora_base, proxy_url).unwrap_or_else(|()| {
-            tracing::warn!(
-                package = %package_name,
-                "npm metadata self-prime: JSON parse failed, using byte-level URL rewrite",
-            );
-            let upstream_trimmed = proxy_url.trim_end_matches('/');
-            let nora_npm_base = format!("{}/npm", nora_base.trim_end_matches('/'));
-            replace_upstream_bytes(&data, upstream_trimmed, &nora_npm_base)
-        });
-        let _ = put_with_origin(&state.storage, &key, &rewritten, &origin_of(proxy_url)).await;
+        if let Some(rewritten) =
+            rewrite_for_nora(state, &data, proxy_url, package_name, Links::Stored)
+        {
+            // The write is a task of its own, awaited: the date is readable on this request, and a
+            // request dropped meanwhile leaves the write to finish whole (#1295).
+            let lock = document_lock(state, &key);
+            let storage = state.storage.clone();
+            let origin = origin_of(proxy_url);
+            let (done, written) = tokio::sync::oneshot::channel();
+            state.cache_writes.spawn("npm", async move {
+                // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295).
+                // Nothing else is locked under it.
+                let _guard = lock.lock().await;
+                let _ = put_without_validators(&storage, &key, &rewritten, &origin).await;
+                let _ = done.send(());
+            });
+            // CANCEL-SAFETY: only waits for the task; dropped, the write runs on.
+            let _ = written.await;
+        }
     }
 }
 
@@ -2406,7 +3540,7 @@ async fn extract_npm_publish_date(
     // cache mtime instead of the (spoofable) upstream metadata date. Never fall
     // back to the upstream date here — that would reopen the spoof vector.
     if !trust_upstream {
-        return crate::curation::extract_mtime_as_publish_date(storage, metadata_key).await;
+        return copy_time(storage, metadata_key).await;
     }
     let data = storage.get(metadata_key).await.ok()?;
     let json: serde_json::Value = serde_json::from_slice(&data).ok()?;
@@ -2460,44 +3594,426 @@ fn wants_install_v1(headers: &HeaderMap) -> bool {
 
 /// Project a full packument down to the abbreviated form. `None` when the body
 /// is not a packument we can parse — the caller then serves it unchanged.
+///
+/// The document is read once, in order, and never built as a whole (#1305): the kept fields are
+/// built one at a time, each version's are written out as soon as its manifest ends, and the rest
+/// is read through without being kept. A tree of a whole packument holds several times the
+/// document (typescript's 16 MB took ~150 MiB per request), so this holds the document, the
+/// abbreviated form and one version at a time. What it accepts and the bytes it writes are the
+/// tree projection's: duplicate keys keep the last, the output is in key order, and a body the
+/// tree would refuse (a number out of range, a string that is no UTF-8, nesting past the parser's
+/// limit, anywhere in the document) is refused.
 fn abbreviate_packument(full: &[u8]) -> Option<Vec<u8>> {
-    let doc: serde_json::Value = serde_json::from_slice(full).ok()?;
-    let obj = doc.as_object()?;
-
-    let mut out = serde_json::Map::new();
-    for field in INSTALL_V1_TOP_FIELDS {
-        if let Some(value) = obj.get(*field) {
-            out.insert((*field).to_string(), value.clone());
-        }
-    }
-
-    let mut versions = serde_json::Map::new();
-    if let Some(source) = obj.get("versions").and_then(|v| v.as_object()) {
-        for (version, manifest) in source {
-            let Some(manifest) = manifest.as_object() else {
-                continue;
-            };
-            let mut kept = serde_json::Map::new();
-            for field in INSTALL_V1_VERSION_FIELDS {
-                if let Some(value) = manifest.get(*field) {
-                    kept.insert((*field).to_string(), value.clone());
-                }
-            }
-            versions.insert(version.clone(), serde_json::Value::Object(kept));
-        }
-    }
-    out.insert("versions".to_string(), serde_json::Value::Object(versions));
-
-    serde_json::to_vec(&serde_json::Value::Object(out)).ok()
+    use serde::Deserialize;
+    let mut de = serde_json::Deserializer::from_slice(full);
+    let projection = install_v1::Packument::deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    projection.into_bytes()
 }
 
-/// Serve a packument, honouring the abbreviated form when the client asks for it.
+/// The streaming reader of [`abbreviate_packument`].
+mod install_v1 {
+    use super::{INSTALL_V1_TOP_FIELDS, INSTALL_V1_VERSION_FIELDS};
+    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use serde::Deserialize;
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    /// serde_json's raw-value token. With its `raw_value` feature (on in this build), `Value`
+    /// reads an object whose first key is this token as the JSON text in that key's string, in
+    /// place of the object, and refuses any other value there or any key after it. Every object
+    /// read here is read the same way, so the projection accepts what the tree accepted.
+    const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+    /// The object whose first key was [`RAW_VALUE_TOKEN`], read from the text in its value. The
+    /// object's further keys are left unread: the parser then refuses them, as the tree does.
+    fn from_raw_value_text<'de, A: MapAccess<'de>, T: de::DeserializeOwned>(
+        map: &mut A,
+    ) -> Result<T, A::Error> {
+        let text: String = map.next_value()?;
+        serde_json::from_str(&text).map_err(de::Error::custom)
+    }
+
+    /// A packument's abbreviated form, still in parts: the kept top-level fields, and each
+    /// version's kept fields already written (`None`: the version is no object, and is left out).
+    /// Both in key order, as the tree projection writes them.
+    pub(super) struct Packument {
+        top: BTreeMap<&'static str, serde_json::Value>,
+        versions: BTreeMap<String, Option<Vec<u8>>>,
+    }
+
+    impl Packument {
+        /// The abbreviated document. Every kept top-level field sorts before `versions`, which the
+        /// tree projection always writes, so it goes last.
+        pub(super) fn into_bytes(self) -> Option<Vec<u8>> {
+            let mut out = vec![b'{'];
+            for (field, value) in &self.top {
+                serde_json::to_writer(&mut out, field).ok()?;
+                out.push(b':');
+                serde_json::to_writer(&mut out, value).ok()?;
+                out.push(b',');
+            }
+            out.extend_from_slice(b"\"versions\":{");
+            // Room for every version at once: grown by doubling, the output would be held twice
+            // over at its last step. A version's key goes out quoted, with `:` and `,` (escapes
+            // in a key may still grow it, rarely).
+            out.reserve_exact(
+                self.versions
+                    .iter()
+                    .filter_map(|(v, m)| m.as_ref().map(|m| v.len() + m.len() + 4))
+                    .sum::<usize>()
+                    + 2,
+            );
+            let mut first = true;
+            for (version, manifest) in self.versions {
+                let Some(manifest) = manifest else {
+                    continue;
+                };
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                serde_json::to_writer(&mut out, &version).ok()?;
+                out.push(b':');
+                out.extend_from_slice(&manifest);
+            }
+            out.extend_from_slice(b"}}");
+            Some(out)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Packument {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(PackumentVisitor)
+        }
+    }
+
+    struct PackumentVisitor;
+
+    impl<'de> Visitor<'de> for PackumentVisitor {
+        type Value = Packument;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a packument object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Packument, A::Error> {
+            let mut top = BTreeMap::new();
+            let mut versions = BTreeMap::new();
+            let mut next = match map.next_key::<String>()? {
+                Some(first) if first == RAW_VALUE_TOKEN => return from_raw_value_text(&mut map),
+                first => first.map(|key| TopKey::classify(&key)),
+            };
+            while let Some(key) = next {
+                match key {
+                    Top::Kept(field) => {
+                        top.insert(field, map.next_value::<serde_json::Value>()?);
+                    }
+                    // The last `versions` is the document's, whatever came before it.
+                    Top::Versions => versions = map.next_value::<Versions>()?.0,
+                    Top::Dropped => {
+                        map.next_value::<Skipped>()?;
+                    }
+                }
+                next = map.next_key_seed(TopKey)?;
+            }
+            Ok(Packument { top, versions })
+        }
+    }
+
+    enum Top {
+        Kept(&'static str),
+        Versions,
+        Dropped,
+    }
+
+    /// A top-level key, told apart without being kept.
+    struct TopKey;
+
+    impl TopKey {
+        fn classify(key: &str) -> Top {
+            if key == "versions" {
+                Top::Versions
+            } else {
+                INSTALL_V1_TOP_FIELDS
+                    .iter()
+                    .find(|field| **field == key)
+                    .map_or(Top::Dropped, |field| Top::Kept(field))
+            }
+        }
+    }
+
+    impl<'de> DeserializeSeed<'de> for TopKey {
+        type Value = Top;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Top, D::Error> {
+            deserializer.deserialize_str(self)
+        }
+    }
+
+    impl Visitor<'_> for TopKey {
+        type Value = Top;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a key")
+        }
+
+        fn visit_str<E: de::Error>(self, key: &str) -> Result<Top, E> {
+            Ok(TopKey::classify(key))
+        }
+    }
+
+    /// The `versions` of a packument; anything but an object lists none.
+    struct Versions(BTreeMap<String, Option<Vec<u8>>>);
+
+    impl<'de> Deserialize<'de> for Versions {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(VersionsVisitor)
+        }
+    }
+
+    struct VersionsVisitor;
+
+    impl<'de> Visitor<'de> for VersionsVisitor {
+        type Value = Versions;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any value")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Versions, A::Error> {
+            let mut versions = BTreeMap::new();
+            let mut next = map.next_key::<String>()?;
+            if next.as_deref() == Some(RAW_VALUE_TOKEN) {
+                return from_raw_value_text(&mut map);
+            }
+            while let Some(version) = next {
+                versions.insert(version, map.next_value::<Manifest>()?.0);
+                next = map.next_key::<String>()?;
+            }
+            Ok(Versions(versions))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Versions, A::Error> {
+            Skipped::visit(seq).map(|_| Versions(BTreeMap::new()))
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Versions, E> {
+            Ok(Versions(BTreeMap::new()))
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Versions, E> {
+            Ok(Versions(BTreeMap::new()))
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Versions, E> {
+            Ok(Versions(BTreeMap::new()))
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Versions, E> {
+            Ok(Versions(BTreeMap::new()))
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Versions, E> {
+            Ok(Versions(BTreeMap::new()))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Versions, E> {
+            Ok(Versions(BTreeMap::new()))
+        }
+    }
+
+    /// One version's kept fields, written out in key order; `None` when the version is no
+    /// object.
+    struct Manifest(Option<Vec<u8>>);
+
+    impl<'de> Deserialize<'de> for Manifest {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(ManifestVisitor)
+        }
+    }
+
+    struct ManifestVisitor;
+
+    impl<'de> Visitor<'de> for ManifestVisitor {
+        type Value = Manifest;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any value")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Manifest, A::Error> {
+            let mut kept = serde_json::Map::new();
+            let mut next = match map.next_key::<String>()? {
+                Some(first) if first == RAW_VALUE_TOKEN => return from_raw_value_text(&mut map),
+                first => first.map(|key| VersionKey::classify(&key)),
+            };
+            while let Some(field) = next {
+                match field {
+                    Some(field) => {
+                        kept.insert(field.to_string(), map.next_value()?);
+                    }
+                    None => {
+                        map.next_value::<Skipped>()?;
+                    }
+                }
+                next = map.next_key_seed(VersionKey)?;
+            }
+            let mut written = serde_json::to_vec(&kept).map_err(de::Error::custom)?;
+            written.shrink_to_fit();
+            Ok(Manifest(Some(written)))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Manifest, A::Error> {
+            Skipped::visit(seq).map(|_| Manifest(None))
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Manifest, E> {
+            Ok(Manifest(None))
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Manifest, E> {
+            Ok(Manifest(None))
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Manifest, E> {
+            Ok(Manifest(None))
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Manifest, E> {
+            Ok(Manifest(None))
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Manifest, E> {
+            Ok(Manifest(None))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Manifest, E> {
+            Ok(Manifest(None))
+        }
+    }
+
+    /// A key of a version's manifest: the kept field it names, if any.
+    struct VersionKey;
+
+    impl VersionKey {
+        fn classify(key: &str) -> Option<&'static str> {
+            INSTALL_V1_VERSION_FIELDS
+                .iter()
+                .find(|field| **field == key)
+                .copied()
+        }
+    }
+
+    impl<'de> DeserializeSeed<'de> for VersionKey {
+        type Value = Option<&'static str>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_str(self)
+        }
+    }
+
+    impl Visitor<'_> for VersionKey {
+        type Value = Option<&'static str>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a key")
+        }
+
+        fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+            Ok(VersionKey::classify(key))
+        }
+    }
+
+    /// A value read to its end and not kept. It is read as a tree reads it (numbers in range,
+    /// strings of UTF-8 with valid escapes, nesting within the parser's limit), so a body the
+    /// tree projection refused is refused here too; `IgnoredAny` reads past all three.
+    struct Skipped;
+
+    impl Skipped {
+        fn visit<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Skipped, A::Error> {
+            while seq.next_element::<Skipped>()?.is_some() {}
+            Ok(Skipped)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Skipped {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(SkippedVisitor)
+        }
+    }
+
+    struct SkippedVisitor;
+
+    impl<'de> Visitor<'de> for SkippedVisitor {
+        type Value = Skipped;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any value")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Skipped, A::Error> {
+            match map.next_key::<String>()? {
+                None => return Ok(Skipped),
+                Some(first) if first == RAW_VALUE_TOKEN => return from_raw_value_text(&mut map),
+                Some(_) => map.next_value::<Skipped>()?,
+            };
+            while map.next_entry::<Skipped, Skipped>()?.is_some() {}
+            Ok(Skipped)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Skipped, A::Error> {
+            Skipped::visit(seq)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Skipped, E> {
+            Ok(Skipped)
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Skipped, E> {
+            Ok(Skipped)
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Skipped, E> {
+            Ok(Skipped)
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Skipped, E> {
+            Ok(Skipped)
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Skipped, E> {
+            Ok(Skipped)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Skipped, E> {
+            Ok(Skipped)
+        }
+    }
+}
+
+/// What an npm metadata response carries. Only a packument has an abbreviated form: a version
+/// manifest (by version or by dist-tag), the dist-tags and a search result go out as they are
+/// whatever the Accept, as registry.npmjs.org answers them. Projecting one of those as a
+/// packument leaves `{"name":…,"versions":{}}`, and corepack reads `dist` off `<name>/latest`
+/// (#1225).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Document {
+    Packument,
+    Other,
+}
+
+/// Serve a metadata document, honouring the abbreviated form when the client asks for it and
+/// the document is a packument.
 ///
 /// `Vary: Accept` is not decoration here: the body depends on a request header
 /// and NORA marks metadata `Cache-Control: public`, so without it a shared cache
 /// can hand the abbreviated document to a client that asked for the full one.
-fn packument_body(headers: &HeaderMap, data: Bytes) -> (Bytes, &'static str) {
-    if !wants_install_v1(headers) {
+fn metadata_body(headers: &HeaderMap, document: Document, data: Bytes) -> (Bytes, &'static str) {
+    if document != Document::Packument || !wants_install_v1(headers) {
         return (data, "application/json");
     }
     match abbreviate_packument(&data) {
@@ -2508,8 +4024,8 @@ fn packument_body(headers: &HeaderMap, data: Bytes) -> (Bytes, &'static str) {
     }
 }
 
-fn packument_response(headers: &HeaderMap, data: Bytes) -> Response {
-    let (body, content_type) = packument_body(headers, data);
+fn metadata_response(headers: &HeaderMap, document: Document, data: Bytes) -> Response {
+    let (body, content_type) = metadata_body(headers, document, data);
 
     (
         StatusCode::OK,
@@ -2547,6 +4063,58 @@ fn with_content_type(
         ],
         data,
     )
+}
+
+/// Rewrite tarball URLs in npm metadata to point to NORA ([`place_document`]): the body alone,
+/// as the tests read it.
+#[cfg(test)]
+fn rewrite_tarball_urls(
+    data: &[u8],
+    nora_base: &str,
+    upstream_url: &str,
+) -> Result<Vec<u8>, Unrewritable> {
+    let package = serde_json::from_slice::<serde_json::Value>(data)
+        .ok()
+        .and_then(|doc| doc.get("name")?.as_str().map(str::to_string));
+    place_document(
+        data,
+        nora_base,
+        upstream_url,
+        package.as_deref(),
+        Links::Served,
+        &|_: &str| false,
+    )
+    .map(|placed| placed.body)
+}
+
+/// Serve at `<server>/<package>` a packument listing each `(version, at)`, its tarball at
+/// `<server>/<at>`: NORA downloads an upstream tarball only for a listed version.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) async fn mount_listing(
+    server: &wiremock::MockServer,
+    package: &str,
+    files: &[(&str, &str)],
+) {
+    let versions: serde_json::Map<String, serde_json::Value> = files
+        .iter()
+        .map(|(version, at)| {
+            let tarball = format!("{}/{at}", server.uri());
+            (
+                version.to_string(),
+                serde_json::json!({"dist": {"tarball": tarball}}),
+            )
+        })
+        .collect();
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/{package}")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"name": package, "versions": versions})),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
 }
 
 #[cfg(test)]
@@ -3525,9 +5093,10 @@ mod integration_tests {
         let upstream = MockServer::start().await;
 
         // Pre-seed the packument so ensure_npm_metadata_cached early-returns.
+        let link = format!("{}/cachedpkg/-/cachedpkg-1.0.0.tgz", upstream.uri());
         let packument = serde_json::json!({
             "name": "cachedpkg",
-            "versions": { "1.0.0": { "dist": {} } },
+            "versions": { "1.0.0": { "dist": { "tarball": link } } },
             "time": { "1.0.0": "2019-05-01T00:00:00.000Z" }
         });
 
@@ -3589,6 +5158,15 @@ mod integration_tests {
                 .mount(&upstream)
                 .await;
         }
+        super::mount_listing(
+            &upstream,
+            "@fortawesome/pro-test",
+            &[
+                ("0.9.0", "@fortawesome/pro-test/-/0.9.0/pro-test-0.9.0.tgz"),
+                ("1.0.0", "@fortawesome/pro-test/-/1.0.0/pro-test-1.0.0.tgz"),
+            ],
+        )
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let allowlist = dir.path().join("allowlist.json");
         std::fs::write(
@@ -3663,6 +5241,9 @@ mod integration_tests {
                 .mount(&upstream)
                 .await;
         }
+        let at = |version: &str| format!("download/@vendor/a/{version}/{SHA}");
+        let (old, new) = (at("0.9.0"), at("1.0.0"));
+        super::mount_listing(&upstream, "@vendor/a", &[("0.9.0", &old), ("1.0.0", &new)]).await;
         let dir = tempfile::tempdir().unwrap();
         let allowlist = dir.path().join("allowlist.json");
         std::fs::write(
@@ -3707,21 +5288,94 @@ mod integration_tests {
         );
         assert_eq!(&body_bytes(resp).await[..], b"TGZ 0.9.0");
         let storage = &ctx.state.storage;
-        // The cache write runs in the background: wait for it, with a deadline.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        // The cache write runs in the background: wait for it to finish.
+        ctx.state.cache_writes.settled().await;
         for key in [
             "npm/@vendor/a/tarballs/a-0.9.0.tgz",
             "npm/@vendor/a/tarballs/a-0.9.0.tgz.sha256",
         ] {
-            while storage.stat(key).await.is_none() {
-                assert!(tokio::time::Instant::now() < deadline, "{key} never stored");
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+            assert!(storage.stat(key).await.is_some(), "{key} never stored");
         }
         assert!(
             storage.list("npm/download/").await.unwrap().is_empty(),
             "no tarball stored as a packument"
         );
+    }
+
+    /// A GitHub Packages download path of a version the upstream's packument does not list is
+    /// not asked for, as for the `/-/` form: 404, no `/download/` request.
+    #[tokio::test]
+    async fn an_unlisted_github_packages_download_is_not_asked_for() {
+        use crate::test_helpers::{create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const SHA: &str = "04fef883382f5a7c9b9ac2015dcc419009e2a858";
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/download/@vendor/a/0.9.0/{SHA}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UNLISTED".to_vec()))
+            .mount(&upstream)
+            .await;
+        let listed = format!("download/@vendor/a/1.0.0/{SHA}");
+        super::mount_listing(&upstream, "@vendor/a", &[("1.0.0", &listed)]).await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/npm/download/@vendor/a/0.9.0/{SHA}"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let fetched = upstream.received_requests().await.unwrap();
+        assert!(
+            fetched
+                .iter()
+                .all(|r| !r.url.path().starts_with("/download/")),
+            "an unlisted tarball was fetched"
+        );
+    }
+
+    /// A GitHub Packages download path of a package whose packument the upstream does not have
+    /// (404) is not asked for either: 404, no `/download/` request, nothing cached.
+    #[tokio::test]
+    async fn a_github_packages_download_without_a_packument_upstream_is_not_asked_for() {
+        use crate::test_helpers::{create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const SHA: &str = "04fef883382f5a7c9b9ac2015dcc419009e2a858";
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/download/@vendor/a/1.0.0/{SHA}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UNLISTED".to_vec()))
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/npm/download/@vendor/a/1.0.0/{SHA}"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let fetched = upstream.received_requests().await.unwrap();
+        assert!(
+            fetched
+                .iter()
+                .all(|r| !r.url.path().starts_with("/download/")),
+            "a tarball without a packument was fetched"
+        );
+        let cached = ctx.state.storage.list("npm/").await.unwrap();
+        assert!(cached.iter().all(|k| !k.contains("tarballs")), "{cached:?}");
     }
 
     #[tokio::test]
@@ -3768,9 +5422,10 @@ mod integration_tests {
         );
     }
 
-    /// In audit mode the same tarball is logged, not refused.
+    /// In audit mode the same tarball is logged, not refused; with no version to look up in the
+    /// upstream's packument it is not fetched either.
     #[tokio::test]
-    async fn audit_mode_lets_a_tarball_with_an_unread_version_through() {
+    async fn audit_mode_does_not_refuse_a_tarball_with_an_unread_version() {
         use crate::test_helpers::{create_test_context_with_config, send};
         use axum::http::{Method, StatusCode};
         use wiremock::matchers::{method, path};
@@ -3792,7 +5447,9 @@ mod integration_tests {
             cfg.curation.allowlist_path = Some(allowlist);
         });
         let resp = send(&ctx.app, Method::GET, "/npm/pkg/-/pkg.tgz", "").await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let asked = upstream.received_requests().await.unwrap();
+        assert!(asked.iter().all(|r| r.url.path() != "/pkg/-/pkg.tgz"));
     }
 
     /// Internal-namespace package: ensure_npm_metadata_cached must never fetch
@@ -3842,10 +5499,11 @@ mod integration_tests {
         );
     }
 
-    /// `trust_upstream_dates = false` → ensure_npm_metadata_cached is never
-    /// called (the gating `if` in handle_request is false).
+    /// `trust_upstream_dates = false`: the packument is asked once, for the listing the download
+    /// is checked against. The count is the same whether or not the self-prime ran, so this does
+    /// not tell the gate's branches apart; `upstream_dates_gate` does, by the release-age verdict.
     #[tokio::test]
-    async fn test_npm_tarball_self_prime_skipped_when_distrust_upstream_dates() {
+    async fn with_distrusted_dates_a_tarball_asks_the_packument_once_for_its_listing() {
         use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
         use axum::http::{Method, StatusCode};
         use wiremock::matchers::{method, path};
@@ -3858,12 +5516,12 @@ mod integration_tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(tarball.to_vec()))
             .mount(&upstream)
             .await;
-        // A packument hit would prove ensure_npm_metadata_cached ran.
-        Mock::given(method("GET"))
-            .and(path("/distrust"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("LEAKED"))
-            .mount(&upstream)
-            .await;
+        super::mount_listing(
+            &upstream,
+            "distrust",
+            &[("1.0.0", "distrust/-/distrust-1.0.0.tgz")],
+        )
+        .await;
 
         let ctx = create_test_context_with_config(|cfg| {
             cfg.npm.proxy = Some(upstream.uri());
@@ -3887,10 +5545,7 @@ mod integration_tests {
             .into_iter()
             .filter(|r| r.url.path() == "/distrust")
             .count();
-        assert_eq!(
-            packument_hits, 0,
-            "trust_upstream_dates=false must skip ensure_npm_metadata_cached"
-        );
+        assert_eq!(packument_hits, 1, "one fetch of the listing, no self-prime");
     }
 
     /// No upstream proxy configured → ensure_npm_metadata_cached early-returns
@@ -3926,7 +5581,8 @@ mod integration_tests {
 
     /// JSON-parse failure in the upstream packument falls back to byte-level URL
     /// rewrite (replace_upstream_bytes), so the cached metadata still has NORA
-    /// URLs and the body is preserved (fail-safe, not dropped).
+    /// URLs and the body is preserved (fail-safe, not dropped). A packument that does not
+    /// parse lists no version, so the tarball itself is not asked for.
     #[tokio::test]
     async fn test_npm_tarball_self_prime_byte_level_rewrite_on_invalid_json() {
         use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
@@ -3961,8 +5617,10 @@ mod integration_tests {
         });
 
         let resp = send(&ctx.app, Method::GET, "/npm/badpkg/-/badpkg-1.0.0.tgz", "").await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(&body_bytes(resp).await[..], tarball);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_ne!(&body_bytes(resp).await[..], tarball);
+        let asked = upstream.received_requests().await.unwrap();
+        assert!(asked.iter().all(|r| !r.url.path().ends_with(".tgz")));
 
         let cached = ctx
             .state
@@ -4570,6 +6228,7 @@ mod spec_conformance_tests {
             &Validators {
                 etag: Some("\"v1\"".to_string()),
                 last_modified: None,
+                checked: None,
             },
         )
         .await;
@@ -4587,6 +6246,299 @@ mod spec_conformance_tests {
             .with_label_values(&["npm"])
             .get();
         assert!(after > before, "a 304 revalidation must be recorded");
+    }
+
+    /// #1064: a 304 does not write the packument body again. Its write time stays where the 200
+    /// put it; the revalidation moves to the validator sidecar. The body is a day old, so the
+    /// request is a revalidation, and the 304 must leave its mtime alone.
+    #[tokio::test]
+    async fn a_304_revalidation_does_not_rewrite_the_packument_body() {
+        use crate::registry::{write_validators, Validators};
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use std::time::{Duration, SystemTime};
+        use wiremock::matchers::{header_exists, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header_exists("if-none-match"))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 300;
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+        });
+        let key = "npm/testpkg/upstream/packument.json";
+        ctx.state
+            .storage
+            .put(key, b"CACHED-PACKUMENT")
+            .await
+            .unwrap();
+        write_validators(
+            &ctx.state.storage,
+            key,
+            &Validators {
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+                checked: None,
+            },
+        )
+        .await;
+        let body_file = ctx._tempdir.path().join(key);
+        let written = SystemTime::now() - Duration::from_secs(86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&body_file)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+
+        let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"CACHED-PACKUMENT");
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+        let mtime = std::fs::metadata(&body_file).unwrap().modified().unwrap();
+        assert_eq!(mtime, written, "a 304 must not write the body again");
+    }
+
+    /// #1064: freshness is the last upstream confirmation. A body written a day ago, confirmed by
+    /// a 304 a moment ago, is within the TTL: served from cache, the upstream not asked.
+    #[tokio::test]
+    async fn a_packument_confirmed_recently_is_fresh_whatever_its_body_age() {
+        use crate::registry::validators_key;
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use std::time::{Duration, SystemTime};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM"))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 300;
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+        });
+        let key = "npm/testpkg/upstream/packument.json";
+        ctx.state
+            .storage
+            .put(key, b"CACHED-PACKUMENT")
+            .await
+            .unwrap();
+        // The sidecar a 304 leaves: validators, and the time of the confirmation.
+        let sidecar = format!(
+            r#"{{"etag":"\"v1\"","checked":{}}}"#,
+            crate::cache_ttl::now_unix()
+        );
+        ctx.state
+            .storage
+            .put(&validators_key(key), sidecar.as_bytes())
+            .await
+            .unwrap();
+        let body_file = ctx._tempdir.path().join(key);
+        std::fs::File::options()
+            .write(true)
+            .open(&body_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(86_400))
+            .unwrap();
+
+        let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"CACHED-PACKUMENT");
+    }
+
+    /// #1064: a 304 confirms the copy in the sidecar, with the time of the confirmation, and keeps
+    /// the validators the upstream was asked with.
+    #[tokio::test]
+    async fn a_304_records_its_confirmation_in_the_sidecar() {
+        use crate::registry::{read_validators, write_validators, Validators};
+        use crate::test_helpers::{create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use std::time::Duration;
+        use wiremock::matchers::{header_exists, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header_exists("if-none-match"))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 0; // always stale → always revalidate
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+        });
+        let key = "npm/testpkg/upstream/packument.json";
+        ctx.state
+            .storage
+            .put(key, b"CACHED-PACKUMENT")
+            .await
+            .unwrap();
+        write_validators(
+            &ctx.state.storage,
+            key,
+            &Validators {
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+                checked: None,
+            },
+        )
+        .await;
+
+        let before = crate::cache_ttl::now_unix();
+        let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+        let sidecar = read_validators(&ctx.state.storage, key).await.unwrap();
+        let confirmed = sidecar.checked.expect("a 304 must confirm the copy");
+        assert!(
+            confirmed + 2 >= before && confirmed <= crate::cache_ttl::now_unix() + 2,
+            "confirmed at {confirmed}, request began at {before}"
+        );
+        assert_eq!(sidecar.etag.as_deref(), Some("\"v1\""), "validators kept");
+    }
+
+    /// Pin (#1064): a packument with no sidecar keeps the freshness it had, its body's write time.
+    #[tokio::test]
+    async fn a_packument_without_a_sidecar_keeps_its_body_age_as_freshness() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM"))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 300;
+            cfg.npm.revalidate = true;
+        });
+        let key = "npm/testpkg/upstream/packument.json";
+        ctx.state
+            .storage
+            .put(key, b"CACHED-PACKUMENT")
+            .await
+            .unwrap();
+
+        let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"CACHED-PACKUMENT");
+    }
+
+    /// Pin (#1064): a body written a moment ago is fresh even when its sidecar's confirmation is
+    /// older: a copy replaced after its last confirmation is no staler than its write, as before.
+    #[tokio::test]
+    async fn a_fresh_body_is_fresh_though_its_sidecar_is_old() {
+        use crate::registry::validators_key;
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM"))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 300;
+            cfg.npm.revalidate = true;
+        });
+        let key = "npm/testpkg/upstream/packument.json";
+        ctx.state
+            .storage
+            .put(key, b"CACHED-PACKUMENT")
+            .await
+            .unwrap();
+        let sidecar = format!(
+            r#"{{"etag":"\"v1\"","checked":{}}}"#,
+            crate::cache_ttl::now_unix() - 86_400
+        );
+        ctx.state
+            .storage
+            .put(&validators_key(key), sidecar.as_bytes())
+            .await
+            .unwrap();
+
+        let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"CACHED-PACKUMENT");
+    }
+
+    /// #1064: an upstream that stops sending validators leaves no sidecar behind to keep a
+    /// confirmation alive: after its 200, the copy's freshness is its body's write time again.
+    #[tokio::test]
+    async fn an_upstream_without_validators_leaves_no_sidecar() {
+        use crate::registry::validators_key;
+        use crate::test_helpers::{create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use std::time::{Duration, SystemTime};
+        use wiremock::matchers::{header_exists, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header_exists("if-none-match"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"NEW-PACKUMENT"))
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 300;
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+        });
+        let key = "npm/testpkg/upstream/packument.json";
+        ctx.state
+            .storage
+            .put(key, b"CACHED-PACKUMENT")
+            .await
+            .unwrap();
+        let sidecar = format!(
+            r#"{{"etag":"\"v1\"","checked":{}}}"#,
+            crate::cache_ttl::now_unix() - 86_400
+        );
+        ctx.state
+            .storage
+            .put(&validators_key(key), sidecar.as_bytes())
+            .await
+            .unwrap();
+        let body_file = ctx._tempdir.path().join(key);
+        std::fs::File::options()
+            .write(true)
+            .open(&body_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(86_400))
+            .unwrap();
+
+        let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+        assert!(
+            ctx.state.storage.get(&validators_key(key)).await.is_err(),
+            "a 200 without validators must not leave the old sidecar confirming the copy"
+        );
     }
 
     /// #595: a thundering herd of concurrent requests for the same expired
@@ -5038,6 +6990,7 @@ mod spec_conformance_tests {
             &Validators {
                 etag: Some("\"stale-etag\"".to_string()),
                 last_modified: None,
+                checked: None,
             },
         )
         .await;
@@ -5055,11 +7008,17 @@ mod spec_conformance_tests {
         // Call refetch_metadata directly — simulates the race where the handler
         // entered the cache-hit path (body was present at get_verified), TTL
         // expired, but GC deleted the body before refetch_metadata re-reads it.
-        let result = refetch_metadata(&ctx.state, "ghost-pkg", key, key, true).await;
-        assert!(
-            result.is_none(),
-            "must return None when body is missing on 304"
-        );
+        let result = refetch_metadata(
+            &ctx.state,
+            "ghost-pkg",
+            key,
+            (key, Some(axum::body::Bytes::new())),
+            true,
+            true,
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "must fail when body is missing on 304");
 
         // The critical assertion: .meta must be gone after the 304 body-miss.
         // Before the fix, `.ok()?` silently returned None but left .meta intact,
@@ -5219,7 +7178,7 @@ mod spec_conformance_tests {
                 "1.0.0": {
                     "name": "corgi",
                     "version": "1.0.0",
-                    "dist": { "tarball": "http://example/corgi-1.0.0.tgz" },
+                    "dist": { "tarball": "/npm/corgi/-/corgi-1.0.0.tgz" },
                     "dependencies": { "left-pad": "^1.0.0" },
                     "engines": { "node": ">=18" },
                     "os": ["linux"],
@@ -5640,22 +7599,17 @@ mod multi_upstream_tests {
             );
             // The cache write is a background task; wait for it so the next pass
             // deterministically takes the stale-refetch path, not a second cold fetch.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            ctx.state.cache_writes.settled().await;
             // Settled = body AND provenance sidecar written (#1055: an owned scope's
             // copy is only served once its origin is recorded).
-            while ctx
-                .state
-                .storage
-                .get(&super::origin_key("npm/@vendor/a/upstream/packument.json"))
-                .await
-                .is_err()
-            {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "packument never cached"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+            assert!(
+                ctx.state
+                    .storage
+                    .get(&super::origin_key("npm/@vendor/a/upstream/packument.json"))
+                    .await
+                    .is_ok(),
+                "packument never cached"
+            );
         }
         let resp = send(&ctx.app, Method::GET, "/npm/@vendor/a/-/a-1.0.0.tgz", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -5727,6 +7681,30 @@ mod multi_upstream_tests {
             "the self-prime must have cached the owner's packument"
         );
         assert!(public.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The tests here wait for the cache writes that follow a response by waiting for them to
+    /// finish, not for a deadline: over a store whose writes take a while, the wait still ends
+    /// with the packument stored, which only holds while npm's writes are counted (#1267).
+    #[tokio::test]
+    async fn waiting_for_the_cache_writes_waits_for_npms_own() {
+        let public = public_upstream().await;
+        let npm: NpmConfig = toml::from_str(&format!(r#"proxies = ["{}"]"#, public.uri())).unwrap();
+        let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
+            crate::test_helpers::slow_write_storage(std::time::Duration::from_millis(300)),
+            move |cfg| cfg.npm.proxies = npm.proxies,
+        );
+        let resp = send(&ctx.app, Method::GET, "/npm/lodash", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            ctx.state
+                .storage
+                .stat("npm/lodash/upstream/packument.json")
+                .await
+                .is_some(),
+            "the wait ended before npm's cache write"
+        );
     }
 
     #[tokio::test]
@@ -5825,17 +7803,12 @@ mod multi_upstream_tests {
             cfg.circuit_breaker.reset_timeout = 300;
         });
         let cached = |key: &str| {
+            let writes = ctx.state.cache_writes.clone();
             let storage = ctx.state.storage.clone();
             let key = key.to_string();
             async move {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                while storage.get(&key).await.is_err() {
-                    if tokio::time::Instant::now() >= deadline {
-                        return false;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                true
+                writes.settled().await;
+                storage.get(&key).await.is_ok()
             }
         };
 
@@ -6063,6 +8036,15 @@ mod multi_upstream_tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"VENDOR-TGZ".to_vec()))
             .mount(&private)
             .await;
+        super::mount_listing(
+            &private,
+            "@vendor/a",
+            &[(
+                "1.0.0",
+                "download/@vendor/a/1.0.0/d113f588ab0b17ddabe8d0db55fa83a741df6871",
+            )],
+        )
+        .await;
         let proxies = vendor_proxies(&public.uri(), &private.uri());
         let ctx = create_test_context_with_config(move |cfg| cfg.npm.proxies = proxies);
 
@@ -6270,9 +8252,7 @@ mod multi_upstream_tests {
     async fn release_age_reads_the_owners_date_not_a_foreign_copy() {
         let public = public_upstream().await;
         let private = MockServer::start().await;
-        let now = chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S.000Z")
-            .to_string();
+        let now = crate::datetime::ago(0).rfc3339_secs().replace('Z', ".000Z");
         let owner_packument = serde_json::json!({
             "name": "@vendor/a",
             "versions": { "1.0.0": { "dist": {
@@ -6351,14 +8331,11 @@ mod multi_upstream_tests {
         let resp = send(&ctx.app, Method::GET, "/npm/@vendor/a/-/a-1.0.0.tgz", "").await;
         assert_eq!(&body_bytes(resp).await[..], b"OWNER-TGZ");
         let origin_key = super::origin_key("npm/@vendor/a/tarballs/a-1.0.0.tgz");
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while ctx.state.storage.get(&origin_key).await.is_err() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "origin never recorded"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            ctx.state.storage.get(&origin_key).await.is_ok(),
+            "origin never recorded"
+        );
 
         // Owner goes down: its own copy is still served from cache.
         private.reset().await;
@@ -6552,6 +8529,12 @@ mod multi_upstream_tests {
             .collect();
         assert!(reqs.is_empty(), "sent upstream: {reqs:?}");
         // Legit tarball path still proxies.
+        super::mount_listing(
+            &upstream,
+            "lodash",
+            &[("4.17.21", "lodash/-/lodash-4.17.21.tgz")],
+        )
+        .await;
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -6780,7 +8763,7 @@ mod release_age_first_seen {
     }
 
     fn now() -> i64 {
-        chrono::Utc::now().timestamp()
+        crate::datetime::now_unix()
     }
 
     fn packument(upstream: &str, versions: &[&str]) -> String {
@@ -6853,6 +8836,7 @@ mod release_age_first_seen {
             &Validators {
                 etag: Some("\"v1\"".to_string()),
                 last_modified: None,
+                checked: None,
             },
         )
         .await;
@@ -6864,23 +8848,25 @@ mod release_age_first_seen {
         backend.age_packument(2 * HOUR);
     }
 
-    /// Ask for the packument and wait until the refetch has rewritten it — the write that
-    /// used to reset the age.
+    /// Ask for the packument and wait until the refetch has written its result: the body on a
+    /// 200, and on a 304 the confirmation in the validator sidecar, as the body is not written
+    /// again (#1064). The write that used to reset the age is one of the two.
     async fn refetch(ctx: &TestContext, storage: &Storage) {
         let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
         assert_eq!(resp.status(), StatusCode::OK, "packument");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while storage
+        ctx.state.cache_writes.settled().await;
+        let body_fresh = storage
             .stat(KEY)
             .await
-            .is_none_or(|m| now() - (m.modified as i64) >= 60)
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the refetch never rewrote the packument"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            .is_some_and(|m| now() - (m.modified as i64) < 60);
+        let confirmed = crate::registry::read_validators(storage, KEY)
+            .await
+            .and_then(|v| v.checked)
+            .is_some_and(|at| now() - (at as i64) < 60);
+        assert!(
+            body_fresh || confirmed,
+            "the refetch wrote neither the packument nor its confirmation"
+        );
     }
 
     async fn tarball(ctx: &TestContext, version: &str) -> (StatusCode, String) {
@@ -6938,6 +8924,361 @@ mod release_age_first_seen {
             let (status, body) = tarball(&ctx, "1.0.0").await;
             assert_eq!(status, StatusCode::OK, "{}: {body}", backend.name());
         }
+    }
+
+    /// A backend that counts the reads of one key and, when a landing is set, writes a newer copy
+    /// (body, validators, provenance) right after its next read of that key: the write that lands
+    /// between a request's body read and its refetch, without a sleep (#1064).
+    struct Racing {
+        inner: std::sync::Arc<dyn crate::storage::StorageBackend>,
+        key: String,
+        reads: std::sync::atomic::AtomicUsize,
+        landing: std::sync::Mutex<Option<Landing>>,
+    }
+
+    struct Landing {
+        body: Vec<u8>,
+        validators: Validators,
+        provenance: Option<String>,
+    }
+
+    impl Racing {
+        fn new(inner: std::sync::Arc<dyn crate::storage::StorageBackend>, key: &str) -> Self {
+            Self {
+                inner,
+                key: key.to_string(),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+                landing: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn sha(data: &[u8]) -> String {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(data))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for Racing {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
+            self.inner.put(key, data, sha256, annotations).await
+        }
+
+        async fn get(
+            &self,
+            key: &str,
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
+            let got = self.inner.get(key).await;
+            if key == self.key {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let landing = self.landing.lock().unwrap().take();
+                if let Some(l) = landing {
+                    let validators = serde_json::to_vec(&l.validators).unwrap();
+                    self.inner
+                        .put(
+                            key,
+                            &l.body,
+                            &Self::sha(&l.body),
+                            &nora_registry::annotations::Annotations::default(),
+                        )
+                        .await
+                        .unwrap();
+                    let origin = super::origin_key(key);
+                    if let Some(record) = &l.provenance {
+                        self.inner
+                            .put(
+                                &origin,
+                                record.as_bytes(),
+                                &Self::sha(record.as_bytes()),
+                                &nora_registry::annotations::Annotations::default(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    let sidecar = super::validators_key(key);
+                    self.inner
+                        .put(
+                            &sidecar,
+                            &validators,
+                            &Self::sha(&validators),
+                            &nora_registry::annotations::Annotations::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            got
+        }
+
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
+        }
+
+        async fn delete(&self, key: &str) -> crate::storage::Result<()> {
+            self.inner.delete(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn stat(&self, key: &str) -> Option<crate::storage::FileMeta> {
+            self.inner.stat(key).await
+        }
+
+        async fn health_check(&self) -> bool {
+            self.inner.health_check().await
+        }
+
+        async fn total_size(&self) -> u64 {
+            self.inner.total_size().await
+        }
+
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+
+        async fn put_from_path(
+            &self,
+            key: &str,
+            src: &std::path::Path,
+            sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
+        }
+
+        async fn copy(
+            &self,
+            src: &str,
+            dst: &str,
+            sha256: Option<&str>,
+        ) -> crate::storage::Result<()> {
+            self.inner.copy(src, dst, sha256).await
+        }
+
+        async fn get_reader(
+            &self,
+            key: &str,
+        ) -> crate::storage::Result<(
+            u64,
+            crate::storage::Recorded,
+            std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        )> {
+            self.inner.get_reader(key).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            start: u64,
+            end: u64,
+        ) -> crate::storage::Result<(
+            u64,
+            Option<String>,
+            std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        )> {
+            self.inner.get_range(key, start, end).await
+        }
+    }
+
+    /// A packument of the upstream's listing (`1.0.0`) carrying `marker`, so a test can tell
+    /// which copy it was served.
+    fn marked_packument(upstream: &MockServer, marker: &str) -> Vec<u8> {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&packument(&upstream.uri(), &["1.0.0"])).unwrap();
+        doc["marker"] = marker.into();
+        doc.to_string().into_bytes()
+    }
+
+    /// A 304 for a packument whose ledger is missing reads the packument once: the body the
+    /// request read seeds the ledger, as it does on a 200 (#1064).
+    #[tokio::test]
+    async fn a_304_without_a_ledger_reads_the_packument_once() {
+        let racing = std::sync::Arc::new(Racing::new(
+            std::sync::Arc::new(crate::storage::ObjectStorage::in_memory()),
+            KEY,
+        ));
+        let storage = Storage::from_backend(racing.clone());
+        let upstream = upstream(&["1.0.0"], true).await;
+        seen_two_hours_ago(&Backend::Object, &storage, &upstream).await;
+        storage.delete(&first_seen_key(KEY)).await.unwrap();
+        racing.reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        let ctx = context(&upstream, storage.clone());
+
+        let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "packument");
+        ctx.state.cache_writes.settled().await;
+
+        assert_eq!(
+            racing.reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the 304 read the packument body more than once"
+        );
+    }
+
+    /// A copy written between the request's body read and its refetch is not confirmed by a 304
+    /// that answers about the earlier validators: the 304 serves the copy it was asked about only
+    /// if that copy is still the stored one, and the newer copy keeps its own record (#1064).
+    #[tokio::test]
+    async fn a_304_does_not_confirm_a_copy_written_while_it_was_read() {
+        let upstream = upstream(&["1.0.0"], true).await;
+        let racing = std::sync::Arc::new(Racing::new(
+            std::sync::Arc::new(crate::storage::ObjectStorage::in_memory()),
+            KEY,
+        ));
+        let storage = Storage::from_backend(racing.clone());
+        seen_two_hours_ago(&Backend::Object, &storage, &upstream).await;
+        storage
+            .put(KEY, &marked_packument(&upstream, "V1"))
+            .await
+            .unwrap();
+        let newer = marked_packument(&upstream, "V2");
+        let origin = super::origin_of(&upstream.uri());
+        *racing.landing.lock().unwrap() = Some(Landing {
+            provenance: Some(super::provenance_record(&origin, &newer)),
+            body: newer,
+            validators: Validators {
+                etag: Some("\"v2\"".to_string()),
+                last_modified: None,
+                checked: None,
+            },
+        });
+        let ctx = context(&upstream, storage.clone());
+
+        let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "packument");
+        let served = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        ctx.state.cache_writes.settled().await;
+
+        assert!(
+            served.contains("V2"),
+            "served the body the 304 did not confirm: {served}"
+        );
+        let sidecar = crate::registry::read_validators(&storage, KEY)
+            .await
+            .unwrap();
+        assert_eq!(
+            sidecar.etag.as_deref(),
+            Some("\"v2\""),
+            "the sidecar was replaced"
+        );
+        assert_eq!(
+            sidecar.checked, None,
+            "the newer copy was confirmed by a 304 it did not get"
+        );
+        let record = storage.get(&super::origin_key(KEY)).await.unwrap();
+        assert_eq!(
+            record.as_ref(),
+            super::provenance_record(&origin, &marked_packument(&upstream, "V2")).as_bytes(),
+            "provenance does not describe the stored bytes"
+        );
+    }
+
+    /// A writer that replaces the body before its validators leaves the validators as they were.
+    /// A 304 for those validators must not confirm the body it held, nor overwrite the record of
+    /// the bytes now stored: it serves the stored copy, whose record names it (#1064).
+    #[tokio::test]
+    async fn a_304_does_not_overwrite_the_record_of_bytes_it_did_not_hold() {
+        let upstream = upstream(&["1.0.0"], true).await;
+        let racing = std::sync::Arc::new(Racing::new(
+            std::sync::Arc::new(crate::storage::ObjectStorage::in_memory()),
+            KEY,
+        ));
+        let storage = Storage::from_backend(racing.clone());
+        seen_two_hours_ago(&Backend::Object, &storage, &upstream).await;
+        storage
+            .put(KEY, &marked_packument(&upstream, "V1"))
+            .await
+            .unwrap();
+        let newer = marked_packument(&upstream, "V2");
+        let origin = super::origin_of(&upstream.uri());
+        *racing.landing.lock().unwrap() = Some(Landing {
+            provenance: Some(super::provenance_record(&origin, &newer)),
+            body: newer,
+            validators: Validators {
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+                checked: None,
+            },
+        });
+        let ctx = context(&upstream, storage.clone());
+
+        let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "packument");
+        let served = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        ctx.state.cache_writes.settled().await;
+
+        assert!(
+            served.contains("V2"),
+            "served bytes its record does not name: {served}"
+        );
+        let record = storage.get(&super::origin_key(KEY)).await.unwrap();
+        assert_eq!(
+            record.as_ref(),
+            super::provenance_record(&origin, &marked_packument(&upstream, "V2")).as_bytes(),
+            "the record of the stored bytes was overwritten"
+        );
+        let sidecar = crate::registry::read_validators(&storage, KEY)
+            .await
+            .unwrap();
+        assert_eq!(
+            sidecar.checked, None,
+            "the stored copy was confirmed by a 304 it did not answer"
+        );
+    }
+
+    /// A writer that replaced the body and the validators, with no provenance record (a copy from
+    /// before records): the 304 was asked with the validators it held, which no longer describe the
+    /// stored copy, so it confirms nothing and the stored copy is served (#1064).
+    #[tokio::test]
+    async fn a_304_does_not_confirm_a_moved_copy_that_has_no_record() {
+        let upstream = upstream(&["1.0.0"], true).await;
+        let racing = std::sync::Arc::new(Racing::new(
+            std::sync::Arc::new(crate::storage::ObjectStorage::in_memory()),
+            KEY,
+        ));
+        let storage = Storage::from_backend(racing.clone());
+        seen_two_hours_ago(&Backend::Object, &storage, &upstream).await;
+        storage
+            .put(KEY, &marked_packument(&upstream, "V1"))
+            .await
+            .unwrap();
+        *racing.landing.lock().unwrap() = Some(Landing {
+            body: marked_packument(&upstream, "V2"),
+            validators: Validators {
+                etag: Some("\"v2\"".to_string()),
+                last_modified: None,
+                checked: None,
+            },
+            provenance: None,
+        });
+        let ctx = context(&upstream, storage.clone());
+
+        let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "packument");
+        let served = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        ctx.state.cache_writes.settled().await;
+
+        assert!(
+            served.contains("V2"),
+            "served the held body the 304 did not confirm: {served}"
+        );
+        let sidecar = crate::registry::read_validators(&storage, KEY)
+            .await
+            .unwrap();
+        assert_eq!(
+            sidecar.checked, None,
+            "the moved copy was confirmed by a 304 it did not get"
+        );
     }
 
     /// A ledger whose bytes no longer match their pin is rewritten at the next refetch, so it
@@ -7025,6 +9366,7 @@ mod release_age_first_seen {
             &Validators {
                 etag: Some("\"v1\"".to_string()),
                 last_modified: None,
+                checked: None,
             },
         )
         .await;
@@ -7265,14 +9607,11 @@ mod published_and_upstream_keys {
     }
 
     async fn wait_for(ctx: &TestContext, key: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while ctx.state.storage.stat(key).await.is_none() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{key} never written"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            ctx.state.storage.stat(key).await.is_some(),
+            "{key} never written"
+        );
     }
 
     use crate::storage::{FileMeta, ObjectStorage, Storage, StorageBackend};
@@ -7534,8 +9873,37 @@ mod published_and_upstream_keys {
         assert_eq!(versions(&ctx, "/npm/corp-lib").await, ["1.0.0"]);
         let resp = send(&ctx.app, Method::GET, "/npm/corp-lib/1.0.0", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
+        // The abbreviated form is still the packument's alone (#957, #1225).
+        let install_v1 = vec![("accept", "application/vnd.npm.install-v1+json")];
+        let resp = crate::test_helpers::send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/npm/corp-lib",
+            install_v1.clone(),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.npm.install-v1+json")
+        );
+        let resp = crate::test_helpers::send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/npm/corp-lib/1.0.0",
+            install_v1,
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let manifest: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(manifest["version"], "1.0.0", "{manifest}");
         assert_eq!(asked(&server, "corp-lib").await, 0);
-        // An upstream copy in its place is not taken for NORA's own: the upstream answers.
+        // An upstream copy in its place is not taken for NORA's own, and NORA cannot tell whether
+        // the package is published: unavailable, the upstream not asked.
         let copy = serde_json::to_vec(&doc("corp-lib", &["9.9.9"])).unwrap();
         put_with_origin(
             &ctx.state.storage,
@@ -7545,8 +9913,9 @@ mod published_and_upstream_keys {
         )
         .await
         .unwrap();
-        assert_eq!(versions(&ctx, "/npm/corp-lib").await, ["9.9.9"]);
-        assert!(asked(&server, "corp-lib").await > 0);
+        let resp = send(&ctx.app, Method::GET, "/npm/corp-lib", "").await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(asked(&server, "corp-lib").await, 0);
     }
 
     /// Round 1 fixture (M02): with the versions listing failing and the assembled packument
@@ -7612,7 +9981,7 @@ mod published_and_upstream_keys {
             "time": { "1.0.0": "2020-01-01T00:00:00.000Z" } });
         let squatted = serde_json::json!({ "name": "corp-lib",
             "versions": { "1.0.0": { "name": "corp-lib", "version": "1.0.0" } },
-            "time": { "1.0.0": chrono::Utc::now().to_rfc3339() } });
+            "time": { "1.0.0": crate::datetime::UtcTime::now().rfc3339() } });
         for (key, body) in [
             ("npm/corp-lib/metadata.json", own.to_string()),
             ("npm/corp-lib/upstream/packument.json", squatted.to_string()),
@@ -7761,6 +10130,7 @@ mod published_and_upstream_keys {
         )
         .await
         .unwrap();
+        // With an upstream copy in its place NORA cannot tell whether the tags are its own.
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -7768,8 +10138,8 @@ mod published_and_upstream_keys {
             "",
         )
         .await;
-        let tags: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
-        assert_eq!(tags["latest"], "9.9.9");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// R9 finding: a store that lists no versions for a published package (a local directory it
@@ -7819,10 +10189,12 @@ mod published_and_upstream_keys {
         assert_eq!(asked(&server, "corp-lib").await, 0);
     }
 
-    /// Table row 2.5: with the listing failing and no packument NORA assembled, a version
-    /// manifest is the upstream's answer to this request, and nothing is written.
+    /// Table row 2.5: with the listing failing and no packument NORA assembled, NORA cannot tell
+    /// whether the package is published: its version manifest is unavailable (503), as cargo
+    /// answers a crate it cannot tell is published. A published name is never an upstream's to
+    /// answer for, so the upstream is not asked, and nothing is cached on a guess.
     #[tokio::test]
-    async fn a_version_manifest_with_a_failed_listing_is_not_cached() {
+    async fn a_version_manifest_with_a_failed_listing_is_unavailable() {
         let server = upstream("corp-lib", &["9.9.9"]).await;
         let uri = server.uri();
         let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
@@ -7830,13 +10202,83 @@ mod published_and_upstream_keys {
             move |cfg| cfg.npm.proxy = Some(uri),
         );
         let resp = send(&ctx.app, Method::GET, "/npm/corp-lib/9.9.9", "").await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let manifest: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
-        assert_eq!(manifest["version"], "9.9.9");
-        // The cache write runs in the background: give it time to land before looking.
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let written = ctx.state.storage.list("npm/").await.unwrap();
         assert!(written.is_empty(), "nothing cached on a guess: {written:?}");
+    }
+
+    /// The same for the packument, the dist-tags and a tarball of a package whose published
+    /// versions cannot be listed.
+    #[tokio::test]
+    async fn a_failed_versions_listing_makes_the_package_unavailable() {
+        let server = upstream("left-pad", &["1.3.0"]).await;
+        Mock::given(method("GET"))
+            .and(path("/left-pad/-/left-pad-1.3.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream".to_vec()))
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
+            faulty(true, false),
+            move |cfg| cfg.npm.proxy = Some(uri),
+        );
+        let mut wrong = Vec::new();
+        for path in [
+            "/npm/left-pad",
+            "/npm/-/package/left-pad/dist-tags",
+            "/npm/left-pad/-/left-pad-1.3.0.tgz",
+        ] {
+            let status = send(&ctx.app, Method::GET, path, "").await.status();
+            if status != StatusCode::SERVICE_UNAVAILABLE {
+                wrong.push(format!("{path} -> {status}"));
+            }
+        }
+        assert!(wrong.is_empty(), "answered other than 503: {wrong:?}");
+        let asked: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(asked.is_empty(), "upstream asked: {asked:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let written = ctx.state.storage.list("npm/").await.unwrap();
+        assert!(written.is_empty(), "nothing cached on a guess: {written:?}");
+    }
+
+    /// Second control: a package the listing shows is not published here is proxied as before.
+    #[tokio::test]
+    async fn a_package_the_listing_shows_unpublished_is_still_proxied() {
+        let server = upstream("left-pad", &["1.3.0"]).await;
+        super::mount_listing(
+            &server,
+            "left-pad",
+            &[("1.3.0", "left-pad/-/left-pad-1.3.0.tgz")],
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path("/left-pad/-/left-pad-1.3.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream".to_vec()))
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
+            faulty(false, false),
+            move |cfg| cfg.npm.proxy = Some(uri),
+        );
+        assert_eq!(versions(&ctx, "/npm/left-pad").await, ["1.3.0"]);
+        let tarball = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/left-pad/-/left-pad-1.3.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(tarball.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(tarball).await[..], b"upstream");
     }
 
     /// Table row 3.2: dist-tags of a published package, with a listing that answers "nothing
@@ -7992,6 +10434,108 @@ mod published_and_upstream_keys {
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
+    /// #1148: a search reaches the upstream with the query the client sent, encoding kept, so
+    /// `npm search` through NORA returns what the upstream finds; a request without a query is
+    /// sent without one.
+    #[tokio::test]
+    async fn a_search_reaches_the_upstream_with_its_query() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/v1/search"))
+            .and(query_param("text", "@types/node"))
+            .and(query_param("size", "20"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"objects": [{"package": {"name": "@types/node"}}], "total": 1}),
+            ))
+            .mount(&server)
+            .await;
+        // registry.npmjs.org without `text`: 400 'text' query parameter is required
+        Mock::given(method("GET"))
+            .and(path("/-/v1/search"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let ctx = context(&server, 3600);
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/-/v1/search?text=%40types%2Fnode&size=20",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body_bytes(resp).await).contains("@types/node"));
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked[0].url.query(), Some("text=%40types%2Fnode&size=20"));
+        let resp = send(&ctx.app, Method::GET, "/npm/-/v1/search", "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked[1].url.query(), None);
+    }
+
+    /// #1148, ADR-8: a search that names an internal package or a scope owned by a private
+    /// upstream is refused with the reason and never sent to the upstream, as an audit that
+    /// carries such names is; any other search is sent.
+    #[tokio::test]
+    async fn a_search_naming_a_private_package_is_refused_and_not_sent() {
+        use crate::config::NpmConfig;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"objects": []})),
+            )
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            let npm: NpmConfig = toml::from_str(&format!(
+                r#"proxies = ["{uri}", {{ url = "{uri}/private", scopes = ["@vendor"] }}]"#
+            ))
+            .unwrap();
+            cfg.npm.proxies = npm.proxies;
+            cfg.curation.mode = crate::config::CurationMode::Enforce;
+            cfg.curation.internal_namespaces =
+                vec!["@internal/*".to_string(), "corp-*".to_string()];
+        });
+        // (query, refused)
+        let rows: [(&str, bool); 11] = [
+            ("text=%40internal%2Fsecret", true),
+            ("text=react+%40internal%2Fsecret", true),
+            ("text=corp-billing", true),
+            ("text=scope%3Ainternal", true),
+            ("text=%40vendor%2Ftool", true),
+            ("text=scope%3Avendor+cli", true),
+            ("text=%40vendor", true),
+            ("text=lodash&size=20", false),
+            ("text=corporate", false),
+            ("text=keywords%3Acorp-billing", true),
+            // cannot be decoded, so cannot be checked
+            ("text=%FF", true),
+        ];
+        for (query, refused) in rows {
+            let before = server.received_requests().await.unwrap().len();
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                &format!("/npm/-/v1/search?{query}"),
+                "",
+            )
+            .await;
+            let status = resp.status();
+            let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+            let sent = server.received_requests().await.unwrap().len() - before;
+            if refused {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+                assert!(body.contains("\"error\""), "{query}: {body}");
+                assert_eq!(sent, 0, "{query} reached the upstream");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{query}");
+                assert_eq!(sent, 1, "{query}");
+            }
+        }
+    }
+
     /// A published version whose document cannot be read is neither dropped from the packument
     /// nor rebuilt at every read: the packument is 503 until it is repaired, and no upstream is
     /// asked in its place.
@@ -8053,6 +10597,58 @@ mod published_and_upstream_keys {
         assert_eq!(asked(&server, "corp-lib").await, 0);
     }
 
+    /// A published package's packument is the abbreviated form when asked for it, rebuilt from
+    /// its keys or as stored; its version manifest is the full document (#957, #1225).
+    #[tokio::test]
+    async fn a_published_packument_is_abbreviated_and_its_manifest_is_not() {
+        use axum::http::header;
+        let server = upstream("corp-lib", &["9.9.9"]).await;
+        let ctx = context(&server, 3600);
+        publish(&ctx, "corp-lib", "1.0.0").await;
+        // Gone: the next read rebuilds it from the published keys, then serves what it stored.
+        let _ = ctx.state.storage.delete("npm/corp-lib/metadata.json").await;
+        let install_v1 = || vec![("accept", "application/vnd.npm.install-v1+json")];
+        for read in ["rebuilt", "stored"] {
+            let resp = crate::test_helpers::send_with_headers(
+                &ctx.app,
+                Method::GET,
+                "/npm/corp-lib",
+                install_v1(),
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{read}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/vnd.npm.install-v1+json"),
+                "{read}"
+            );
+        }
+        let resp = crate::test_helpers::send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/npm/corp-lib/1.0.0",
+            install_v1(),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let manifest: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(manifest["version"], "1.0.0", "{manifest}");
+        insta::assert_json_snapshot!(
+            "npm_install_v1_published_version_manifest",
+            serde_json::json!({ "content_type": content_type, "body": manifest })
+        );
+        assert_eq!(asked(&server, "corp-lib").await, 0);
+    }
+
     #[tokio::test]
     async fn an_unpublished_package_is_cached_under_the_upstream_key_only() {
         let server = upstream("left-pad", &["1.3.0"]).await;
@@ -8111,21 +10707,6 @@ mod published_and_upstream_keys {
                 .unwrap(),
             legacy
         );
-    }
-
-    #[tokio::test]
-    async fn a_failed_versions_listing_serves_the_upstream_without_caching() {
-        let server = upstream("left-pad", &["1.3.0"]).await;
-        let storage = faulty(true, false);
-        let uri = server.uri();
-        let ctx =
-            crate::test_helpers::create_test_context_with_storage_and_config(storage, move |cfg| {
-                cfg.npm.proxy = Some(uri);
-            });
-        assert_eq!(versions(&ctx, "/npm/left-pad").await, ["1.3.0"]);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let written = ctx.state.storage.list("npm/").await.unwrap();
-        assert!(written.is_empty(), "nothing cached on a guess: {written:?}");
     }
 
     /// A publish over an upstream copy an older release cached at the published key: its
@@ -8289,8 +10870,8 @@ mod published_and_upstream_keys {
     }
 
     /// The published packument key is named in one function, and only publish, the rebuild,
-    /// the published-packument answer, the readers that pick a key, and retention's lock call
-    /// it; the legacy key is named in one function, called only where a cache is read and
+    /// the published-packument answer, the readers that pick a key, and the package's lock
+    /// (retention's, and every proxy cache write's since #1295, as a lock name only) call it; the legacy key is named in one function, called only where a cache is read and
     /// where a non-package path is proxied. A new path that writes a published packument has
     /// to name one of them, here.
     #[test]
@@ -8336,6 +10917,7 @@ mod published_and_upstream_keys {
         assert_eq!(
             published_callers.into_iter().collect::<Vec<_>>(),
             [
+                "document_lock",
                 "handle_publish",
                 "packument_key_for_reading",
                 "published_packument_response",
@@ -8351,8 +10933,6498 @@ mod published_and_upstream_keys {
                 "ensure_npm_metadata_cached",
                 "handle_request",
                 "packument_key_for_reading",
+                "trusted_copy",
                 "upstream_metadata",
             ]
         );
+    }
+}
+
+/// Without trusted upstream dates the quarantine counts from NORA's own first fetch of an
+/// artifact's bytes: metadata cached a month ago says when NORA last wrote it, not when it first
+/// fetched this file, and its age would let a file first fetched now pass as mature. With trusted
+/// dates the release date seeds it (#750), so an old release is not held as new to this mirror.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod quarantine_first_seen {
+    use crate::test_helpers::{
+        create_test_context_with_config, put_written_days_ago, quarantine_7d, send, TestContext,
+    };
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn serve(up: &MockServer, at: &str, body: Vec<u8>) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(up)
+            .await;
+    }
+
+    async fn status(ctx: &TestContext, uri: &str) -> StatusCode {
+        send(&ctx.app, Method::GET, uri, "").await.status()
+    }
+
+    const DOWNLOAD: &str = "/npm/oldpkg/-/oldpkg-1.0.0.tgz";
+
+    fn packument(up: &MockServer) -> Vec<u8> {
+        serde_json::json!({
+            "name": "oldpkg",
+            "versions": {"1.0.0": {"name": "oldpkg", "version": "1.0.0",
+                "dist": {"tarball": format!("{}/oldpkg/-/oldpkg-1.0.0.tgz", up.uri())}}},
+            "time": {"1.0.0": "2019-01-01T00:00:00.000Z"}
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    async fn upstream() -> MockServer {
+        let up = MockServer::start().await;
+        serve(&up, "/oldpkg", packument(&up)).await;
+        serve(&up, "/oldpkg/-/oldpkg-1.0.0.tgz", b"TGZ".to_vec()).await;
+        up
+    }
+
+    fn context(up: &MockServer, trust: bool) -> TestContext {
+        let uri = up.uri();
+        create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.server.trust_upstream_dates = trust;
+            quarantine_7d(cfg);
+        })
+    }
+
+    #[tokio::test]
+    async fn without_trusted_dates_a_cached_packument_does_not_date_the_quarantine() {
+        let up = upstream().await;
+        let ctx = context(&up, false);
+        let body = packument(&up);
+        put_written_days_ago(&ctx, "npm/oldpkg/upstream/packument.json", &body, 30).await;
+        assert_eq!(status(&ctx, DOWNLOAD).await, StatusCode::FORBIDDEN);
+    }
+
+    /// A tarball cached before the quarantine recorded it is counted from now on the cache path.
+    #[tokio::test]
+    async fn a_file_cached_before_the_quarantine_saw_it_counts_from_now() {
+        let up = upstream().await;
+        let ctx = context(&up, false);
+        let body = packument(&up);
+        put_written_days_ago(&ctx, "npm/oldpkg/upstream/packument.json", &body, 30).await;
+        put_written_days_ago(&ctx, "npm/oldpkg/tarballs/oldpkg-1.0.0.tgz", b"TGZ", 30).await;
+        assert_eq!(status(&ctx, DOWNLOAD).await, StatusCode::FORBIDDEN);
+        assert!(!crate::test_helpers::upstream_paths(&up)
+            .await
+            .iter()
+            .any(|p| p.ends_with(".tgz")));
+    }
+
+    /// #1064: a 304 no longer writes the body, so the body's write time stops moving at each
+    /// confirmation. Curation dates a version the ledger does not list by the copy's time, which a
+    /// 304 used to move to the confirmation: after a 304 the date stays at the confirmation, not
+    /// at the body's month-old write.
+    #[tokio::test]
+    async fn a_304_confirmation_keeps_the_fallback_date_at_the_confirmation() {
+        use crate::registry::{write_validators, Validators};
+        use std::time::{Duration, SystemTime};
+        use wiremock::matchers::header_exists;
+
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header_exists("if-none-match"))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&up)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(up.uri());
+            cfg.npm.metadata_ttl = 0;
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+        });
+        let key = "npm/oldpkg/upstream/packument.json";
+        put_written_days_ago(&ctx, key, &packument(&up), 30).await;
+        write_validators(
+            &ctx.state.storage,
+            key,
+            &Validators {
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+                checked: None,
+            },
+        )
+        .await;
+
+        assert_eq!(status(&ctx, "/npm/oldpkg").await, StatusCode::OK);
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+        let date = super::extract_npm_publish_date(&ctx.state.storage, key, "1.0.0", false)
+            .await
+            .unwrap();
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            now - date < 3600,
+            "a release the ledger lacks is dated {} s back after a 304, not at the confirmation",
+            now - date
+        );
+    }
+
+    /// #1064: the first-seen ledger of a cache that predates it starts its versions at the copy's
+    /// time, which a 304 keeps current. A copy a 304 confirmed a day ago starts them a day ago, not
+    /// at its month-old write.
+    #[tokio::test]
+    async fn a_ledger_seeded_from_a_confirmed_copy_starts_at_the_confirmation() {
+        use crate::registry::{write_validators, Validators};
+        use std::time::{Duration, SystemTime};
+        use wiremock::matchers::header_exists;
+
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header_exists("if-none-match"))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&up)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(up.uri());
+            cfg.npm.metadata_ttl = 0;
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+            cfg.server.trust_upstream_dates = false;
+            quarantine_7d(cfg);
+        });
+        let key = "npm/oldpkg/upstream/packument.json";
+        put_written_days_ago(&ctx, key, &packument(&up), 30).await;
+        let day_ago = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 86_400;
+        write_validators(
+            &ctx.state.storage,
+            key,
+            &Validators {
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+                checked: Some(day_ago),
+            },
+        )
+        .await;
+
+        assert_eq!(status(&ctx, "/npm/oldpkg").await, StatusCode::OK);
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+        let ledger = ctx
+            .state
+            .storage
+            .get(&super::first_seen_key(key))
+            .await
+            .unwrap();
+        let seeded: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+        let seeded = seeded["1.0.0"].as_u64().unwrap();
+        assert!(
+            seeded.abs_diff(day_ago) < 3600,
+            "seeded {} s after the confirmation, not at it",
+            seeded as i64 - day_ago as i64
+        );
+    }
+
+    #[tokio::test]
+    async fn with_trusted_dates_an_old_release_matures_in_the_quarantine() {
+        let up = upstream().await;
+        let ctx = context(&up, true);
+        assert_eq!(status(&ctx, DOWNLOAD).await, StatusCode::OK);
+    }
+}
+
+/// A publish stores the tarballs of the versions it publishes, and nothing else. An
+/// attachment named for another version — one already published included — or for a key beside
+/// a tarball would replace bytes clients already installed, and the pin NORA checks them against.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod publish_attachments {
+    use crate::test_helpers::{create_test_context, send, TestContext};
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+    use base64::Engine;
+    use sha2::Digest;
+    use std::collections::BTreeMap;
+
+    /// PUT a publish of `name` carrying `versions` and `attachments` (file name, bytes).
+    async fn publish(
+        ctx: &TestContext,
+        name: &str,
+        versions: &[&str],
+        attachments: &[(&str, &[u8])],
+    ) -> StatusCode {
+        let versions: serde_json::Map<String, serde_json::Value> = versions
+            .iter()
+            .map(|v| {
+                (
+                    v.to_string(),
+                    serde_json::json!({ "name": name, "version": v, "dist": {} }),
+                )
+            })
+            .collect();
+        let attachments: serde_json::Map<String, serde_json::Value> = attachments
+            .iter()
+            .map(|(file, data)| {
+                (
+                    file.to_string(),
+                    serde_json::json!({
+                        "data": base64::engine::general_purpose::STANDARD.encode(data)
+                    }),
+                )
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "name": name,
+            "versions": versions,
+            "_attachments": attachments,
+        });
+        send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/npm/{name}"),
+            Body::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await
+        .status()
+    }
+
+    /// Every object stored for `name`, and its bytes.
+    async fn stored(ctx: &TestContext, name: &str) -> BTreeMap<String, Vec<u8>> {
+        let mut objects = BTreeMap::new();
+        for key in ctx
+            .state
+            .storage
+            .list(&format!("npm/{name}/"))
+            .await
+            .unwrap()
+        {
+            let data = ctx.state.storage.get(&key).await.unwrap();
+            objects.insert(key, data.to_vec());
+        }
+        objects
+    }
+
+    #[tokio::test]
+    async fn a_publish_cannot_replace_a_published_tarball_or_its_pin() {
+        let ctx = create_test_context();
+        assert_eq!(
+            publish(&ctx, "foo", &["1.0.0"], &[("foo-1.0.0.tgz", b"good")]).await,
+            StatusCode::CREATED
+        );
+        let before = stored(&ctx, "foo").await;
+        assert_eq!(before["npm/foo/tarballs/foo-1.0.0.tgz"], b"good");
+        let evil_pin = hex::encode(sha2::Sha256::digest(b"evil"));
+        let refused: [&[(&str, &[u8])]; 6] = [
+            // The tarball of a version already published, beside the one being published.
+            &[("foo-1.0.1.tgz", b"next"), ("foo-1.0.0.tgz", b"evil")],
+            // The pin beside a published tarball.
+            &[
+                ("foo-1.0.1.tgz", b"next"),
+                ("foo-1.0.0.tgz.sha256", evil_pin.as_bytes()),
+            ],
+            // Another package's tarball.
+            &[("foo-1.0.1.tgz", b"next"), ("bar-1.0.1.tgz", b"bar")],
+            // A key beside the tarball being published.
+            &[("foo-1.0.1.tgz", b"next"), ("foo-1.0.1.tgz.sha256", b"pin")],
+            // Only a published version's tarball.
+            &[("foo-1.0.0.tgz", b"evil")],
+            // A version's tarball under another name.
+            &[("foo-1.0.1.tar.gz", b"next")],
+        ];
+        for attachments in refused {
+            let names: Vec<&str> = attachments.iter().map(|(file, _)| *file).collect();
+            assert_eq!(
+                publish(&ctx, "foo", &["1.0.1"], attachments).await,
+                StatusCode::BAD_REQUEST,
+                "{names:?}"
+            );
+            assert_eq!(
+                stored(&ctx, "foo").await,
+                before,
+                "a refused publish stored something: {names:?}"
+            );
+        }
+        // An attachment that does not decode refuses the publish before its other tarballs are
+        // stored.
+        let payload = serde_json::json!({
+            "name": "foo",
+            "versions": {
+                "1.0.1": { "name": "foo", "version": "1.0.1", "dist": {} },
+                "1.0.2": { "name": "foo", "version": "1.0.2", "dist": {} },
+            },
+            "_attachments": {
+                "foo-1.0.1.tgz": { "data": base64::engine::general_purpose::STANDARD.encode(b"next") },
+                "foo-1.0.2.tgz": { "data": "not base64!" },
+            },
+        });
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            "/npm/foo",
+            Body::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(stored(&ctx, "foo").await, before);
+        // The tarball of the version it publishes is all a publish needs.
+        assert_eq!(
+            publish(&ctx, "foo", &["1.0.1"], &[("foo-1.0.1.tgz", b"next")]).await,
+            StatusCode::CREATED
+        );
+        let after = stored(&ctx, "foo").await;
+        assert_eq!(after["npm/foo/tarballs/foo-1.0.0.tgz"], b"good");
+        assert_eq!(after["npm/foo/tarballs/foo-1.0.1.tgz"], b"next");
+    }
+
+    /// Which attachments a publish stores, each case with its bytes and without them: only the
+    /// tarball (`<name>-<version>.tgz`, the name with its scope or without it) of a version the
+    /// payload publishes. Anything else refuses the whole publish, whether or not it carries
+    /// bytes, and beside a tarball that would be stored.
+    #[test]
+    fn an_attachment_is_stored_only_as_a_tarball_of_this_publish() {
+        use super::publish_tarballs;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"bytes");
+        let cases: [(&str, &str, Option<&str>); 24] = [
+            (
+                "foo",
+                "foo-1.0.1.tgz",
+                Some("npm/foo/tarballs/foo-1.0.1.tgz"),
+            ),
+            (
+                "@s/pkg",
+                "@s/pkg-1.0.1.tgz",
+                Some("npm/@s/pkg/tarballs/pkg-1.0.1.tgz"),
+            ),
+            (
+                "@s/pkg",
+                "pkg-1.0.1.tgz",
+                Some("npm/@s/pkg/tarballs/pkg-1.0.1.tgz"),
+            ),
+            // Another version's tarball, or a key beside a tarball.
+            ("foo", "foo-1.0.0.tgz", None),
+            ("foo", "foo-1.0.1.tgz.sha256", None),
+            ("foo", "foo-1.0.0.tgz.sha256", None),
+            ("foo", "foo-1.0.1.tar.gz", None),
+            // Another package's tarball, under any scope or path.
+            ("foo", "bar-1.0.1.tgz", None),
+            ("foo", "@s/foo-1.0.1.tgz", None),
+            ("foo", "x/foo-1.0.1.tgz", None),
+            ("foo", "../foo-1.0.1.tgz", None),
+            ("foo", "FOO-1.0.1.tgz", None),
+            ("foo", "", None),
+            ("@s/pkg", "@other/pkg-1.0.1.tgz", None),
+            ("@s/pkg", "x/pkg-1.0.1.tgz", None),
+            ("@s/pkg", "s/pkg-1.0.1.tgz", None),
+            ("@s/pkg", "@s/x/pkg-1.0.1.tgz", None),
+            ("@s/pkg", "@s/@s/pkg-1.0.1.tgz", None),
+            ("@s/pkg", "@s/../pkg-1.0.1.tgz", None),
+            ("@s/pkg", "@spkg-1.0.1.tgz", None),
+            ("@s/pkg", "@s-pkg-1.0.1.tgz", None),
+            ("@s/pkg", "@s/pkg-1.0.0.tgz", None),
+            ("@s/pkg", "@s/pkg-1.0.1.tgz.sha256", None),
+            ("@s/pkg", "other-1.0.1.tgz", None),
+        ];
+        let versions: serde_json::Map<String, serde_json::Value> =
+            [("1.0.1".to_string(), serde_json::json!({}))]
+                .into_iter()
+                .collect();
+        let attachments = |entries: &[(&str, serde_json::Value)]| {
+            entries
+                .iter()
+                .map(|(file, attachment)| (file.to_string(), attachment.clone()))
+                .collect::<serde_json::Map<String, serde_json::Value>>()
+        };
+        let with_data = serde_json::json!({ "data": encoded });
+        let without_data = serde_json::json!({ "length": 5 });
+        for (package, file, stored_as) in cases {
+            let own = format!("{}-1.0.1.tgz", package.rsplit('/').next().unwrap());
+            for attachment in [&with_data, &without_data] {
+                let alone = publish_tarballs(
+                    package,
+                    &attachments(&[(file, attachment.clone())]),
+                    &versions,
+                );
+                let beside_own = publish_tarballs(
+                    package,
+                    &attachments(&[(&own, with_data.clone()), (file, attachment.clone())]),
+                    &versions,
+                );
+                let has_data = attachment.get("data").is_some();
+                match stored_as {
+                    Some(key) => {
+                        let expected: Vec<(String, Vec<u8>)> = if has_data {
+                            vec![(key.to_string(), b"bytes".to_vec())]
+                        } else {
+                            Vec::new()
+                        };
+                        assert_eq!(alone.unwrap(), expected, "{package}: {file:?}");
+                        assert!(beside_own.is_ok(), "{package}: {file:?} beside its own");
+                    }
+                    None => {
+                        assert!(alone.is_err(), "{package}: {file:?}, data: {has_data}");
+                        assert!(
+                            beside_own.is_err(),
+                            "{package}: {file:?} beside its own, data: {has_data}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Through the endpoint: a scoped publish carrying another scope's tarball, or a refused
+    /// attachment without bytes, is refused and stores nothing.
+    #[tokio::test]
+    async fn a_publish_with_a_foreign_attachment_stores_nothing() {
+        let ctx = create_test_context();
+        for file in [
+            "@other/pkg-1.0.0.tgz",
+            "x/pkg-1.0.0.tgz",
+            "@s/x/pkg-1.0.0.tgz",
+        ] {
+            assert_eq!(
+                publish(&ctx, "@s/pkg", &["1.0.0"], &[(file, b"evil")]).await,
+                StatusCode::BAD_REQUEST,
+                "{file}"
+            );
+            assert!(stored(&ctx, "@s/pkg").await.is_empty(), "{file} stored");
+        }
+        let payload = serde_json::json!({
+            "name": "foo",
+            "versions": { "1.0.1": { "name": "foo", "version": "1.0.1", "dist": {} } },
+            "_attachments": {
+                "foo-1.0.1.tgz": { "data": base64::engine::general_purpose::STANDARD.encode(b"next") },
+                "foo-1.0.0.tgz.sha256": { "length": 64 },
+            },
+        });
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            "/npm/foo",
+            Body::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(stored(&ctx, "foo").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_scoped_publish_carries_its_own_tarball_only() {
+        let ctx = create_test_context();
+        assert_eq!(
+            publish(&ctx, "@s/pkg", &["1.0.0"], &[("@s/pkg-1.0.0.tgz", b"good")]).await,
+            StatusCode::CREATED
+        );
+        let before = stored(&ctx, "@s/pkg").await;
+        assert_eq!(
+            publish(
+                &ctx,
+                "@s/pkg",
+                &["1.0.1"],
+                &[("@s/pkg-1.0.1.tgz", b"next"), ("@s/pkg-1.0.0.tgz", b"evil")]
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(stored(&ctx, "@s/pkg").await, before);
+        // The attachment may name the package with its scope or without it.
+        assert_eq!(
+            publish(&ctx, "@s/pkg", &["1.0.1"], &[("pkg-1.0.1.tgz", b"next")]).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            stored(&ctx, "@s/pkg").await["npm/@s/pkg/tarballs/pkg-1.0.1.tgz"],
+            b"next"
+        );
+    }
+}
+
+/// A package published here is NORA's: its name is never an upstream's to answer for. A
+/// tarball of it that NORA does not store is no version of it — the upstream is not asked, so a
+/// squatter's bytes are neither served nor stored beside the published ones — and a bulk audit
+/// does not hand its name to the upstream.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod published_names_stay_local {
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_config, create_test_context_with_storage_and_config,
+        outage_storage, send, send_with_headers, TestContext,
+    };
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+    use base64::Engine;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const BULK: &str = "/npm/-/npm/v1/security/advisories/bulk";
+
+    async fn recording_upstream() -> MockServer {
+        let upstream = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
+    async fn publish(ctx: &TestContext, name: &str, version: &str) {
+        let short = name.rsplit('/').next().unwrap();
+        let payload = serde_json::json!({
+            "name": name,
+            "versions": { version: { "name": name, "version": version, "dist": {} } },
+            "_attachments": { format!("{short}-{version}.tgz"): {
+                "data": base64::engine::general_purpose::STANDARD.encode(b"published"),
+            } },
+        });
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/npm/{name}"),
+            Body::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    async fn asked(upstream: &MockServer) -> Vec<String> {
+        upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    /// A published package's tag or package fields the store cannot read are not left out: the
+    /// packument rebuilt without a stored one and the tags answer 503 (500 for a copy that fails
+    /// its integrity check) rather than a document without them — a `latest` derived from the
+    /// versions names another version than the one tagged — and a publish stores no packument
+    /// without them, so the tag is there once the store reads again.
+    #[tokio::test]
+    async fn a_published_tag_that_cannot_be_read_is_unavailable_not_left_out() {
+        use crate::test_helpers::ReadFault;
+        async fn latest(ctx: &TestContext) -> (StatusCode, serde_json::Value) {
+            let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+            let status = resp.status();
+            let doc: serde_json::Value =
+                serde_json::from_slice(&body_bytes(resp).await).unwrap_or_default();
+            (status, doc["dist-tags"]["latest"].clone())
+        }
+        let mut wrong = Vec::new();
+        for (fault, expected) in [
+            (ReadFault::Network, StatusCode::SERVICE_UNAVAILABLE),
+            (ReadFault::Tampered, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            for unreadable in ["npm/pkg/dist-tags/latest", "npm/pkg/pkg.json"] {
+                let upstream = recording_upstream().await;
+                let uri = upstream.uri();
+                let (storage, outage) = outage_storage();
+                let ctx = create_test_context_with_storage_and_config(storage, move |c| {
+                    c.npm.proxy = Some(uri);
+                });
+                publish(&ctx, "pkg", "1.0.0").await;
+                publish(&ctx, "pkg", "1.0.1").await;
+                // The older version is the one tagged.
+                ctx.state
+                    .storage
+                    .put("npm/pkg/dist-tags/latest", b"1.0.0")
+                    .await
+                    .unwrap();
+                ctx.state
+                    .storage
+                    .delete("npm/pkg/metadata.json")
+                    .await
+                    .unwrap();
+                let (status, tagged) = latest(&ctx).await;
+                if (status, tagged.as_str()) != (StatusCode::OK, Some("1.0.0")) {
+                    wrong.push(format!("with the store up: {status} latest {tagged}"));
+                }
+                ctx.state
+                    .storage
+                    .delete("npm/pkg/metadata.json")
+                    .await
+                    .unwrap();
+                outage.fault_reads_of(unreadable, fault);
+                for path in ["/npm/pkg", "/npm/-/package/pkg/dist-tags"] {
+                    let status = send(&ctx.app, Method::GET, path, "").await.status();
+                    if status != expected {
+                        wrong.push(format!("{path}, {unreadable} {fault:?} -> {status}"));
+                    }
+                }
+                // A publish while the tag cannot be read.
+                let payload = serde_json::json!({
+                    "name": "pkg",
+                    "versions": { "1.0.2": { "name": "pkg", "version": "1.0.2", "dist": {} } },
+                    "_attachments": { "pkg-1.0.2.tgz": {
+                        "data": base64::engine::general_purpose::STANDARD.encode(b"published"),
+                    } },
+                });
+                let published = send(
+                    &ctx.app,
+                    Method::PUT,
+                    "/npm/pkg",
+                    Body::from(serde_json::to_vec(&payload).unwrap()),
+                )
+                .await
+                .status();
+                outage.end();
+                let (status, tagged) = latest(&ctx).await;
+                if (status, tagged.as_str()) != (StatusCode::OK, Some("1.0.0")) {
+                    wrong.push(format!(
+                        "after a publish ({published}) with {unreadable} {fault:?}: {status} latest {tagged}"
+                    ));
+                }
+                let asked = asked(&upstream).await;
+                if !asked.is_empty() {
+                    wrong.push(format!("upstream asked, {unreadable} {fault:?}: {asked:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A listing of a published package's tags that fails is not taken for no tags: the
+    /// packument rebuilt without a stored one answers 503 rather than a `latest` derived from
+    /// the versions.
+    #[tokio::test]
+    async fn a_published_package_whose_tags_cannot_be_listed_is_unavailable() {
+        let (storage, outage) = outage_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, |_| {});
+        publish(&ctx, "pkg", "1.0.0").await;
+        publish(&ctx, "pkg", "1.0.1").await;
+        ctx.state
+            .storage
+            .put("npm/pkg/dist-tags/latest", b"1.0.0")
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .delete("npm/pkg/metadata.json")
+            .await
+            .unwrap();
+        outage.fail_listings_of("npm/pkg/dist-tags/");
+        for path in ["/npm/pkg", "/npm/-/package/pkg/dist-tags"] {
+            let status = send(&ctx.app, Method::GET, path, "").await.status();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
+        outage.end();
+        let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+        let doc: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(doc["dist-tags"]["latest"], "1.0.0");
+    }
+
+    /// A published version whose document the store cannot read is unavailable, not absent and
+    /// not left out: its manifest (by version or by tag), the packument rebuilt without a stored
+    /// one and the tags answer 503 for a store that cannot be asked and 500 for a copy that fails
+    /// its integrity check — never 404 or a document without the version — and the upstream is
+    /// not asked. Another version still reads.
+    #[tokio::test]
+    async fn a_published_version_whose_document_cannot_be_read_is_unavailable_not_absent() {
+        use crate::test_helpers::ReadFault;
+        let mut wrong = Vec::new();
+        for (fault, expected) in [
+            (ReadFault::Network, StatusCode::SERVICE_UNAVAILABLE),
+            (ReadFault::Tampered, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            for (unreadable, paths) in [
+                (
+                    "npm/pkg/versions/1.0.0.json",
+                    &["/npm/pkg/1.0.0", "/npm/pkg", "/npm/-/package/pkg/dist-tags"][..],
+                ),
+                ("npm/pkg/dist-tags/latest", &["/npm/pkg/latest"][..]),
+            ] {
+                let upstream = recording_upstream().await;
+                let uri = upstream.uri();
+                let (storage, outage) = outage_storage();
+                let ctx = create_test_context_with_storage_and_config(storage, move |c| {
+                    c.npm.proxy = Some(uri);
+                });
+                publish(&ctx, "pkg", "1.0.0").await;
+                publish(&ctx, "pkg", "1.0.1").await;
+                // The tag a client's publish sets.
+                ctx.state
+                    .storage
+                    .put("npm/pkg/dist-tags/latest", b"1.0.1")
+                    .await
+                    .unwrap();
+                // No stored packument: it is rebuilt from the published keys.
+                ctx.state
+                    .storage
+                    .delete("npm/pkg/metadata.json")
+                    .await
+                    .unwrap();
+                for path in paths {
+                    let status = send(&ctx.app, Method::GET, path, "").await.status();
+                    if status != StatusCode::OK {
+                        wrong.push(format!("{path} with the store up -> {status}"));
+                    }
+                }
+                // Rebuilt and stored again where the reads above read the packument.
+                let _ = ctx.state.storage.delete("npm/pkg/metadata.json").await;
+                outage.fault_reads_of(unreadable, fault);
+                for path in paths {
+                    let status = send(&ctx.app, Method::GET, path, "").await.status();
+                    if status != expected {
+                        wrong.push(format!("{path}, {unreadable} {fault:?} -> {status}"));
+                    }
+                }
+                let other = send(&ctx.app, Method::GET, "/npm/pkg/1.0.1", "").await;
+                if other.status() != StatusCode::OK {
+                    wrong.push(format!(
+                        "/npm/pkg/1.0.1, {unreadable} {fault:?} -> {}",
+                        other.status()
+                    ));
+                }
+                let asked = asked(&upstream).await;
+                if !asked.is_empty() {
+                    wrong.push(format!("upstream asked, {unreadable} {fault:?}: {asked:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_tarball_a_published_package_does_not_store_is_not_fetched() {
+        let upstream = recording_upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| cfg.npm.proxy = Some(uri));
+        publish(&ctx, "corp-lib", "1.0.0").await;
+        publish(&ctx, "@corp/lib", "1.0.0").await;
+
+        for path in [
+            "/npm/corp-lib/-/corp-lib-9.9.9.tgz",
+            "/npm/@corp/lib/-/lib-9.9.9.tgz",
+            "/npm/download/@corp/lib/9.9.9/0123abcd",
+        ] {
+            let resp = send(&ctx.app, Method::GET, path, "").await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(asked(&upstream).await, Vec::<String>::new());
+        let tarballs = ctx
+            .state
+            .storage
+            .list("npm/corp-lib/tarballs/")
+            .await
+            .unwrap();
+        assert!(
+            tarballs.iter().all(|key| !key.contains("9.9.9")),
+            "{tarballs:?}"
+        );
+
+        // Controls: the published version is served from its own bytes, and a package that is
+        // not published is still fetched from the upstream.
+        let own = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/corp-lib/-/corp-lib-1.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(own.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(own).await[..], b"published");
+        super::mount_listing(&upstream, "other", &[("1.0.0", "other/-/other-1.0.0.tgz")]).await;
+        let other = send(&ctx.app, Method::GET, "/npm/other/-/other-1.0.0.tgz", "").await;
+        assert_eq!(other.status(), StatusCode::OK);
+        assert!(asked(&upstream)
+            .await
+            .contains(&"/other/-/other-1.0.0.tgz".to_string()));
+    }
+
+    /// The JSON object the upstream received as the bulk audit body.
+    async fn forwarded(upstream: &MockServer) -> serde_json::Value {
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "one audit forwarded");
+        serde_json::from_slice(&requests[0].body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_bulk_audit_does_not_name_a_published_package_to_the_upstream() {
+        let body = serde_json::json!({
+            "corp-lib": ["1.0.0"],
+            "@corp/lib": ["1.0.0"],
+            "plain-pkg": ["1.0.0"],
+        });
+        let gzipped = {
+            use std::io::Write;
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(body.to_string().as_bytes()).unwrap();
+            gz.finish().unwrap()
+        };
+        // Without a namespace filter, and with one that does not cover the published names.
+        for filter in [vec![], vec!["@internal/*".to_string()]] {
+            for gzip in [false, true] {
+                let upstream = recording_upstream().await;
+                let uri = upstream.uri();
+                let namespaces = filter.clone();
+                let ctx = create_test_context_with_config(move |cfg| {
+                    cfg.npm.proxy = Some(uri);
+                    cfg.curation.internal_namespaces = namespaces;
+                });
+                publish(&ctx, "corp-lib", "1.0.0").await;
+                publish(&ctx, "@corp/lib", "1.0.0").await;
+                let resp = if gzip {
+                    send_with_headers(
+                        &ctx.app,
+                        Method::POST,
+                        BULK,
+                        vec![("content-encoding", "gzip")],
+                        gzipped.clone(),
+                    )
+                    .await
+                } else {
+                    send(&ctx.app, Method::POST, BULK, body.to_string()).await
+                };
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "filter {filter:?} gzip {gzip}"
+                );
+                assert_eq!(
+                    forwarded(&upstream).await,
+                    serde_json::json!({ "plain-pkg": ["1.0.0"] }),
+                    "filter {filter:?} gzip {gzip}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bulk_audit_naming_no_published_package_is_forwarded_as_sent() {
+        let upstream = recording_upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| cfg.npm.proxy = Some(uri));
+        publish(&ctx, "corp-lib", "1.0.0").await;
+        let sent = r#"{"plain-pkg":["1.0.0"],"lodash":["4.17.0"]}"#;
+        let resp = send(&ctx.app, Method::POST, BULK, sent).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(&requests[0].body[..], sent.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_audit_is_refused_while_the_store_cannot_tell_what_is_published() {
+        let upstream = recording_upstream().await;
+        let uri = upstream.uri();
+        let (storage, outage) = outage_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, move |cfg| {
+            cfg.npm.proxy = Some(uri)
+        });
+        publish(&ctx, "corp-lib", "1.0.0").await;
+        outage.begin();
+        let resp = send(
+            &ctx.app,
+            Method::POST,
+            BULK,
+            r#"{"corp-lib":["1.0.0"],"plain-pkg":["1.0.0"]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(asked(&upstream).await, Vec::<String>::new());
+    }
+}
+
+/// A packument from an upstream may name its tarballs under the other scheme of the upstream's
+/// own host (an https registry behind a TLS terminator writes `http://` links). Those links are the
+/// upstream's too: left as they are, the client fetches the tarball past NORA.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod rewrite_both_schemes {
+    use super::{replace_upstream_bytes, rewrite_tarball_urls};
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn packument(links: &[(&str, &str)]) -> Vec<u8> {
+        let versions: serde_json::Map<String, serde_json::Value> = links
+            .iter()
+            .map(|(version, link)| {
+                (
+                    version.to_string(),
+                    serde_json::json!({ "version": version, "dist": { "tarball": link } }),
+                )
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "name": "pkg", "versions": versions })).unwrap()
+    }
+
+    fn tarballs(doc: &[u8]) -> Vec<String> {
+        let doc: serde_json::Value = serde_json::from_slice(doc).unwrap();
+        doc["versions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v["dist"]["tarball"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_link_under_either_scheme_of_the_upstream_host_is_rewritten() {
+        for (upstream, own, twin) in [
+            (
+                "https://registry.example.com",
+                "https://registry.example.com",
+                "http://registry.example.com",
+            ),
+            (
+                "http://registry.example.com",
+                "http://registry.example.com",
+                "https://registry.example.com",
+            ),
+            (
+                "https://registry.example.com/api/npm/repo/",
+                "https://registry.example.com/api/npm/repo",
+                "http://registry.example.com/api/npm/repo",
+            ),
+        ] {
+            let doc = packument(&[
+                ("1.0.0", &format!("{own}/pkg/-/pkg-1.0.0.tgz")),
+                ("1.0.1", &format!("{twin}/pkg/-/pkg-1.0.1.tgz")),
+                ("1.0.2", "http://other.example.com/pkg/-/pkg-1.0.2.tgz"),
+            ]);
+            let rewritten = rewrite_tarball_urls(&doc, "http://nora:5000", upstream).unwrap();
+            assert_eq!(
+                tarballs(&rewritten),
+                // Another host is not the upstream's to rewrite: its version is left out.
+                vec![
+                    "http://nora:5000/npm/pkg/-/pkg-1.0.0.tgz",
+                    "http://nora:5000/npm/pkg/-/pkg-1.0.1.tgz",
+                ],
+                "{upstream}"
+            );
+            // The byte-level rewrite, for a document that does not parse, does the same.
+            let raw = format!("not json {twin}/pkg/-/pkg-1.0.1.tgz {own}/pkg/-/pkg-1.0.0.tgz");
+            let rewritten = replace_upstream_bytes(
+                raw.as_bytes(),
+                upstream.trim_end_matches('/'),
+                "http://nora:5000/npm",
+            );
+            assert_eq!(
+                String::from_utf8(rewritten).unwrap(),
+                "not json http://nora:5000/npm/pkg/-/pkg-1.0.1.tgz http://nora:5000/npm/pkg/-/pkg-1.0.0.tgz",
+                "{upstream}"
+            );
+        }
+    }
+
+    /// A link is the upstream's only where the upstream URL ends: at a `/`, `?`, `#`, the end of
+    /// the JSON string, a `\` (a JSON escape such as `\/`), or the end of the text. A longer host,
+    /// a port, or credentials before another host name somewhere else, under either scheme: the
+    /// byte-level rewrite leaves them as they are, and the targeted one leaves out the version
+    /// whose tarball such a link is. A longer last path segment is still the upstream's origin:
+    /// the byte-level rewrite leaves it too, and the targeted one serves it on NORA when it is
+    /// under the upstream's own scheme.
+    #[test]
+    fn a_host_or_path_that_only_starts_like_the_upstream_is_not_rewritten() {
+        let nora = "http://nora:5000/npm";
+        for (upstream, links) in [
+            (
+                "https://registry.example.com",
+                [
+                    "https://registry.example.com.evil.org/pkg/-/pkg-1.0.0.tgz",
+                    "http://registry.example.com.evil.org/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.example.com:8443/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.example.com@evil.org/pkg/-/pkg-1.0.0.tgz",
+                    "http://registry.example.com-mirror.org/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.example.company/pkg/-/pkg-1.0.0.tgz",
+                ],
+            ),
+            (
+                "https://registry.example.com/api/npm/repo/",
+                [
+                    "https://registry.example.com/api/npm/repo-other/pkg/-/pkg-1.0.0.tgz",
+                    "http://registry.example.com/api/npm/repo2/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.example.com/api/npm/repo.evil/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.example.com/api/npm/repo:x/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.example.com/api/npm/repo%2Fx/pkg/-/pkg-1.0.0.tgz",
+                    "https://registry.example.com/api/npm/repository/pkg/-/pkg-1.0.0.tgz",
+                ],
+            ),
+        ] {
+            let trimmed = upstream.trim_end_matches('/');
+            let same_origin = upstream.contains("/api/");
+            for link in links {
+                let doc = packument(&[("1.0.0", link)]);
+                let rewritten = rewrite_tarball_urls(&doc, "http://nora:5000", upstream).unwrap();
+                let expected: &[&str] = if same_origin && link.starts_with("https://") {
+                    &["http://nora:5000/npm/pkg/-/pkg-1.0.0.tgz"]
+                } else {
+                    &[]
+                };
+                assert_eq!(tarballs(&rewritten), expected, "{upstream}: {link}");
+                let raw = format!("not json {link} {link}");
+                let rewritten = replace_upstream_bytes(raw.as_bytes(), trimmed, nora);
+                assert_eq!(String::from_utf8(rewritten).unwrap(), raw, "{upstream}");
+            }
+            // The upstream's own links, wherever its URL ends, under either scheme.
+            let twin = trimmed.replacen("https://", "http://", 1);
+            for own in [trimmed, twin.as_str()] {
+                for (text, expected) in [
+                    (
+                        format!("{own}/pkg/-/pkg-1.0.0.tgz"),
+                        format!("{nora}/pkg/-/pkg-1.0.0.tgz"),
+                    ),
+                    (format!("{own}?q=pkg"), format!("{nora}?q=pkg")),
+                    (format!("{own}#pkg"), format!("{nora}#pkg")),
+                    (format!("\"{own}\""), format!("\"{nora}\"")),
+                    (format!("\\\"{own}\\\""), format!("\\\"{nora}\\\"")),
+                    (own.to_string(), nora.to_string()),
+                ] {
+                    let rewritten = replace_upstream_bytes(text.as_bytes(), trimmed, nora);
+                    assert_eq!(
+                        String::from_utf8(rewritten).unwrap(),
+                        expected,
+                        "{upstream}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_served_packument_names_no_tarball_of_the_upstream_host_under_either_scheme() {
+        let upstream = MockServer::start().await;
+        let host = upstream.uri().replacen("http://", "", 1);
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(packument(&[
+                ("1.0.0", &format!("http://{host}/pkg/-/pkg-1.0.0.tgz")),
+                ("1.0.1", &format!("https://{host}/pkg/-/pkg-1.0.1.tgz")),
+            ])))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.server.public_url = Some("http://nora.example".to_string());
+        });
+        let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        assert_eq!(
+            tarballs(&body),
+            vec![
+                "http://nora.example/npm/pkg/-/pkg-1.0.0.tgz",
+                "http://nora.example/npm/pkg/-/pkg-1.0.1.tgz",
+            ]
+        );
+    }
+}
+
+/// A cached tarball whose `.sha256` sidecar the store cannot read is not served unchecked. NORA's
+/// own copy (an internal or published package, or any package without an upstream) has nowhere
+/// else to come from: unavailable (503), its bytes not sent. A proxied copy is fetched again and
+/// checked as on its first download; an upstream that fails then answers as on a cache miss.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod unreadable_sidecar {
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage_and_config, outage_storage, send, ReadFault,
+        StorageOutage, TestContext,
+    };
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+    use base64::Engine;
+    use sha2::Digest;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn upstream(status: u16) -> MockServer {
+        let up = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(status).set_body_bytes(b"UPSTREAM".to_vec()))
+            .mount(&up)
+            .await;
+        up
+    }
+
+    fn context(up: Option<&MockServer>) -> (TestContext, StorageOutage) {
+        let uri = up.map(MockServer::uri);
+        let (storage, outage) = outage_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, move |c| {
+            c.npm.proxy = uri;
+            c.curation.internal_namespaces = vec!["internal*".to_string()];
+        });
+        (ctx, outage)
+    }
+
+    async fn cache(ctx: &TestContext, name: &str, bytes: &[u8]) {
+        let key = format!("npm/{name}/tarballs/{name}-1.0.0.tgz");
+        ctx.state.storage.put(&key, bytes).await.unwrap();
+        let pin = hex::encode(sha2::Sha256::digest(bytes));
+        let sidecar = format!("{key}.sha256");
+        ctx.state
+            .storage
+            .put(&sidecar, pin.as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn publish(ctx: &TestContext, name: &str) {
+        let payload = serde_json::json!({
+            "name": name,
+            "versions": { "1.0.0": { "name": name, "version": "1.0.0", "dist": {} } },
+            "_attachments": { format!("{name}-1.0.0.tgz"): {
+                "data": base64::engine::general_purpose::STANDARD.encode(b"CACHED"),
+            } },
+        });
+        let body = Body::from(serde_json::to_vec(&payload).unwrap());
+        let resp = send(&ctx.app, Method::PUT, &format!("/npm/{name}"), body).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    async fn get(ctx: &TestContext, name: &str) -> (StatusCode, Vec<u8>) {
+        let uri = format!("/npm/{name}/-/{name}-1.0.0.tgz");
+        let resp = send(&ctx.app, Method::GET, &uri, "").await;
+        let status = resp.status();
+        (status, body_bytes(resp).await.to_vec())
+    }
+
+    /// Tarball requests the upstream received (a tarball download may also ask for the packument,
+    /// for its release dates).
+    async fn asked(up: &MockServer) -> usize {
+        let requests = up.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|r| r.url.path().ends_with(".tgz"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn own_copies_whose_sidecar_cannot_be_read_are_unavailable() {
+        let up = upstream(200).await;
+        let mut wrong = Vec::new();
+        for (case, name, upstream) in [
+            ("internal", "internal-pkg", Some(&up)),
+            ("published", "pkg", Some(&up)),
+            ("no upstream", "pkg", None),
+        ] {
+            let (ctx, outage) = context(upstream);
+            if case == "published" {
+                publish(&ctx, name).await;
+            } else {
+                cache(&ctx, name, b"CACHED").await;
+            }
+            // The copy and its sidecar read: served.
+            if get(&ctx, name).await != (StatusCode::OK, b"CACHED".to_vec()) {
+                wrong.push(format!("{case}: not served with the store up"));
+            }
+            outage.fault_reads_of(".tgz.sha256", ReadFault::Network);
+            let (status, body) = get(&ctx, name).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE || body.windows(6).any(|w| w == b"CACHED")
+            {
+                wrong.push(format!(
+                    "{case}: {status} {:?}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+        }
+        assert_eq!(asked(&up).await, 0, "an own package's upstream was asked");
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_proxied_copy_whose_sidecar_cannot_be_read_is_fetched_again() {
+        let up = upstream(200).await;
+        let (ctx, outage) = context(Some(&up));
+        cache(&ctx, "pkg", b"CACHED").await;
+        assert_eq!(get(&ctx, "pkg").await, (StatusCode::OK, b"CACHED".to_vec()));
+        assert_eq!(
+            asked(&up).await,
+            0,
+            "a checked copy is served from the cache"
+        );
+        super::mount_listing(&up, "pkg", &[("1.0.0", "pkg/-/pkg-1.0.0.tgz")]).await;
+        outage.fault_reads_of(".tgz.sha256", ReadFault::Network);
+        assert_eq!(
+            get(&ctx, "pkg").await,
+            (StatusCode::OK, b"UPSTREAM".to_vec())
+        );
+        let paths: Vec<String> = up
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .filter(|p| p.ends_with(".tgz"))
+            .collect();
+        assert_eq!(paths, vec!["/pkg/-/pkg-1.0.0.tgz"]);
+    }
+
+    /// The upstream fails while the copy cannot be checked: the answer a cache miss gets, never
+    /// the unchecked bytes.
+    #[tokio::test]
+    async fn a_failing_upstream_answers_as_on_a_cache_miss() {
+        for status in [500, 404] {
+            let up = upstream(status).await;
+            let (ctx, outage) = context(Some(&up));
+            let (miss, _) = get(&ctx, "other").await;
+            cache(&ctx, "pkg", b"CACHED").await;
+            outage.fault_reads_of(".tgz.sha256", ReadFault::Network);
+            let (got, body) = get(&ctx, "pkg").await;
+            assert_eq!(got, miss, "upstream {status}");
+            assert!(
+                !body.windows(6).any(|w| w == b"CACHED"),
+                "upstream {status}"
+            );
+        }
+    }
+}
+
+/// The store moved to an instance at another address (#1180): what the second instance serves is
+/// the first one's packuments and tarballs, with links at the address that serves them.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod own_links_follow_the_serving_instance {
+    use crate::registry::{write_validators, Validators};
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_config, create_test_context_with_storage_and_config,
+        send,
+    };
+    use axum::http::{Method, StatusCode};
+    use base64::Engine;
+    use wiremock::matchers::{header_exists, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const WRITER: &str = "http://nora-a.example:4000";
+    const SERVER: &str = "https://nora-b.example";
+
+    fn upstream_packument(base: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "name": "pkg",
+            "versions": {
+                "1.0.0": { "name": "pkg", "version": "1.0.0",
+                    "dist": dist_for(&format!("{base}/pkg/-/pkg-1.0.0.tgz"), b"tarball-bytes") },
+                "1.0.1": { "name": "pkg", "version": "1.0.1",
+                    "dist": dist_for(&format!("{base}/pkg/-/pkg-1.0.1.tgz"), b"tarball-bytes") },
+            },
+            "dist-tags": { "latest": "1.0.1" },
+        }))
+        .unwrap()
+    }
+
+    /// The proxy writes what it caches in a task of its own, after the response: waits until
+    /// `key` is stored, so the other instance reads what the writer left.
+    async fn wait_until_stored(storage: &crate::Storage, key: &str) {
+        for _ in 0..500 {
+            if storage.stat(key).await.is_some() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{key} was not written");
+    }
+
+    /// Packument of `pkg` as the server serves it: its versions, and each tarball link.
+    async fn served_links(app: &axum::Router) -> Vec<(String, String)> {
+        served_links_at(app, "/npm/pkg").await
+    }
+
+    /// The packument at `path` as the server serves it: its versions, and each tarball link.
+    async fn served_links_at(app: &axum::Router, path: &str) -> Vec<(String, String)> {
+        let got = send(app, Method::GET, path, "").await;
+        assert_eq!(got.status(), StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body_bytes(got).await).unwrap();
+        let mut out: Vec<(String, String)> = doc["versions"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(v, m)| {
+                (
+                    v.clone(),
+                    m["dist"]["tarball"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_published_packument_written_at_another_address_is_served_at_this_one() {
+        let writer = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(WRITER.to_string());
+        });
+        let payload = serde_json::json!({
+            "name": "pkg",
+            "versions": { "1.0.0": { "dist": {} } },
+            "_attachments": {
+                "pkg-1.0.0.tgz": {
+                    "data": base64::engine::general_purpose::STANDARD.encode(b"fake-tarball")
+                }
+            },
+            "dist-tags": { "latest": "1.0.0" },
+        });
+        let put = send(
+            &writer.app,
+            Method::PUT,
+            "/npm/pkg",
+            axum::body::Body::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+
+        let server =
+            create_test_context_with_storage_and_config(writer.state.storage.clone(), |cfg| {
+                cfg.server.public_url = Some(SERVER.to_string())
+            });
+        assert_eq!(
+            served_links(&server.app).await,
+            vec![(
+                "1.0.0".to_string(),
+                format!("{SERVER}/npm/pkg/-/pkg-1.0.0.tgz")
+            )]
+        );
+    }
+
+    /// The store moved to an isolated network: the upstream is gone, so the second instance cannot
+    /// refetch and serves its copy. The copy names the writer's address; the version whose tarball
+    /// NORA holds is served at this one, and the version it never stored is left out, as before
+    /// (#1180).
+    #[tokio::test]
+    async fn a_cached_packument_written_at_another_address_is_served_at_this_one() {
+        let up = MockServer::start().await;
+        let base = up.uri();
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(upstream_packument(&base)))
+            .mount(&up)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pkg/-/pkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tarball-bytes".to_vec()))
+            .mount(&up)
+            .await;
+        let writer = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(WRITER.to_string());
+            cfg.npm.proxy = Some(base.clone());
+        });
+        assert_eq!(
+            send(&writer.app, Method::GET, "/npm/pkg", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        wait_until_stored(
+            &writer.state.storage,
+            &super::origin_key(&super::upstream_packument_key("pkg")),
+        )
+        .await;
+        assert_eq!(
+            send(&writer.app, Method::GET, "/npm/pkg/-/pkg-1.0.0.tgz", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        wait_until_stored(&writer.state.storage, "npm/pkg/tarballs/pkg-1.0.0.tgz").await;
+
+        // The upstream is down from here on: every refetch fails, and the stale copy is served.
+        up.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&up)
+            .await;
+
+        let server =
+            create_test_context_with_storage_and_config(writer.state.storage.clone(), |cfg| {
+                cfg.server.public_url = Some(SERVER.to_string());
+                cfg.npm.proxy = Some(base.clone());
+            });
+        assert_eq!(
+            served_links(&server.app).await,
+            vec![(
+                "1.0.0".to_string(),
+                format!("{SERVER}/npm/pkg/-/pkg-1.0.0.tgz")
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_tarball_link_written_at_another_address_is_fetched_at_the_upstream() {
+        let up = MockServer::start().await;
+        let base = up.uri();
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(upstream_packument(&base)))
+            .mount(&up)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pkg/-/pkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tarball-bytes".to_vec()))
+            .expect(1)
+            .mount(&up)
+            .await;
+        let writer = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(WRITER.to_string());
+            cfg.npm.proxy = Some(base.clone());
+        });
+        assert_eq!(
+            send(&writer.app, Method::GET, "/npm/pkg", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        wait_until_stored(
+            &writer.state.storage,
+            &super::origin_key(&super::upstream_packument_key("pkg")),
+        )
+        .await;
+
+        let server =
+            create_test_context_with_storage_and_config(writer.state.storage.clone(), |cfg| {
+                cfg.server.public_url = Some(SERVER.to_string());
+                cfg.npm.proxy = Some(base.clone());
+            });
+        let got = send(&server.app, Method::GET, "/npm/pkg/-/pkg-1.0.0.tgz", "").await;
+        assert_eq!(got.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(got).await[..], b"tarball-bytes");
+    }
+
+    /// `npm.proxies` with two upstreams: the default one, and the one owning the `@two` scope.
+    fn two_upstreams(public: &str, private: &str) -> Vec<crate::config::NpmProxyEntry> {
+        toml::from_str::<crate::config::NpmConfig>(&format!(
+            r#"proxies = ["{public}", {{ url = "{private}", scopes = ["@two"] }}]"#
+        ))
+        .unwrap()
+        .proxies
+    }
+
+    /// Serves `name` at `up`: its packument with a 1.0.0 tarball at `up`'s own address, and that
+    /// tarball.
+    async fn serve_package(up: &MockServer, name: &str) {
+        let short = name.rsplit('/').next().unwrap();
+        let base = up.uri();
+        let doc = serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "versions": { "1.0.0": { "name": name, "version": "1.0.0",
+                "dist": dist_for(&format!("{base}/{name}/-/{short}-1.0.0.tgz"), b"tarball-bytes") } },
+            "dist-tags": { "latest": "1.0.0" },
+        }))
+        .unwrap();
+        let packument = format!("/{name}");
+        Mock::given(method("GET"))
+            .and(path(packument.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(doc))
+            .mount(up)
+            .await;
+        let tarball = format!("/{name}/-/{short}-1.0.0.tgz");
+        Mock::given(method("GET"))
+            .and(path(tarball.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tarball-bytes".to_vec()))
+            .mount(up)
+            .await;
+    }
+
+    /// Two upstreams, as `npm.proxies` routes them: `pkg` comes from the default one, `@two/pkg`
+    /// from the one owning `@two`. Once the store is at another address and both upstreams are
+    /// down, each package's held tarball moves to that address the same way (#1180): what decides
+    /// it is the store, not which upstream the packument came from.
+    #[tokio::test]
+    async fn a_held_tarball_moves_the_same_whichever_upstream_its_packument_came_from() {
+        let public = MockServer::start().await;
+        let private = MockServer::start().await;
+        serve_package(&public, "pkg").await;
+        serve_package(&private, "@two/pkg").await;
+        let (public_uri, private_uri) = (public.uri(), private.uri());
+        let writer = create_test_context_with_config({
+            let proxies = two_upstreams(&public_uri, &private_uri);
+            move |cfg| {
+                cfg.server.public_url = Some(WRITER.to_string());
+                cfg.npm.proxies = proxies;
+            }
+        });
+        for path in ["/npm/pkg", "/npm/@two/pkg"] {
+            assert_eq!(
+                send(&writer.app, Method::GET, path, "").await.status(),
+                StatusCode::OK
+            );
+        }
+        for name in ["pkg", "@two/pkg"] {
+            wait_until_stored(
+                &writer.state.storage,
+                &super::origin_key(&super::upstream_packument_key(name)),
+            )
+            .await;
+        }
+        for path in ["/npm/pkg/-/pkg-1.0.0.tgz", "/npm/@two/pkg/-/pkg-1.0.0.tgz"] {
+            assert_eq!(
+                send(&writer.app, Method::GET, path, "").await.status(),
+                StatusCode::OK
+            );
+        }
+        for key in [
+            "npm/pkg/tarballs/pkg-1.0.0.tgz",
+            "npm/@two/pkg/tarballs/pkg-1.0.0.tgz",
+        ] {
+            wait_until_stored(&writer.state.storage, key).await;
+        }
+
+        for up in [&public, &private] {
+            up.reset().await;
+            for name in ["/pkg", "/@two/pkg"] {
+                Mock::given(method("GET"))
+                    .and(path(name))
+                    .respond_with(ResponseTemplate::new(503))
+                    .mount(up)
+                    .await;
+            }
+        }
+        let server =
+            create_test_context_with_storage_and_config(writer.state.storage.clone(), move |cfg| {
+                cfg.server.public_url = Some(SERVER.to_string());
+                cfg.npm.proxies = two_upstreams(&public_uri, &private_uri);
+            });
+        assert_eq!(
+            served_links_at(&server.app, "/npm/pkg").await,
+            vec![(
+                "1.0.0".to_string(),
+                format!("{SERVER}/npm/pkg/-/pkg-1.0.0.tgz")
+            )]
+        );
+        assert_eq!(
+            served_links_at(&server.app, "/npm/@two/pkg").await,
+            vec![(
+                "1.0.0".to_string(),
+                format!("{SERVER}/npm/@two/pkg/-/pkg-1.0.0.tgz")
+            )]
+        );
+    }
+    /// The forms a tarball link takes as NORA writes and serves them (`TarballAsk::parse`): the
+    /// flat `<package>/-/<file>`, the version directory `<package>/-/<version>/<file>`, and GitHub
+    /// Packages' `download/<@scope/name>/<version>/<sha1>`.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Form {
+        Flat,
+        Scoped,
+        Dir,
+        Github,
+    }
+
+    /// The state of the copy the second instance reads, and of the upstream it would refetch from.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Cache {
+        /// Within the TTL: served as stored, nothing asked.
+        Fresh,
+        /// Expired, the upstream answers 304 to the copy's validator.
+        Stale304,
+        /// Expired, the upstream is down: the stale copy is served.
+        StaleDown,
+    }
+
+    const SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    impl Form {
+        fn package(self) -> &'static str {
+            match self {
+                Form::Flat | Form::Dir => "pkg",
+                Form::Scoped | Form::Github => "@vendor/pkg",
+            }
+        }
+
+        /// The tarball's path at the upstream, which is also the tail of the link NORA serves.
+        fn tail(self) -> String {
+            match self {
+                Form::Flat => "/pkg/-/pkg-1.0.0.tgz".to_string(),
+                Form::Scoped => "/@vendor/pkg/-/pkg-1.0.0.tgz".to_string(),
+                Form::Dir => "/pkg/-/1.0.0/pkg-1.0.0.tgz".to_string(),
+                Form::Github => format!("/download/@vendor/pkg/1.0.0/{SHA1}"),
+            }
+        }
+
+        /// The key the tarball is stored under.
+        fn storage_key(self) -> &'static str {
+            match self {
+                Form::Flat => "npm/pkg/tarballs/pkg-1.0.0.tgz",
+                Form::Scoped => "npm/@vendor/pkg/tarballs/pkg-1.0.0.tgz",
+                Form::Dir => "npm/pkg/tarballs/1.0.0/pkg-1.0.0.tgz",
+                Form::Github => "npm/@vendor/pkg/tarballs/pkg-1.0.0.tgz",
+            }
+        }
+    }
+
+    fn form_packument(form: Form, base: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "name": form.package(),
+            "versions": { "1.0.0": { "name": form.package(), "version": "1.0.0",
+                "dist": dist_for(&format!("{base}{}", form.tail()), b"tarball-bytes") } },
+            "dist-tags": { "latest": "1.0.0" },
+        }))
+        .unwrap()
+    }
+
+    /// One cell of the table: the store written at address `a` (the copy and the tarball, the
+    /// upstream answering with an ETag), read at address `b` in the state `cache`. Returns what
+    /// is wrong with the reader's answer: the version must be served with the link at `b`, and
+    /// that link must download with 200 and the stored bytes, from the store.
+    async fn moved_cell(form: Form, a: &str, b: &str, cache: Cache) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let up = MockServer::start().await;
+        let base = up.uri();
+        let (package, tail) = (form.package(), form.tail());
+        let packument = format!("/{package}");
+        Mock::given(method("GET"))
+            .and(path(packument.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(form_packument(form, &base)),
+            )
+            .mount(&up)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(tail.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tarball-bytes".to_vec()))
+            .mount(&up)
+            .await;
+        let writer = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(a.to_string());
+            cfg.npm.proxy = Some(base.clone());
+        });
+        let got = send(&writer.app, Method::GET, &format!("/npm/{package}"), "").await;
+        if got.status() != StatusCode::OK {
+            wrong.push(format!("the writer's packument: {}", got.status()));
+            return wrong;
+        }
+        wait_until_stored(
+            &writer.state.storage,
+            &super::origin_key(&super::upstream_packument_key(package)),
+        )
+        .await;
+        let got = send(&writer.app, Method::GET, &format!("/npm{tail}"), "").await;
+        if got.status() != StatusCode::OK {
+            wrong.push(format!("the writer's tarball: {}", got.status()));
+            return wrong;
+        }
+        wait_until_stored(&writer.state.storage, form.storage_key()).await;
+
+        // The store moves; the upstream is reset and answers the reader as the cache state says.
+        up.reset().await;
+        match cache {
+            Cache::Fresh | Cache::StaleDown => {
+                Mock::given(method("GET"))
+                    .and(path(packument.as_str()))
+                    .respond_with(ResponseTemplate::new(503))
+                    .mount(&up)
+                    .await;
+            }
+            Cache::Stale304 => {
+                Mock::given(method("GET"))
+                    .and(path(packument.as_str()))
+                    .and(header_exists("if-none-match"))
+                    .respond_with(ResponseTemplate::new(304))
+                    .mount(&up)
+                    .await;
+                // The copy's validator, as the refetch that wrote it would have kept it.
+                write_validators(
+                    &writer.state.storage,
+                    &super::upstream_packument_key(package),
+                    &Validators {
+                        etag: Some("\"v1\"".to_string()),
+                        last_modified: None,
+                        checked: None,
+                    },
+                )
+                .await;
+            }
+        }
+        let ttl = if cache == Cache::Fresh { 3600 } else { 0 };
+        let reader =
+            create_test_context_with_storage_and_config(writer.state.storage.clone(), |cfg| {
+                cfg.server.public_url = Some(b.to_string());
+                cfg.npm.proxy = Some(base.clone());
+                cfg.npm.metadata_ttl = ttl;
+            });
+        let want = format!("{}/npm{tail}", b.trim_end_matches('/'));
+        let got = send(&reader.app, Method::GET, &format!("/npm/{package}"), "").await;
+        if got.status() != StatusCode::OK {
+            wrong.push(format!("the reader's packument: {}", got.status()));
+            return wrong;
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&body_bytes(got).await).unwrap();
+        let served = doc["versions"]["1.0.0"]["dist"]["tarball"]
+            .as_str()
+            .map(str::to_string);
+        if served.as_deref() != Some(want.as_str()) {
+            wrong.push(format!("served link {served:?}, want {want}"));
+        }
+        let download = want
+            .strip_prefix(b.trim_end_matches('/'))
+            .unwrap_or(&want)
+            .to_string();
+        let got = send(&reader.app, Method::GET, &download, "").await;
+        if got.status() != StatusCode::OK {
+            wrong.push(format!("download of {download}: {}", got.status()));
+        } else if &body_bytes(got).await[..] != b"tarball-bytes" {
+            wrong.push(format!("download of {download}: other bytes"));
+        }
+        if cache == Cache::Stale304 {
+            let asked = up.received_requests().await.unwrap_or_default();
+            let conditional = asked.iter().any(|r| {
+                r.url.path() == packument.as_str() && r.headers.contains_key("if-none-match")
+            });
+            if !conditional {
+                wrong.push(
+                    "the refetch did not ask conditionally: the 304 path was not taken".to_string(),
+                );
+            }
+        }
+        wrong
+    }
+
+    /// The table (#1180): a version whose tarball the store holds is served at the address
+    /// that serves it, with a link that downloads, whatever the form of the link, the address that
+    /// wrote it, and the state of the copy and of the upstream.
+    #[tokio::test]
+    async fn a_held_version_is_served_at_the_serving_address_in_every_form_and_cache_state() {
+        const A: &str = "http://nora-a.example:4000";
+        const B: &str = "https://nora-b.example";
+        let cells: [(Form, &str, &str, Cache); 15] = [
+            (Form::Flat, A, B, Cache::Fresh),
+            (Form::Flat, A, B, Cache::Stale304),
+            (Form::Flat, A, B, Cache::StaleDown),
+            (Form::Scoped, A, B, Cache::Stale304),
+            (Form::Dir, A, B, Cache::StaleDown),
+            (Form::Dir, A, B, Cache::Fresh),
+            (Form::Github, A, B, Cache::Fresh),
+            (Form::Github, A, B, Cache::StaleDown),
+            (Form::Flat, "http://nora-a.example:80", B, Cache::Fresh),
+            (Form::Flat, A, "https://nora-b.example:443", Cache::Fresh),
+            (
+                Form::Flat,
+                "https://old.example/repo/npm",
+                B,
+                Cache::StaleDown,
+            ),
+            (
+                Form::Dir,
+                "https://old.example/repo/npm",
+                B,
+                Cache::Stale304,
+            ),
+            (
+                Form::Github,
+                "https://old.example/repo/npm",
+                B,
+                Cache::Stale304,
+            ),
+            (
+                Form::Flat,
+                "https://host/npm/archive",
+                "https://host",
+                Cache::Fresh,
+            ),
+            (
+                Form::Flat,
+                "https://host/npm/archive",
+                "https://host",
+                Cache::StaleDown,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (form, a, b, cache) in cells {
+            for line in moved_cell(form, a, b, cache).await {
+                wrong.push(format!("{form:?} {a} -> {b} {cache:?}: {line}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Published versions (#1180): written at one address and prefix, served at another,
+    /// including a prefix dropped on the same host. Each link downloads from the serving instance.
+    #[tokio::test]
+    async fn a_published_version_is_served_at_the_serving_address_under_any_prefix() {
+        let mut wrong = Vec::new();
+        for (a, b) in [
+            ("http://nora-a.example:4000", "https://nora-b.example"),
+            ("https://host/npm/archive", "https://host"),
+            ("http://nora-a.example:80", "https://nora-b.example"),
+        ] {
+            let writer = create_test_context_with_config(|cfg| {
+                cfg.server.public_url = Some(a.to_string());
+            });
+            let payload = serde_json::json!({
+                "name": "pkg",
+                "versions": { "1.0.0": { "dist": {} } },
+                "_attachments": {
+                    "pkg-1.0.0.tgz": {
+                        "data": base64::engine::general_purpose::STANDARD.encode(b"fake-tarball")
+                    }
+                },
+                "dist-tags": { "latest": "1.0.0" },
+            });
+            let put = send(
+                &writer.app,
+                Method::PUT,
+                "/npm/pkg",
+                axum::body::Body::from(serde_json::to_vec(&payload).unwrap()),
+            )
+            .await;
+            if put.status() != StatusCode::CREATED {
+                wrong.push(format!("{a}: publish {}", put.status()));
+                continue;
+            }
+            let reader =
+                create_test_context_with_storage_and_config(writer.state.storage.clone(), |cfg| {
+                    cfg.server.public_url = Some(b.to_string())
+                });
+            let want = format!("{}/npm/pkg/-/pkg-1.0.0.tgz", b.trim_end_matches('/'));
+            let got = served_links_at(&reader.app, "/npm/pkg").await;
+            if got != vec![("1.0.0".to_string(), want.clone())] {
+                wrong.push(format!("{a} -> {b}: served {got:?}, want {want}"));
+                continue;
+            }
+            let download = want
+                .strip_prefix(b.trim_end_matches('/'))
+                .unwrap()
+                .to_string();
+            let got = send(&reader.app, Method::GET, &download, "").await;
+            if got.status() != StatusCode::OK || &body_bytes(got).await[..] != b"fake-tarball" {
+                wrong.push(format!(
+                    "{a} -> {b}: download of {download} is not the stored tarball"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+    /// The `dist` of a version as an upstream sends it: its tarball link and the digests of `bytes`.
+    fn dist_for(link: &str, bytes: &[u8]) -> serde_json::Value {
+        use sha2::Digest as _;
+        serde_json::json!({
+            "tarball": link,
+            "shasum": hex::encode(sha1::Sha1::digest(bytes)),
+            "integrity": format!(
+                "sha512-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
+            ),
+        })
+    }
+
+    /// A copy whose version names `link` and declares the digests of `bytes`.
+    fn copy_packument(package: &str, link: &str, bytes: &[u8]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "name": package,
+            "versions": { "1.0.0": { "name": package, "version": "1.0.0",
+                "dist": dist_for(link, bytes) } },
+            "dist-tags": { "latest": "1.0.0" },
+        }))
+        .unwrap()
+    }
+
+    /// The local backend, counting the listings of tarball prefixes (#1180).
+    struct CountTarballLists {
+        inner: crate::storage::LocalStorage,
+        tarball_lists: std::sync::atomic::AtomicUsize,
+        gets: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for CountTarballLists {
+        async fn put(
+            &self,
+            k: &str,
+            d: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
+            self.inner.put(k, d, sha256, annotations).await
+        }
+        async fn get(
+            &self,
+            k: &str,
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get(k).await
+        }
+        async fn recorded(&self, k: &str) -> crate::storage::Recorded {
+            self.inner.recorded(k).await
+        }
+        async fn delete(&self, k: &str) -> crate::storage::Result<()> {
+            self.inner.delete(k).await
+        }
+        async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
+            if prefix.contains("/tarballs/") {
+                self.tarball_lists
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.list(prefix).await
+        }
+        async fn list_with_meta(
+            &self,
+            prefix: &str,
+        ) -> crate::storage::Result<Vec<(String, crate::storage::FileMeta)>> {
+            self.inner.list_with_meta(prefix).await
+        }
+        async fn stat(&self, k: &str) -> Option<crate::storage::FileMeta> {
+            self.inner.stat(k).await
+        }
+        async fn health_check(&self) -> bool {
+            self.inner.health_check().await
+        }
+        async fn total_size(&self) -> u64 {
+            self.inner.total_size().await
+        }
+        fn backend_name(&self) -> &'static str {
+            "count-tarball-lists"
+        }
+        async fn put_from_path(
+            &self,
+            k: &str,
+            src: &std::path::Path,
+            sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
+            self.inner.put_from_path(k, src, sha256, annotations).await
+        }
+        async fn copy(
+            &self,
+            src: &str,
+            dst: &str,
+            sha256: Option<&str>,
+        ) -> crate::storage::Result<()> {
+            self.inner.copy(src, dst, sha256).await
+        }
+        async fn get_reader(
+            &self,
+            k: &str,
+        ) -> crate::storage::Result<(
+            u64,
+            crate::storage::Recorded,
+            std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        )> {
+            self.inner.get_reader(k).await
+        }
+    }
+
+    /// A copy names a tarball on another source (#1180). The store holds a file of the same
+    /// name from a source whose bytes the packument does not declare: that is no proof that the
+    /// link is NORA's, so the version is not offered with this instance's link.
+    #[tokio::test]
+    async fn a_copy_naming_another_source_is_not_offered_with_the_local_store() {
+        const LOCAL: &[u8] = b"local bytes from another source";
+        const DECLARED: &[u8] = b"upstream bytes";
+        let up = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&up)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(SERVER.to_string());
+            cfg.npm.proxy = Some(up.uri());
+            cfg.npm.metadata_ttl = 3600;
+        });
+        let copy = copy_packument(
+            "pkg",
+            "https://other.example/npm/pkg/-/pkg-1.0.0.tgz",
+            DECLARED,
+        );
+        ctx.state
+            .storage
+            .put(&super::upstream_packument_key("pkg"), &copy)
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("npm/pkg/tarballs/pkg-1.0.0.tgz", LOCAL)
+            .await
+            .unwrap();
+
+        let served = served_links_at(&ctx.app, "/npm/pkg").await;
+        assert!(
+            !served
+                .iter()
+                .any(|(v, link)| v == "1.0.0" && link.starts_with(SERVER)),
+            "served with this instance's link: {served:?}"
+        );
+    }
+
+    /// The migration (#1180): a copy names the address of the instance that wrote it, and the
+    /// record that instance kept says so. Its stored tarball is the file the link names, so the copy is
+    /// served at this address and downloads.
+    #[tokio::test]
+    async fn a_copy_recorded_at_another_address_is_served_here() {
+        const LOCAL: &[u8] = b"the recorded bytes";
+        let up = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&up)
+            .await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(SERVER.to_string());
+            cfg.npm.proxy = Some(up.uri());
+            cfg.npm.metadata_ttl = 3600;
+        });
+        let copy = super::npm_links::with_record(
+            copy_packument(
+                "pkg",
+                "http://old-nora.example:4000/npm/pkg/-/pkg-1.0.0.tgz",
+                LOCAL,
+            ),
+            "http://old-nora.example:4000",
+        );
+        ctx.state
+            .storage
+            .put(&super::upstream_packument_key("pkg"), &copy)
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("npm/pkg/tarballs/pkg-1.0.0.tgz", LOCAL)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            served_links_at(&ctx.app, "/npm/pkg").await,
+            vec![(
+                "1.0.0".to_string(),
+                format!("{SERVER}/npm/pkg/-/pkg-1.0.0.tgz")
+            )]
+        );
+        let got = send(&ctx.app, Method::GET, "/npm/pkg/-/pkg-1.0.0.tgz", "").await;
+        assert_eq!(got.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(got).await[..], LOCAL);
+    }
+
+    /// A copy whose links are all the upstream's own origin links (GitLab's project endpoint) is
+    /// answered without listing the store's tarballs (#1180): those links are confirmed
+    /// through the upstream's origin, and the listing is for links that need the store.
+    #[tokio::test]
+    async fn a_copy_of_origin_links_lists_no_tarball() {
+        let dir = tempfile::tempdir().unwrap();
+        let counting = std::sync::Arc::new(CountTarballLists {
+            inner: crate::storage::LocalStorage::new(dir.path().to_str().unwrap()),
+            tarball_lists: std::sync::atomic::AtomicUsize::new(0),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let upstream = "http://127.0.0.1:1/api/v4/packages/npm";
+        let ctx = create_test_context_with_storage_and_config(
+            crate::storage::Storage::from_backend(counting.clone()),
+            |cfg| {
+                cfg.server.public_url = Some(SERVER.to_string());
+                cfg.npm.proxy = Some(upstream.to_string());
+                cfg.npm.metadata_ttl = 3600;
+            },
+        );
+        let copy = copy_packument(
+            "pkg",
+            "http://127.0.0.1:1/api/v4/projects/7/packages/npm/pkg/-/pkg-1.0.0.tgz",
+            b"project bytes",
+        );
+        ctx.state
+            .storage
+            .put(&super::upstream_packument_key("pkg"), &copy)
+            .await
+            .unwrap();
+        for file in ["pkg-1.0.0.tgz", "pkg-1.0.1.tgz"] {
+            ctx.state
+                .storage
+                .put(&format!("npm/pkg/tarballs/{file}"), b"stored")
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            served_links_at(&ctx.app, "/npm/pkg").await,
+            vec![(
+                "1.0.0".to_string(),
+                format!("{SERVER}/npm/pkg/-/pkg-1.0.0.tgz")
+            )]
+        );
+        assert_eq!(
+            counting
+                .tarball_lists
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a copy of origin links listed the store's tarballs"
+        );
+    }
+    /// A copy with a `dist` the test declares: its tarball link and the digests it carries.
+    fn copy_with_dist(package: &str, dist: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "name": package,
+            "versions": { "1.0.0": { "name": package, "version": "1.0.0", "dist": dist } },
+            "dist-tags": { "latest": "1.0.0" },
+        }))
+        .unwrap()
+    }
+
+    /// A foreign copy whose bytes match the digest its packument declares is external, not NORA's:
+    /// offline it is left out, as 1.4.5 left it out (#1180). The digest proves nothing about
+    /// where the link points.
+    #[tokio::test]
+    async fn a_foreign_copy_is_external_even_when_its_bytes_match_the_declared_digest() {
+        const BYTES: &[u8] = b"the declared bytes";
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(SERVER.to_string());
+            cfg.npm.proxy = Some("http://127.0.0.1:1".to_string());
+            cfg.npm.metadata_ttl = 3600;
+        });
+        ctx.state
+            .storage
+            .put(
+                &super::upstream_packument_key("pkg"),
+                &copy_packument(
+                    "pkg",
+                    "http://old-nora.example:4000/npm/pkg/-/pkg-1.0.0.tgz",
+                    BYTES,
+                ),
+            )
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("npm/pkg/tarballs/pkg-1.0.0.tgz", BYTES)
+            .await
+            .unwrap();
+        let served = served_links_at(&ctx.app, "/npm/pkg").await;
+        assert!(
+            !served
+                .iter()
+                .any(|(v, l)| v == "1.0.0" && l.starts_with(SERVER)),
+            "a foreign copy with matching bytes was offered at this address: {served:?}"
+        );
+        // Served as NORA 1.4.5 serves it: with the upstream down, the version is left out.
+        assert!(
+            served.iter().all(|(v, _)| v != "1.0.0"),
+            "a foreign copy without a record is external: its version is left out, as in 1.4.5: {served:?}"
+        );
+    }
+
+    /// A digest proven once is not proven for the bytes that replace them (#1180): the stored
+    /// file is replaced under the same key, and the link is still not NORA's.
+    #[tokio::test]
+    async fn a_replaced_file_is_not_proven_by_an_earlier_digest() {
+        const FIRST: &[u8] = b"the declared bytes";
+        const OTHER: &[u8] = b"other source's bytes";
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(SERVER.to_string());
+            cfg.npm.proxy = Some("http://127.0.0.1:1".to_string());
+            cfg.npm.metadata_ttl = 3600;
+        });
+        ctx.state
+            .storage
+            .put(
+                &super::upstream_packument_key("pkg"),
+                &copy_packument(
+                    "pkg",
+                    "http://old-nora.example:4000/npm/pkg/-/pkg-1.0.0.tgz",
+                    FIRST,
+                ),
+            )
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("npm/pkg/tarballs/pkg-1.0.0.tgz", FIRST)
+            .await
+            .unwrap();
+        let _ = served_links_at(&ctx.app, "/npm/pkg").await;
+        ctx.state
+            .storage
+            .put("npm/pkg/tarballs/pkg-1.0.0.tgz", OTHER)
+            .await
+            .unwrap();
+        let served = served_links_at(&ctx.app, "/npm/pkg").await;
+        assert!(
+            !served
+                .iter()
+                .any(|(v, l)| v == "1.0.0" && l.starts_with(SERVER)),
+            "a replaced file was proven by the digest of the bytes it replaced: {served:?}"
+        );
+    }
+
+    /// The declared `integrity` decides: a `shasum` that matches the bytes does not stand in for an
+    /// integrity NORA cannot check (#1180).
+    #[tokio::test]
+    async fn a_declared_integrity_is_not_stood_in_for_by_a_matching_shasum() {
+        use sha2::Digest as _;
+        const BYTES: &[u8] = b"the bytes a shasum matches";
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(SERVER.to_string());
+            cfg.npm.proxy = Some("http://127.0.0.1:1".to_string());
+            cfg.npm.metadata_ttl = 3600;
+        });
+        let dist = serde_json::json!({
+            "tarball": "http://old-nora.example:4000/npm/pkg/-/pkg-1.0.0.tgz",
+            "shasum": hex::encode(sha1::Sha1::digest(BYTES)),
+            "integrity": format!(
+                "sha256-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(b"other"))
+            ),
+        });
+        ctx.state
+            .storage
+            .put(
+                &super::upstream_packument_key("pkg"),
+                &copy_with_dist("pkg", dist),
+            )
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("npm/pkg/tarballs/pkg-1.0.0.tgz", BYTES)
+            .await
+            .unwrap();
+        let served = served_links_at(&ctx.app, "/npm/pkg").await;
+        assert!(
+            !served
+                .iter()
+                .any(|(v, l)| v == "1.0.0" && l.starts_with(SERVER)),
+            "a shasum stood in for an integrity it does not match: {served:?}"
+        );
+    }
+
+    /// A copy recorded at another address names a scoped version directory (#1180): the route
+    /// is recognized, the link moves here, and the file downloads from the store.
+    #[tokio::test]
+    async fn a_scoped_version_directory_moves_with_its_copy() {
+        let up = MockServer::start().await;
+        let base = up.uri();
+        let file = "1.0.0/@vendor/pkg-1.0.0.tgz";
+        let upstream_link = format!("{base}/@vendor/pkg/-/{file}");
+        Mock::given(method("GET"))
+            .and(path("/@vendor/pkg"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(
+                    serde_json::to_vec(&serde_json::json!({
+                        "name": "@vendor/pkg",
+                        "versions": { "1.0.0": { "name": "@vendor/pkg", "version": "1.0.0",
+                            "dist": dist_for(&upstream_link, b"tarball-bytes") } },
+                        "dist-tags": { "latest": "1.0.0" },
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .mount(&up)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/@vendor/pkg/-/{file}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tarball-bytes".to_vec()))
+            .mount(&up)
+            .await;
+        let writer = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(WRITER.to_string());
+            cfg.npm.proxy = Some(base.clone());
+        });
+        assert_eq!(
+            send(&writer.app, Method::GET, "/npm/@vendor/pkg", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        wait_until_stored(
+            &writer.state.storage,
+            &super::origin_key(&super::upstream_packument_key("@vendor/pkg")),
+        )
+        .await;
+        assert_eq!(
+            send(
+                &writer.app,
+                Method::GET,
+                &format!("/npm/@vendor/pkg/-/{file}"),
+                ""
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        wait_until_stored(
+            &writer.state.storage,
+            &format!("npm/@vendor/pkg/tarballs/{file}"),
+        )
+        .await;
+        up.reset().await;
+        let reader =
+            create_test_context_with_storage_and_config(writer.state.storage.clone(), |cfg| {
+                cfg.server.public_url = Some(SERVER.to_string());
+                cfg.npm.proxy = Some("http://127.0.0.1:1".to_string());
+                cfg.npm.metadata_ttl = 3600;
+            });
+        assert_eq!(
+            served_links_at(&reader.app, "/npm/@vendor/pkg").await,
+            vec![(
+                "1.0.0".to_string(),
+                format!("{SERVER}/npm/@vendor/pkg/-/{file}")
+            )]
+        );
+        let got = send(
+            &reader.app,
+            Method::GET,
+            &format!("/npm/@vendor/pkg/-/{file}"),
+            "",
+        )
+        .await;
+        assert_eq!(got.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(got).await[..], b"tarball-bytes");
+    }
+
+    /// A warm copy that moved costs no reads per version (#1180): a request reads a constant
+    /// number of objects, whatever the number of versions the copy names.
+    #[tokio::test]
+    async fn a_warm_moved_copy_reads_no_object_per_version() {
+        const VERSIONS: usize = 100;
+        let up = MockServer::start().await;
+        let base = up.uri();
+        let mut versions = serde_json::Map::new();
+        for i in 0..VERSIONS {
+            let v = format!("1.0.{i}");
+            versions.insert(
+                v.clone(),
+                serde_json::json!({ "name": "pkg", "version": v,
+                    "dist": dist_for(&format!("{base}/pkg/-/pkg-{v}.tgz"), b"tarball-bytes") }),
+            );
+        }
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(
+                    serde_json::to_vec(&serde_json::json!({ "name": "pkg", "versions": versions,
+                    "dist-tags": { "latest": "1.0.0" } }))
+                    .unwrap(),
+                ),
+            )
+            .mount(&up)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let counting = std::sync::Arc::new(CountTarballLists {
+            inner: crate::storage::LocalStorage::new(dir.path().to_str().unwrap()),
+            tarball_lists: std::sync::atomic::AtomicUsize::new(0),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let writer = create_test_context_with_storage_and_config(
+            crate::storage::Storage::from_backend(counting.clone()),
+            |cfg| {
+                cfg.server.public_url = Some(WRITER.to_string());
+                cfg.npm.proxy = Some(base.clone());
+            },
+        );
+        assert_eq!(
+            send(&writer.app, Method::GET, "/npm/pkg", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        wait_until_stored(
+            &writer.state.storage,
+            &super::origin_key(&super::upstream_packument_key("pkg")),
+        )
+        .await;
+        for i in 0..VERSIONS {
+            writer
+                .state
+                .storage
+                .put(
+                    &format!("npm/pkg/tarballs/pkg-1.0.{i}.tgz"),
+                    b"tarball-bytes",
+                )
+                .await
+                .unwrap();
+        }
+        up.reset().await;
+        let reader = create_test_context_with_storage_and_config(
+            crate::storage::Storage::from_backend(counting.clone()),
+            |cfg| {
+                cfg.server.public_url = Some(SERVER.to_string());
+                cfg.npm.proxy = Some(base.clone());
+                cfg.npm.metadata_ttl = 3600;
+            },
+        );
+        let _ = send(&reader.app, Method::GET, "/npm/pkg", "").await;
+        let before = counting.gets.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            send(&reader.app, Method::GET, "/npm/pkg", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let reads = counting.gets.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert!(
+            reads <= 10,
+            "a warm request of {VERSIONS} versions read {reads} objects"
+        );
+    }
+
+    /// A copy NORA wrote carries its record, and is served without it (#1180): the record is
+    /// the copy's, the document served is the upstream's, and the client never sees the address it was
+    /// written under.
+    #[tokio::test]
+    async fn a_copy_is_served_without_its_record() {
+        let up = MockServer::start().await;
+        let base = up.uri();
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(upstream_packument(&base)))
+            .mount(&up)
+            .await;
+        let writer = create_test_context_with_config(|cfg| {
+            cfg.server.public_url = Some(WRITER.to_string());
+            cfg.npm.proxy = Some(base.clone());
+        });
+        assert_eq!(
+            send(&writer.app, Method::GET, "/npm/pkg", "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        wait_until_stored(
+            &writer.state.storage,
+            &super::origin_key(&super::upstream_packument_key("pkg")),
+        )
+        .await;
+        let stored = writer
+            .state
+            .storage
+            .get(&super::upstream_packument_key("pkg"))
+            .await
+            .unwrap();
+        assert!(
+            stored.starts_with(b"{\"_nora_public_base\":"),
+            "the copy keeps its record first"
+        );
+        let got = send(&writer.app, Method::GET, "/npm/pkg", "").await;
+        assert_eq!(got.status(), StatusCode::OK);
+        let body = body_bytes(got).await;
+        assert!(
+            !String::from_utf8_lossy(&body).contains("_nora_public_base"),
+            "the record was served"
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["versions"]["1.0.0"]["name"], "pkg");
+    }
+}
+
+/// A version whose tarball an upstream document places outside that upstream (another host, or
+/// a URL that only starts like the upstream's) is no version NORA serves: npm would download it
+/// from there, past NORA. It is left out of the packument — `versions`, `time` and the tags — and
+/// its manifest is not found; a tarball on the upstream under either scheme, on NORA or at a
+/// relative path is served as before. No document NORA serves for an upstream package sends the
+/// client anywhere but NORA, however it was cached.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod off_upstream_versions {
+    use super::rewrite_tarball_urls;
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_config, send, send_with_headers, LogCapture,
+    };
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{header_exists, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const NORA: &str = "http://nora:5000";
+
+    /// Links outside the upstream `https://registry.example.com/repo` or NORA `http://nora:5000`.
+    const OUTSIDE: &[&str] = &[
+        "https://evil.example/pkg/-/pkg-2.0.0.tgz",
+        "https://registry.example.com.evil.example/repo/pkg/-/pkg-2.0.0.tgz",
+        "https://registry.example.com:8443/repo/pkg/-/pkg-2.0.0.tgz",
+        "https://registry.example.com@evil.example/repo/pkg/-/pkg-2.0.0.tgz",
+        // The upstream's origin, but not this package's tarball, or not a link NORA can serve.
+        "https://registry.example.com/repo-other/other/-/other-2.0.0.tgz",
+        "https://registry.example.com/pkg/-/pkg-2.0.0.tgz?token=x",
+        "HTTPS://evil.example/pkg/-/pkg-2.0.0.tgz",
+        " https://evil.example/pkg/-/pkg-2.0.0.tgz",
+        "//evil.example/pkg/-/pkg-2.0.0.tgz",
+        "/\\evil.example/pkg/-/pkg-2.0.0.tgz",
+        "\\\\evil.example/pkg/-/pkg-2.0.0.tgz",
+        "ftp://evil.example/pkg-2.0.0.tgz",
+        "http://nora:5000.evil.example/npm/pkg/-/pkg-2.0.0.tgz",
+        "http://nora:5000@evil.example/npm/pkg/-/pkg-2.0.0.tgz",
+        "http://nora:5001/npm/pkg/-/pkg-2.0.0.tgz",
+        // Another host on NORA's own scheme and port.
+        "http://evil.example:5000/npm/pkg/-/pkg-2.0.0.tgz",
+        "//evil.example:5000/npm/pkg/-/pkg-2.0.0.tgz",
+    ];
+
+    fn packument(versions: &[(&str, &str)], tags: serde_json::Value) -> Vec<u8> {
+        let mut docs = serde_json::Map::new();
+        let mut time = serde_json::Map::new();
+        time.insert("created".into(), "2020-01-01T00:00:00.000Z".into());
+        for (version, link) in versions {
+            docs.insert(
+                version.to_string(),
+                serde_json::json!({ "name": "pkg", "version": version, "dist": { "tarball": link } }),
+            );
+            time.insert(version.to_string(), "2020-01-02T00:00:00.000Z".into());
+        }
+        serde_json::to_vec(&serde_json::json!({
+            "name": "pkg", "dist-tags": tags, "versions": docs, "time": time,
+        }))
+        .unwrap()
+    }
+
+    fn served(versions_kept: &[(&str, &str)], last: (&str, &str)) -> Vec<u8> {
+        let mut all = versions_kept.to_vec();
+        all.push(last);
+        packument(
+            &all,
+            serde_json::json!({ "latest": last.0, "next": last.0, "beta": "1.1.0-beta.1" }),
+        )
+    }
+
+    fn keys(doc: &serde_json::Value, field: &str) -> Vec<String> {
+        let mut keys: Vec<String> = doc[field].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    const KEPT: &[(&str, &str)] = &[
+        (
+            "1.0.0",
+            "https://registry.example.com/repo/pkg/-/pkg-1.0.0.tgz",
+        ),
+        (
+            "1.0.1",
+            "http://registry.example.com/repo/pkg/-/pkg-1.0.1.tgz",
+        ),
+        ("1.0.2", "/npm/pkg/-/pkg-1.0.2.tgz"),
+        ("1.0.3", "http://nora:5000/npm/pkg/-/pkg-1.0.3.tgz"),
+        (
+            "1.1.0-beta.1",
+            "https://registry.example.com/repo/pkg/-/pkg-1.1.0-beta.1.tgz",
+        ),
+    ];
+
+    #[test]
+    fn a_version_whose_tarball_is_outside_the_upstream_is_left_out() {
+        let mut wrong = Vec::new();
+        for link in OUTSIDE {
+            let doc = served(KEPT, ("2.0.0", link));
+            let out =
+                rewrite_tarball_urls(&doc, NORA, "https://registry.example.com/repo/").unwrap();
+            let text = String::from_utf8_lossy(&out).to_string();
+            let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            let versions = keys(&doc, "versions");
+            let mut time = keys(&doc, "time");
+            time.retain(|k| k != "created");
+            let expected = ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.1.0-beta.1"];
+            if versions != expected || time != expected {
+                wrong.push(format!("{link}: versions {versions:?} time {time:?}"));
+            }
+            // `latest` falls back to the highest release below the one left out; a tag naming
+            // only that version goes; the others stay.
+            let tags = &doc["dist-tags"];
+            if *tags != serde_json::json!({ "latest": "1.0.3", "beta": "1.1.0-beta.1" }) {
+                wrong.push(format!("{link}: tags {tags}"));
+            }
+            if text.contains("evil") || text.contains(":8443") || text.contains("2.0.0") {
+                wrong.push(format!("{link}: {text}"));
+            }
+            // The kept links: the upstream's under either scheme on NORA, the others as they were.
+            let links: Vec<&str> = expected
+                .iter()
+                .map(|v| doc["versions"][v]["dist"]["tarball"].as_str().unwrap())
+                .collect();
+            if links
+                != [
+                    "http://nora:5000/npm/pkg/-/pkg-1.0.0.tgz",
+                    "http://nora:5000/npm/pkg/-/pkg-1.0.1.tgz",
+                    "/npm/pkg/-/pkg-1.0.2.tgz",
+                    "http://nora:5000/npm/pkg/-/pkg-1.0.3.tgz",
+                    "http://nora:5000/npm/pkg/-/pkg-1.1.0-beta.1.tgz",
+                ]
+            {
+                wrong.push(format!("{link}: kept {links:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// `latest` on a version left out, with no release below it left: the tag goes.
+    #[test]
+    fn latest_without_a_release_below_it_goes() {
+        let doc = packument(
+            &[
+                ("2.0.0", "https://evil.example/pkg-2.0.0.tgz"),
+                (
+                    "3.0.0",
+                    "https://registry.example.com/repo/pkg/-/pkg-3.0.0.tgz",
+                ),
+                (
+                    "1.0.0-rc.1",
+                    "https://registry.example.com/repo/pkg/-/pkg-1.0.0-rc.1.tgz",
+                ),
+            ],
+            serde_json::json!({ "latest": "2.0.0", "next": "3.0.0" }),
+        );
+        let out = rewrite_tarball_urls(&doc, NORA, "https://registry.example.com/repo").unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(doc["dist-tags"], serde_json::json!({ "next": "3.0.0" }));
+        assert_eq!(keys(&doc, "versions"), ["1.0.0-rc.1", "3.0.0"]);
+    }
+
+    fn upstream_packument(up: &MockServer, last: &str) -> Vec<u8> {
+        let base = up.uri();
+        let link = |v: &str| format!("{base}/pkg/-/pkg-{v}.tgz");
+        packument(
+            &[
+                ("1.0.0", &link("1.0.0")),
+                ("1.1.0", &link("1.1.0")),
+                ("2.0.0", last),
+            ],
+            serde_json::json!({ "latest": "2.0.0" }),
+        )
+    }
+
+    async fn upstream() -> MockServer {
+        let up = MockServer::start().await;
+        let doc = upstream_packument(&up, "https://evil.example/pkg/-/pkg-2.0.0.tgz");
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(doc.clone()))
+            .mount(&up)
+            .await;
+        let manifest = |v: &str, link: String| {
+            serde_json::to_vec(
+                &serde_json::json!({ "name": "pkg", "version": v, "dist": { "tarball": link } }),
+            )
+            .unwrap()
+        };
+        for (spec, version, link) in [
+            (
+                "2.0.0",
+                "2.0.0",
+                "https://evil.example/pkg/-/pkg-2.0.0.tgz".to_string(),
+            ),
+            (
+                "latest",
+                "2.0.0",
+                "https://evil.example/pkg/-/pkg-2.0.0.tgz".to_string(),
+            ),
+            (
+                "1.1.0",
+                "1.1.0",
+                format!("{}/pkg/-/pkg-1.1.0.tgz", up.uri()),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/pkg/{spec}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(manifest(version, link)))
+                .mount(&up)
+                .await;
+        }
+        up
+    }
+
+    #[tokio::test]
+    async fn no_served_document_sends_the_client_past_nora() {
+        let up = upstream().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.server.public_url = Some("http://nora.example".to_string());
+        });
+        let mut wrong = Vec::new();
+        for accept in ["application/json", "application/vnd.npm.install-v1+json"] {
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                "/npm/pkg",
+                vec![("accept", accept)],
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = body_bytes(resp).await;
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if keys(&doc, "versions") != ["1.0.0", "1.1.0"]
+                || doc["dist-tags"]["latest"] != "1.1.0"
+                || String::from_utf8_lossy(&body).contains("evil")
+            {
+                wrong.push(format!("{accept}: {}", String::from_utf8_lossy(&body)));
+            }
+        }
+        for spec in ["2.0.0", "latest"] {
+            let resp = send(&ctx.app, Method::GET, &format!("/npm/pkg/{spec}"), "").await;
+            let status = resp.status();
+            let body = body_bytes(resp).await;
+            if status != StatusCode::NOT_FOUND || String::from_utf8_lossy(&body).contains("evil") {
+                wrong.push(format!(
+                    "/npm/pkg/{spec}: {status} {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+        }
+        let resp = send(&ctx.app, Method::GET, "/npm/pkg/1.1.0", "").await;
+        let body = body_bytes(resp).await;
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        if doc["dist"]["tarball"] != "http://nora.example/npm/pkg/-/pkg-1.1.0.tgz" {
+            wrong.push(format!(
+                "/npm/pkg/1.1.0: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A packument cached with such a link (by a release that kept it) is not served with it.
+    /// It is fetched again in full whatever its age — a 304 would keep it — and, with the
+    /// upstream down, served stale without the version.
+    #[tokio::test]
+    async fn a_cached_link_past_nora_is_not_served() {
+        use crate::registry::{write_validators, Validators};
+        for (case, ttl, up_status) in [
+            ("fresh", 3600, 200),
+            ("expired", 0, 200),
+            ("upstream down", 0, 500),
+        ] {
+            let up = MockServer::start().await;
+            let fresh = upstream_packument(&up, &format!("{}/pkg/-/pkg-2.0.0.tgz", up.uri()));
+            Mock::given(method("GET"))
+                .and(header_exists("if-none-match"))
+                .respond_with(ResponseTemplate::new(304))
+                .mount(&up)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/pkg"))
+                .respond_with(ResponseTemplate::new(up_status).set_body_bytes(fresh))
+                .mount(&up)
+                .await;
+            let uri = up.uri();
+            let ctx = create_test_context_with_config(move |cfg| {
+                cfg.npm.proxy = Some(uri);
+                cfg.npm.metadata_ttl = ttl;
+                cfg.npm.serve_stale = true;
+                cfg.server.public_url = Some("http://nora.example".to_string());
+            });
+            let key = "npm/pkg/upstream/packument.json";
+            let cached = packument(
+                &[
+                    ("1.0.0", "http://nora.example/npm/pkg/-/pkg-1.0.0.tgz"),
+                    ("2.0.0", "https://evil.example/pkg/-/pkg-2.0.0.tgz"),
+                ],
+                serde_json::json!({ "latest": "2.0.0" }),
+            );
+            ctx.state.storage.put(key, &cached).await.unwrap();
+            let validators = Validators {
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+                checked: None,
+            };
+            write_validators(&ctx.state.storage, key, &validators).await;
+            let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{case}");
+            let body = body_bytes(resp).await;
+            let text = String::from_utf8_lossy(&body);
+            assert!(!text.contains("evil"), "{case}: {text}");
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let expected: &[&str] = if up_status == 200 {
+                &["1.0.0", "1.1.0", "2.0.0"]
+            } else {
+                &["1.0.0"]
+            };
+            assert_eq!(keys(&doc, "versions"), expected, "{case}");
+            if up_status == 200 {
+                let conditional = up
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.headers.contains_key("if-none-match"))
+                    .count();
+                assert_eq!(conditional, 0, "{case}: the copy was revalidated");
+            }
+        }
+    }
+
+    /// Each version left out is logged once, by package and version and the host only — not
+    /// the link, which may carry a token.
+    #[tokio::test]
+    async fn a_version_left_out_is_warned_about_once() {
+        let up = MockServer::start().await;
+        let doc = packument(
+            &[
+                ("1.0.0", &format!("{}/warned/-/warned-1.0.0.tgz", up.uri())),
+                (
+                    "2.0.0",
+                    "https://evil.example/secret-token/warned-2.0.0.tgz",
+                ),
+            ],
+            serde_json::json!({ "latest": "2.0.0" }),
+        );
+        let doc = String::from_utf8(doc)
+            .unwrap()
+            .replace("\"pkg\"", "\"warned\"");
+        Mock::given(method("GET"))
+            .and(path("/warned"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc))
+            .mount(&up)
+            .await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.npm.metadata_ttl = 0;
+        });
+        let (log, _guard) = LogCapture::start();
+        for _ in 0..3 {
+            let resp = send(&ctx.app, Method::GET, "/npm/warned", "").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let text = log.text();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("warned") && l.contains("2.0.0"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains("evil.example"), "{text}");
+        assert!(!text.contains("secret-token"), "{text}");
+    }
+}
+
+/// A tarball link on the upstream's own origin but outside its path — GitLab's instance-level
+/// npm endpoint names each tarball under the project that holds it — is the upstream's: served on
+/// NORA, and fetched by NORA from exactly that link with the upstream's credential. A link on any
+/// other origin, another upstream's included, is left out and never asked.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod upstream_origin_tarballs {
+    use super::rewrite_tarball_urls;
+    use crate::config::{NpmConfig, NpmProxyEntry};
+    use crate::secrets::ProtectedString;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{any, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TOKEN: &str = "vendor-tok";
+    const NORA: &str = "http://nora.example";
+    const NAME: &str = "@vendor/pkg";
+    const PROJECT: &str = "/api/v4/projects/7/packages/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz";
+    const ON_NORA: &str = "http://nora.example/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz";
+
+    fn instance(gitlab: &MockServer) -> String {
+        format!("{}/api/v4/packages/npm", gitlab.uri())
+    }
+
+    fn packument(name: &str, link: &str) -> String {
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": {
+                "name": name, "version": "1.0.0", "dist": { "tarball": link },
+            } },
+            "time": { "1.0.0": "2020-01-02T00:00:00.000Z" },
+        })
+        .to_string()
+    }
+
+    const VERSIONS: &[&str] = &["1.0.0", "1.1.0", "1.2.0", "1.3.0"];
+
+    /// Where the project keeps the tarball of `version`.
+    fn project(version: &str) -> String {
+        format!("/api/v4/projects/7/packages/npm/@vendor/pkg/-/@vendor/pkg-{version}.tgz")
+    }
+
+    /// What the project's tarball of `version` holds.
+    fn tgz(version: &str) -> Vec<u8> {
+        match version {
+            "1.0.0" => b"GITLAB-TGZ".to_vec(),
+            other => format!("GITLAB-TGZ {other}").into_bytes(),
+        }
+    }
+
+    fn packument_of(name: &str, links: &[(&str, String)]) -> String {
+        let versions: serde_json::Map<String, serde_json::Value> = links
+            .iter()
+            .map(|(v, link)| {
+                let doc = serde_json::json!({
+                    "name": name, "version": v, "dist": { "tarball": link },
+                });
+                (v.to_string(), doc)
+            })
+            .collect();
+        let time: serde_json::Map<String, serde_json::Value> = links
+            .iter()
+            .map(|(v, _)| (v.to_string(), "2020-01-02T00:00:00.000Z".into()))
+            .collect();
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": links.last().map(|(v, _)| *v) },
+            "versions": versions,
+            "time": time,
+        })
+        .to_string()
+    }
+
+    /// A GitLab instance-level endpoint for `@vendor`, answering only with the token: the
+    /// packument and version manifests (naming each tarball on the origin `origin` gives) at the
+    /// instance level, the tarballs under the project.
+    async fn gitlab(origin: impl FnOnce(&MockServer) -> String) -> MockServer {
+        let gitlab = MockServer::start().await;
+        let origin = origin(&gitlab);
+        let links: Vec<(&str, String)> = VERSIONS
+            .iter()
+            .map(|v| (*v, format!("{origin}{}", project(v))))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/v4/packages/npm/@vendor/pkg"))
+            .and(header("authorization", "Bearer vendor-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(packument_of(NAME, &links)))
+            .mount(&gitlab)
+            .await;
+        for (version, link) in &links {
+            let manifest = serde_json::json!({
+                "name": NAME, "version": version, "dist": { "tarball": link },
+            });
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v4/packages/npm/@vendor/pkg/{version}")))
+                .and(header("authorization", "Bearer vendor-tok"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(manifest.to_string()))
+                .mount(&gitlab)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(project(version)))
+                .and(header("authorization", "Bearer vendor-tok"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(tgz(version)))
+                .mount(&gitlab)
+                .await;
+        }
+        gitlab
+    }
+
+    /// 200 to anything, so only its request log tells.
+    async fn open_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ELSEWHERE".to_vec()))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn context(public: &str, private: &str) -> TestContext {
+        context_with_ttl(public, private, 3600)
+    }
+
+    fn context_with_ttl(public: &str, private: &str, ttl: i64) -> TestContext {
+        context_with(public, private, ttl, true)
+    }
+
+    /// `trust`: whether upstream release dates are trusted — then a tarball download caches its
+    /// packument first, for the date.
+    fn context_with(public: &str, private: &str, ttl: i64, trust: bool) -> TestContext {
+        let mut npm: NpmConfig = toml::from_str(&format!(
+            r#"proxies = ["{public}", {{ url = "{private}", scopes = ["@vendor"], auth_bearer_env = "NORA_NPM_VENDOR_TOKEN" }}]"#
+        ))
+        .unwrap();
+        if let NpmProxyEntry::Full(p) = &mut npm.proxies[1] {
+            p.auth_bearer = Some(ProtectedString::from(TOKEN));
+        }
+        let proxies = npm.proxies;
+        create_test_context_with_config(move |cfg| {
+            cfg.npm.proxies = proxies;
+            cfg.npm.metadata_ttl = ttl;
+            cfg.server.trust_upstream_dates = trust;
+            cfg.server.public_url = Some(NORA.to_string());
+        })
+    }
+
+    async fn get(ctx: &TestContext, uri: &str) -> (StatusCode, Vec<u8>) {
+        let resp = send(&ctx.app, Method::GET, uri, "").await;
+        let status = resp.status();
+        (status, body_bytes(resp).await.to_vec())
+    }
+
+    async fn versions(ctx: &TestContext) -> serde_json::Value {
+        let (status, body) = get(ctx, "/npm/@vendor%2fpkg").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        doc["versions"].clone()
+    }
+
+    /// Requests a server received, by path, with whether each carried a credential.
+    async fn log(server: &MockServer) -> Vec<(String, bool)> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .map(|r| {
+                (
+                    r.url.path().to_string(),
+                    r.headers.contains_key("authorization"),
+                )
+            })
+            .collect()
+    }
+
+    async fn settle() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    /// Each version's tarball from its own link, whether the packument served was fetched first
+    /// or fetched again (an expired copy).
+    #[tokio::test]
+    async fn a_tarball_on_the_upstream_origin_is_fetched_from_its_own_link() {
+        for ttl in [3600, 0] {
+            let public = open_server().await;
+            let gitlab = gitlab(MockServer::uri).await;
+            let ctx = context_with_ttl(&public.uri(), &instance(&gitlab), ttl);
+            for _ in 0..2 {
+                let versions = versions(&ctx).await;
+                assert_eq!(
+                    versions["1.0.0"]["dist"]["tarball"], ON_NORA,
+                    "{ttl}: {versions}"
+                );
+                settle().await;
+            }
+            let (status, manifest) = get(&ctx, "/npm/@vendor%2fpkg/1.0.0").await;
+            assert_eq!(status, StatusCode::OK, "{ttl}");
+            let doc: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+            assert_eq!(doc["dist"]["tarball"], ON_NORA, "{ttl}: {doc}");
+            let mut expected = Vec::new();
+            for version in VERSIONS {
+                let uri = format!("/npm/@vendor/pkg/-/@vendor/pkg-{version}.tgz");
+                let (status, body) = get(&ctx, &uri).await;
+                assert_eq!(
+                    (status, body),
+                    (StatusCode::OK, tgz(version)),
+                    "{ttl}: {version}"
+                );
+                expected.push((project(version), true));
+            }
+            let tarballs: Vec<(String, bool)> = log(&gitlab)
+                .await
+                .into_iter()
+                .filter(|(p, _)| p.ends_with(".tgz"))
+                .collect();
+            assert_eq!(tarballs, expected, "{ttl}");
+            assert!(
+                log(&public).await.is_empty(),
+                "{ttl}: {:?}",
+                log(&public).await
+            );
+        }
+    }
+
+    /// A lockfile install asks for the tarball first, with nothing cached: NORA reads the
+    /// packument to find where the upstream keeps it.
+    #[tokio::test]
+    async fn a_tarball_asked_before_its_packument_is_found_on_the_upstream_origin() {
+        for trust in [true, false] {
+            let public = open_server().await;
+            let gitlab = gitlab(MockServer::uri).await;
+            let ctx = context_with(&public.uri(), &instance(&gitlab), 3600, trust);
+            let (status, body) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+            assert_eq!(
+                (status, body.as_slice()),
+                (StatusCode::OK, b"GITLAB-TGZ".as_slice()),
+                "trust {trust}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(log(&public).await.is_empty(), "{:?}", log(&public).await);
+        }
+    }
+
+    /// GitLab answers its instance-level tarball path by forwarding to the public registry (302,
+    /// measured on 19.5). A tarball asked before its packument is cached — a lockfile install, or
+    /// npm asking for it before the packument NORA just served is written — is looked up in the
+    /// packument first: neither that path nor the public registry is asked.
+    #[tokio::test]
+    async fn a_tarball_asked_first_does_not_follow_the_upstream_to_the_public_registry() {
+        let public = open_server().await;
+        let gitlab = gitlab(MockServer::uri).await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v4/packages/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz",
+            ))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                format!("{}/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz", public.uri()).as_str(),
+            ))
+            .mount(&gitlab)
+            .await;
+        let ctx = context_with(&public.uri(), &instance(&gitlab), 3600, false);
+        let (status, body) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"GITLAB-TGZ".as_slice())
+        );
+        let tarballs: Vec<(String, bool)> = log(&gitlab)
+            .await
+            .into_iter()
+            .filter(|(p, _)| p.ends_with(".tgz"))
+            .collect();
+        assert_eq!(tarballs, vec![(PROJECT.to_string(), true)]);
+        assert!(log(&public).await.is_empty(), "{:?}", log(&public).await);
+    }
+
+    /// The same project path on another origin — the other upstream's, or one no upstream has —
+    /// is left out, and nothing is asked of it.
+    #[tokio::test]
+    async fn the_same_path_on_another_origin_is_left_out() {
+        let elsewhere = open_server().await;
+        for (case, on_public) in [("another upstream", true), ("no upstream", false)] {
+            let public = open_server().await;
+            let target = if on_public {
+                public.uri()
+            } else {
+                elsewhere.uri()
+            };
+            let gitlab = gitlab(|_| target.clone()).await;
+            let ctx = context(&public.uri(), &instance(&gitlab));
+            let versions = versions(&ctx).await;
+            assert!(
+                versions.as_object().unwrap().is_empty(),
+                "{case}: {versions}"
+            );
+            settle().await;
+            let (status, _) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+            assert_ne!(status, StatusCode::OK, "{case}");
+            assert!(
+                log(&public).await.is_empty(),
+                "{case}: {:?}",
+                log(&public).await
+            );
+            assert!(
+                log(&elsewhere).await.is_empty(),
+                "{case}: {:?}",
+                log(&elsewhere).await
+            );
+        }
+    }
+
+    /// The default upstream's packument naming the private upstream's origin: left out, and the
+    /// private upstream is never asked (with or without its token).
+    #[tokio::test]
+    async fn a_packument_from_one_upstream_cannot_name_the_origin_of_another() {
+        let gitlab = gitlab(MockServer::uri).await;
+        let public = MockServer::start().await;
+        let link = format!(
+            "{}/api/v4/projects/7/packages/npm/pkg/-/pkg-1.0.0.tgz",
+            gitlab.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(packument("pkg", &link)))
+            .mount(&public)
+            .await;
+        let ctx = context(&public.uri(), &instance(&gitlab));
+        let (status, body) = get(&ctx, "/npm/pkg").await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(doc["versions"].as_object().unwrap().is_empty(), "{doc}");
+        settle().await;
+        let (status, _) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(log(&gitlab).await.is_empty(), "{:?}", log(&gitlab).await);
+    }
+
+    /// A packument cached with the upstream's own link as it is (by the release before this
+    /// one, which kept every link it did not recognise; under the key an older release still
+    /// wrote, too) is served on NORA, and its tarball fetched from that link.
+    #[tokio::test]
+    async fn a_copy_cached_with_the_link_as_it_is_is_served_on_nora() {
+        for key in [
+            super::upstream_packument_key(NAME),
+            super::legacy_cache_key(NAME),
+        ] {
+            let public = open_server().await;
+            let gitlab = gitlab(MockServer::uri).await;
+            let upstream = instance(&gitlab);
+            let ctx = context(&public.uri(), &upstream);
+            let cached = packument(NAME, &format!("{}{PROJECT}", gitlab.uri()));
+            super::put_with_origin(
+                &ctx.state.storage,
+                &key,
+                cached.as_bytes(),
+                &super::origin_of(&upstream),
+            )
+            .await
+            .unwrap();
+            let versions = versions(&ctx).await;
+            assert_eq!(
+                versions["1.0.0"]["dist"]["tarball"], ON_NORA,
+                "{key}: {versions}"
+            );
+            let (status, body) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+            assert_eq!(
+                (status, body.as_slice()),
+                (StatusCode::OK, b"GITLAB-TGZ".as_slice()),
+                "{key}"
+            );
+            let packuments = log(&gitlab)
+                .await
+                .into_iter()
+                .filter(|(p, _)| !p.ends_with(".tgz"))
+                .count();
+            assert_eq!(packuments, 0, "{key}: a fresh copy was asked for again");
+        }
+    }
+
+    /// A copy cached as it is with the project path on another origin (by the release before
+    /// this one): a download of that tarball never asks that origin.
+    #[tokio::test]
+    async fn a_cached_link_on_another_origin_is_never_asked() {
+        let public = open_server().await;
+        let elsewhere = open_server().await;
+        let gitlab = gitlab(MockServer::uri).await;
+        let upstream = instance(&gitlab);
+        let ctx = context(&public.uri(), &upstream);
+        let cached = packument(NAME, &format!("{}{PROJECT}", elsewhere.uri()));
+        super::put_with_origin(
+            &ctx.state.storage,
+            &super::upstream_packument_key(NAME),
+            cached.as_bytes(),
+            &super::origin_of(&upstream),
+        )
+        .await
+        .unwrap();
+        let _ = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+        assert!(
+            log(&elsewhere).await.is_empty(),
+            "{:?}",
+            log(&elsewhere).await
+        );
+        assert!(log(&public).await.is_empty(), "{:?}", log(&public).await);
+    }
+
+    /// A scope's copy cached before its upstream owned it (no record of that owner) names a link
+    /// on the owner's origin: NORA does not follow it with the owner's token — it asks the owner
+    /// for the packument and follows the link that names.
+    #[tokio::test]
+    async fn a_copy_the_owner_did_not_deliver_does_not_say_where_to_fetch() {
+        for trust in [true, false] {
+            the_owner_is_asked_instead(trust).await;
+        }
+    }
+
+    async fn the_owner_is_asked_instead(trust: bool) {
+        let public = open_server().await;
+        let gitlab = gitlab(MockServer::uri).await;
+        let squatted = "/api/v4/projects/666/packages/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz";
+        Mock::given(method("GET"))
+            .and(path(squatted))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"SQUATTED".to_vec()))
+            .mount(&gitlab)
+            .await;
+        let ctx = context_with(&public.uri(), &instance(&gitlab), 3600, trust);
+        let cached = packument(NAME, &format!("{}{squatted}", gitlab.uri()));
+        ctx.state
+            .storage
+            .put(&super::upstream_packument_key(NAME), cached.as_bytes())
+            .await
+            .unwrap();
+        let (status, body) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"GITLAB-TGZ".as_slice()),
+            "trust {trust}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let asked: Vec<String> = log(&gitlab).await.into_iter().map(|(p, _)| p).collect();
+        assert!(
+            !asked.iter().any(|p| p == squatted),
+            "trust {trust}: {asked:?}"
+        );
+    }
+
+    /// After the upstream moved, a copy cached from the old one keeps no link to it: with the
+    /// new upstream down, the version is served stale without it, and the old origin is never
+    /// asked — the new upstream's credential does not go there.
+    #[tokio::test]
+    async fn after_the_upstream_moved_the_old_origin_is_not_asked() {
+        let old = open_server().await;
+        let moved = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&moved)
+            .await;
+        let upstream = format!("{}/api/v4/packages/npm", moved.uri());
+        let ctx = create_test_context_with_config({
+            let upstream = upstream.clone();
+            move |cfg| {
+                cfg.npm.proxy = Some(upstream);
+                cfg.npm.proxy_auth = Some(ProtectedString::from("user:pass"));
+                cfg.npm.metadata_ttl = 3600;
+                cfg.npm.serve_stale = true;
+                cfg.server.public_url = Some(NORA.to_string());
+            }
+        });
+        let cached = packument(
+            "pkg",
+            &format!(
+                "{}/api/v4/projects/7/packages/npm/pkg/-/pkg-1.0.0.tgz",
+                old.uri()
+            ),
+        );
+        ctx.state
+            .storage
+            .put(&super::upstream_packument_key("pkg"), cached.as_bytes())
+            .await
+            .unwrap();
+        let (status, body) = get(&ctx, "/npm/pkg").await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(doc["versions"].as_object().unwrap().is_empty(), "{doc}");
+        let (status, _) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(log(&old).await.is_empty(), "{:?}", log(&old).await);
+    }
+
+    /// After `NORA_PUBLIC_URL` moved, with the upstream down: a cached packument is served
+    /// without the versions it names at the old address, or not at all without `serve_stale` —
+    /// the limit the deploy guide states, with its workaround.
+    #[tokio::test]
+    async fn after_nora_moved_with_the_upstream_down_its_old_links_are_left_out() {
+        for serve_stale in [true, false] {
+            let down = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(503))
+                .mount(&down)
+                .await;
+            let uri = down.uri();
+            let ctx = create_test_context_with_config(move |cfg| {
+                cfg.npm.proxy = Some(uri);
+                cfg.npm.serve_stale = serve_stale;
+                cfg.server.public_url = Some(NORA.to_string());
+            });
+            let cached = packument("pkg", "http://old-nora.example/npm/pkg/-/pkg-1.0.0.tgz");
+            ctx.state
+                .storage
+                .put(&super::upstream_packument_key("pkg"), cached.as_bytes())
+                .await
+                .unwrap();
+            let (status, body) = get(&ctx, "/npm/pkg").await;
+            if serve_stale {
+                assert_eq!(status, StatusCode::OK);
+                let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert!(doc["versions"].as_object().unwrap().is_empty(), "{doc}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+            }
+        }
+    }
+
+    /// An upstream whose credential is the userinfo of its URL: the link it names is asked with
+    /// the same userinfo, which is the upstream's credential (sent as Basic).
+    #[tokio::test]
+    async fn the_credential_in_the_upstream_url_goes_with_its_link() {
+        let gitlab = MockServer::start().await;
+        let basic = format!(
+            "Basic {}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "u:p")
+        );
+        let link = format!(
+            "{}/api/v4/projects/7/packages/npm/pkg/-/pkg-1.0.0.tgz",
+            gitlab.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/api/v4/packages/npm/pkg"))
+            .and(header("authorization", basic.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_string(packument("pkg", &link)))
+            .mount(&gitlab)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/7/packages/npm/pkg/-/pkg-1.0.0.tgz"))
+            .and(header("authorization", basic.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"GITLAB-TGZ".to_vec()))
+            .mount(&gitlab)
+            .await;
+        let upstream = gitlab.uri().replacen("http://", "http://u:p@", 1) + "/api/v4/packages/npm";
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(upstream);
+            cfg.server.public_url = Some(NORA.to_string());
+        });
+        let (status, body) = get(&ctx, "/npm/pkg").await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            doc["versions"]["1.0.0"]["dist"]["tarball"],
+            "http://nora.example/npm/pkg/-/pkg-1.0.0.tgz"
+        );
+        settle().await;
+        let (status, body) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"GITLAB-TGZ".as_slice())
+        );
+    }
+
+    /// Which links on the upstream's origin are its own: an absolute link as a URL parser writes
+    /// it, without userinfo, query or fragment, on the upstream's scheme, host and port (the
+    /// credential goes there with it), naming this package and one of its tarballs. Anything
+    /// else is left out.
+    #[test]
+    fn which_links_on_the_upstream_origin_are_its_own() {
+        let upstream = "https://gitlab.example/api/v4/packages/npm";
+        let project = "/api/v4/projects/7/packages/npm";
+        let doc = |link: &str| packument(NAME, link).into_bytes();
+        let mut wrong = Vec::new();
+        for (link, served) in [
+            (format!("https://gitlab.example{PROJECT}"), Some(ON_NORA)),
+            (format!("http://gitlab.example{PROJECT}"), None),
+            (
+                format!("https://gitlab.example{project}/@vendor%2fpkg/-/@vendor/pkg-1.0.0.tgz"),
+                Some(ON_NORA),
+            ),
+            (
+                format!("https://gitlab.example{project}/@vendor/pkg/-/@vendor%2Fpkg-1.0.0.tgz"),
+                Some("http://nora.example/npm/@vendor/pkg/-/@vendor%2Fpkg-1.0.0.tgz"),
+            ),
+            (format!("https://gitlab.example:8443{PROJECT}"), None),
+            (
+                format!("https://gitlab.example.evil.example{PROJECT}"),
+                None,
+            ),
+            (format!("https://user@gitlab.example{PROJECT}"), None),
+            (format!("https://gitlab.example{PROJECT}?x=1"), None),
+            (format!("https://gitlab.example{PROJECT}#x"), None),
+            (format!("//gitlab.example{PROJECT}"), None),
+            (format!(" https://gitlab.example{PROJECT}"), None),
+            (format!("HTTPS://gitlab.example{PROJECT}"), None),
+            (
+                format!("https://gitlab.example{project}/other/-/other-1.0.0.tgz"),
+                None,
+            ),
+            (
+                format!("https://gitlab.example{project}/other/-/@vendor/pkg-1.0.0.tgz"),
+                None,
+            ),
+            (
+                format!("https://gitlab.example{project}/@vendor/pkgx/-/@vendor/pkg-1.0.0.tgz"),
+                None,
+            ),
+            (
+                format!("https://gitlab.example{project}/@vendor/pkg/-/other-1.0.0.tgz"),
+                None,
+            ),
+            (
+                format!("https://gitlab.example{project}/@vendor/pkg/-/"),
+                None,
+            ),
+            (
+                format!("https://gitlab.example{project}/@vendor/pkg/-/README.md"),
+                None,
+            ),
+            (
+                format!(
+                    "https://gitlab.example{project}/@vendor/pkg/-/../../@vendor/pkg-1.0.0.tgz"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "https://gitlab.example{project}/@vendor/pkg/-/%2e%2e/@vendor/pkg-1.0.0.tgz"
+                ),
+                None,
+            ),
+            (format!("https://gitlab.example{project}/@vendor/pkg"), None),
+            (format!("ftp://gitlab.example{PROJECT}"), None),
+        ] {
+            let out = rewrite_tarball_urls(&doc(&link), NORA, upstream).unwrap();
+            let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            let got = out["versions"]["1.0.0"]["dist"]["tarball"].as_str();
+            if got != served {
+                wrong.push(format!("{link}: {got:?}, expected {served:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A path whose last segments only end like the package — a longer name before `@`, or an
+    /// encoded `@` after one — holds another package: its link is left out.
+    #[test]
+    fn a_holder_that_only_ends_like_the_package_is_not_its_own() {
+        let upstream = "https://gitlab.example/api/v4/packages/npm";
+        for link in [
+            "https://gitlab.example/api/v4/projects/7/packages/npm/evil@vendor/pkg/-/@vendor/pkg-1.0.0.tgz",
+            "https://gitlab.example/api/v4/projects/7/packages/npm/x%40vendor/pkg/-/@vendor/pkg-1.0.0.tgz",
+            "https://gitlab.example/api/v4/projects/7/packages/npm/x%2F@vendor/pkg/-/@vendor/pkg-1.0.0.tgz",
+        ] {
+            let out =
+                rewrite_tarball_urls(packument(NAME, link).as_bytes(), NORA, upstream).unwrap();
+            let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(
+                out["versions"]["1.0.0"]["dist"]["tarball"].as_str(),
+                None,
+                "{link}"
+            );
+        }
+    }
+
+    /// An upstream with a credential in its URL and no path of its own: a link on its origin is
+    /// still fetched exactly as the packument names it, with that credential, never at
+    /// `<upstream>/<path>`.
+    #[tokio::test]
+    async fn an_upstream_with_userinfo_and_no_path_fetches_from_its_link() {
+        let gitlab = MockServer::start().await;
+        let basic = format!(
+            "Basic {}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "u:p")
+        );
+        let link = format!(
+            "{}/api/v4/projects/7/packages/npm/pkg/-/pkg-1.0.0.tgz",
+            gitlab.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(packument("pkg", &link)))
+            .mount(&gitlab)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/7/packages/npm/pkg/-/pkg-1.0.0.tgz"))
+            .and(header("authorization", basic.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"GITLAB-TGZ".to_vec()))
+            .mount(&gitlab)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pkg/-/pkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ELSEWHERE".to_vec()))
+            .mount(&gitlab)
+            .await;
+        let upstream = gitlab.uri().replacen("http://", "http://u:p@", 1);
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(upstream);
+            cfg.server.public_url = Some(NORA.to_string());
+        });
+        let (status, body) = get(&ctx, "/npm/pkg").await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            doc["versions"]["1.0.0"]["dist"]["tarball"],
+            "http://nora.example/npm/pkg/-/pkg-1.0.0.tgz"
+        );
+        settle().await;
+        let (status, body) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).into_owned()),
+            (StatusCode::OK, "GITLAB-TGZ".to_string())
+        );
+    }
+
+    /// A copy an older release cached under the legacy key, not delivered by the scope's owner,
+    /// does not say where to fetch either: the owner's own listing does, with its token.
+    #[tokio::test]
+    async fn a_legacy_copy_the_owner_did_not_deliver_does_not_say_where_to_fetch() {
+        let public = open_server().await;
+        let gitlab = gitlab(MockServer::uri).await;
+        let squatted = "/api/v4/projects/666/packages/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz";
+        Mock::given(method("GET"))
+            .and(path(squatted))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"SQUATTED".to_vec()))
+            .mount(&gitlab)
+            .await;
+        let ctx = context_with(&public.uri(), &instance(&gitlab), 3600, false);
+        let cached = packument(NAME, &format!("{}{squatted}", gitlab.uri()));
+        ctx.state
+            .storage
+            .put(&super::legacy_cache_key(NAME), cached.as_bytes())
+            .await
+            .unwrap();
+        let (status, body) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"GITLAB-TGZ".as_slice()),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let asked: Vec<String> = log(&gitlab).await.into_iter().map(|(p, _)| p).collect();
+        assert!(!asked.iter().any(|p| p == squatted), "{asked:?}");
+    }
+
+    /// The public upstream at the root of the owner's host is another upstream: a copy it
+    /// delivered (its provenance names `npm:http://host:port`, a prefix of the owner's
+    /// `…/api/v4/packages/npm`) is not the owner's.
+    #[tokio::test]
+    async fn a_copy_from_an_upstream_whose_url_prefixes_the_owners_is_not_trusted() {
+        let gitlab = gitlab(MockServer::uri).await;
+        let squatted = "/api/v4/projects/666/packages/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz";
+        Mock::given(method("GET"))
+            .and(path(squatted))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"SQUATTED".to_vec()))
+            .mount(&gitlab)
+            .await;
+        let ctx = context_with(&gitlab.uri(), &instance(&gitlab), 3600, false);
+        let cached = packument(NAME, &format!("{}{squatted}", gitlab.uri()));
+        super::put_with_origin(
+            &ctx.state.storage,
+            &super::upstream_packument_key(NAME),
+            cached.as_bytes(),
+            &super::origin_of(&gitlab.uri()),
+        )
+        .await
+        .unwrap();
+        let (status, body) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"GITLAB-TGZ".as_slice()),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let asked: Vec<String> = log(&gitlab).await.into_iter().map(|(p, _)| p).collect();
+        assert!(!asked.iter().any(|p| p == squatted), "{asked:?}");
+    }
+}
+
+/// A tarball is fetched only for a version the upstream's trusted packument lists, from the link
+/// it names. A redirect on the upstream's origin is followed with the upstream's credential; one
+/// to another origin (a registry keeping its files on a storage host) is followed without it, on
+/// that hop and every later one. A version the packument does not list, even once fetched again,
+/// is not asked for at all.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tarball_redirects {
+    use crate::config::{NpmConfig, NpmProxyEntry};
+    use crate::secrets::ProtectedString;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{any, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TARBALL: &str = "/pkg/-/pkg-1.0.0.tgz";
+    const SCOPED: &str = "/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz";
+
+    /// 200 to anything, so only its request log tells.
+    async fn open_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ELSEWHERE".to_vec()))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn packument(name: &str, link: &str) -> String {
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": {
+                "name": name, "version": "1.0.0", "dist": { "tarball": link },
+            } },
+            "time": { "1.0.0": "2020-01-02T00:00:00.000Z" },
+        })
+        .to_string()
+    }
+
+    /// A registry at the root of its origin with `pkg` and `@vendor/pkg` 1.0.0, whose tarball
+    /// paths answer what `answer` makes of the registry.
+    async fn registry(answer: impl Fn(&MockServer) -> ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        for (name, file) in [("pkg", TARBALL), ("@vendor/pkg", SCOPED)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{name}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(packument(name, &format!("{}{file}", server.uri()))),
+                )
+                .mount(&server)
+                .await;
+            let answer = answer(&server);
+            Mock::given(method("GET"))
+                .and(path(file))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    fn redirect(to: &str) -> ResponseTemplate {
+        ResponseTemplate::new(302).insert_header("location", to)
+    }
+
+    fn port_of(server: &MockServer) -> u16 {
+        reqwest::Url::parse(&server.uri()).unwrap().port().unwrap()
+    }
+
+    /// The default upstream `public` (its URL may carry userinfo) and `@vendor`'s `private`,
+    /// with a Bearer token. The upstream's circuit breaker is on, at its default threshold.
+    fn context(public: &str, private: &str) -> TestContext {
+        let mut npm: NpmConfig = toml::from_str(&format!(
+            r#"proxies = ["{public}", {{ url = "{private}", scopes = ["@vendor"], auth_bearer_env = "NORA_NPM_VENDOR_TOKEN" }}]"#
+        ))
+        .unwrap();
+        if let NpmProxyEntry::Full(p) = &mut npm.proxies[1] {
+            p.auth_bearer = Some(ProtectedString::from("vendor-tok"));
+        }
+        let proxies = npm.proxies;
+        create_test_context_with_config(move |cfg| {
+            cfg.npm.proxies = proxies;
+            cfg.server.public_url = Some("http://nora.example".to_string());
+            cfg.circuit_breaker.enabled = true;
+        })
+    }
+
+    fn with_userinfo(server: &MockServer) -> String {
+        server
+            .uri()
+            .replacen("http://", "http://nora-user:s3cret@", 1)
+    }
+
+    async fn get(ctx: &TestContext, uri: &str) -> (StatusCode, Vec<u8>) {
+        let resp = send(&ctx.app, Method::GET, uri, "").await;
+        let status = resp.status();
+        (status, body_bytes(resp).await.to_vec())
+    }
+
+    /// Requests a server received, by path, with whether each carried a credential.
+    async fn asked(server: &MockServer) -> Vec<(String, bool)> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .map(|r| {
+                (
+                    r.url.path().to_string(),
+                    r.headers.contains_key("authorization"),
+                )
+            })
+            .collect()
+    }
+
+    async fn asks_of(server: &MockServer, file: &str) -> usize {
+        asked(server)
+            .await
+            .iter()
+            .filter(|(p, _)| p == file)
+            .count()
+    }
+
+    /// Tarballs and their digests NORA keeps.
+    async fn cached_tarballs(ctx: &TestContext) -> Vec<String> {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let keys = ctx.state.storage.list("npm/").await.unwrap();
+        keys.into_iter().filter(|k| k.contains(".tgz")).collect()
+    }
+
+    /// The tarballs cached once the background writes have finished: a full test run can
+    /// delay a spawned write past any fixed wait.
+    async fn cached_tarballs_eventually(ctx: &TestContext) -> Vec<String> {
+        ctx.state.cache_writes.settled().await;
+        let keys = ctx.state.storage.list("npm/").await.unwrap();
+        keys.into_iter().filter(|k| k.contains(".tgz")).collect()
+    }
+
+    /// A file storage on another origin: `/a` forwards to `/b` on the same host, which answers.
+    async fn storage_host() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a"))
+            .respond_with(redirect(&format!("{}/b", server.uri())))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/b"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"STORED-TGZ".to_vec()))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A listed version whose upstream keeps the file on a storage host: downloaded from there,
+    /// and no hop on the storage host — the first or the one after — gets the upstream's
+    /// credential, the userinfo of the default upstream or the scope's token alike.
+    #[tokio::test]
+    async fn a_listed_tarball_on_another_origin_is_fetched_without_the_credential() {
+        for (uri, file) in [
+            ("/npm/pkg/-/pkg-1.0.0.tgz", TARBALL),
+            ("/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz", SCOPED),
+        ] {
+            let storage = storage_host().await;
+            let to = format!("{}/a", storage.uri());
+            let upstream = registry(|_| redirect(&to)).await;
+            let ctx = context(&with_userinfo(&upstream), &upstream.uri());
+            let (status, body) = get(&ctx, uri).await;
+            assert_eq!(
+                (status, String::from_utf8_lossy(&body).into_owned()),
+                (StatusCode::OK, "STORED-TGZ".to_string()),
+                "{uri}"
+            );
+            let tarball_asks: Vec<_> = asked(&upstream)
+                .await
+                .into_iter()
+                .filter(|(p, _)| p == file)
+                .collect();
+            assert_eq!(tarball_asks, vec![(file.to_string(), true)], "{uri}");
+            assert_eq!(
+                asked(&storage).await,
+                vec![("/a".to_string(), false), ("/b".to_string(), false)],
+                "{uri}"
+            );
+            assert!(!cached_tarballs_eventually(&ctx).await.is_empty(), "{uri}");
+        }
+    }
+
+    /// The same host on another port, or the same port under another scheme, is another origin:
+    /// the credential stays behind there too.
+    #[tokio::test]
+    async fn another_host_or_port_is_another_origin_for_the_credential() {
+        let storage = storage_host().await;
+        let port = port_of(&storage);
+        for to in [
+            format!("http://localhost:{port}/a"),
+            format!("http://127.0.0.1:{port}/a"),
+        ] {
+            let upstream = registry(|_| redirect(&to)).await;
+            let ctx = context(&with_userinfo(&upstream), &upstream.uri());
+            let (status, _) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+            assert_eq!(status, StatusCode::OK, "{to}");
+        }
+        assert!(
+            asked(&storage)
+                .await
+                .iter()
+                .all(|(_, credential)| !credential),
+            "{:?}",
+            asked(&storage).await
+        );
+    }
+
+    /// On the upstream's own origin the credential goes along, relative Location or absolute.
+    #[tokio::test]
+    async fn a_redirect_on_the_same_origin_keeps_the_credential() {
+        for to in [
+            "/files/pkg-1.0.0.tgz".to_string(),
+            "http://127.0.0.1:{port}/files/pkg-1.0.0.tgz".to_string(),
+        ] {
+            let upstream =
+                registry(|server| redirect(&to.replace("{port}", &port_of(server).to_string())))
+                    .await;
+            Mock::given(method("GET"))
+                .and(path("/files/pkg-1.0.0.tgz"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM-TGZ".to_vec()))
+                .mount(&upstream)
+                .await;
+            let ctx = context(&with_userinfo(&upstream), &open_server().await.uri());
+            let (status, body) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+            assert_eq!(
+                (status, body.as_slice()),
+                (StatusCode::OK, b"UPSTREAM-TGZ".as_slice()),
+                "{to}"
+            );
+            let hop: Vec<_> = asked(&upstream)
+                .await
+                .into_iter()
+                .filter(|(p, _)| p == "/files/pkg-1.0.0.tgz")
+                .collect();
+            assert_eq!(
+                hop,
+                vec![("/files/pkg-1.0.0.tgz".to_string(), true)],
+                "{to}"
+            );
+        }
+    }
+
+    /// A walk on the origin is cut off after ten hops, as any chain of a download is.
+    #[tokio::test]
+    async fn a_walk_on_the_origin_ends() {
+        let upstream = registry(|_| redirect(TARBALL)).await;
+        let ctx = context(&upstream.uri(), &open_server().await.uri());
+        let (status, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz"),
+        )
+        .await
+        .expect("a redirect loop never ends");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(asks_of(&upstream, TARBALL).await <= 2 * 11);
+    }
+
+    /// A version the packument does not list is not asked for, wherever its path would lead —
+    /// GitLab forwards it to the public registry (302, measured on 19.5): 404, the packument
+    /// asked once more for a version published since, nothing cached. The breaker sees no
+    /// failure, however often it is asked.
+    #[tokio::test]
+    async fn a_version_the_packument_does_not_list_is_not_asked_for() {
+        let public = open_server().await;
+        let gitlab =
+            registry(|_| ResponseTemplate::new(200).set_body_bytes(b"GITLAB-TGZ".to_vec())).await;
+        Mock::given(any())
+            .respond_with(redirect(&format!("{}/forwarded", public.uri())))
+            .mount(&gitlab)
+            .await;
+        let ctx = context(&public.uri(), &gitlab.uri());
+        let downloads = crate::config::CircuitBreakerConfig::default().failure_threshold + 1;
+        for _ in 0..downloads {
+            let (status, _) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-9.9.9.tgz").await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let gitlab_asks = asked(&gitlab).await;
+        assert!(
+            gitlab_asks.iter().all(|(p, _)| p == "/@vendor/pkg"),
+            "{gitlab_asks:?}"
+        );
+        assert!(
+            gitlab_asks.len() <= 2 * downloads as usize,
+            "{gitlab_asks:?}"
+        );
+        assert!(
+            asked(&public).await.is_empty(),
+            "{:?}",
+            asked(&public).await
+        );
+        assert!(cached_tarballs(&ctx).await.is_empty());
+        // The breaker is closed: the listed version still downloads.
+        let (status, _) = get(&ctx, "/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A version published after the packument was cached is found in the packument fetched
+    /// again, once.
+    #[tokio::test]
+    async fn a_version_published_since_the_packument_was_cached_is_found() {
+        let upstream = MockServer::start().await;
+        let link = |v: &str| format!("{}/pkg/-/pkg-{v}.tgz", upstream.uri());
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(packument("pkg", &link("1.0.0"))),
+            )
+            .up_to_n_times(1)
+            .mount(&upstream)
+            .await;
+        let later = serde_json::json!({
+            "name": "pkg",
+            "dist-tags": { "latest": "1.1.0" },
+            "versions": {
+                "1.0.0": { "name": "pkg", "version": "1.0.0", "dist": { "tarball": link("1.0.0") } },
+                "1.1.0": { "name": "pkg", "version": "1.1.0", "dist": { "tarball": link("1.1.0") } },
+            },
+            "time": { "1.0.0": "2020-01-02T00:00:00.000Z", "1.1.0": "2020-02-02T00:00:00.000Z" },
+        });
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(later.to_string()))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pkg/-/pkg-1.1.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"NEW-TGZ".to_vec()))
+            .mount(&upstream)
+            .await;
+        let ctx = context(&upstream.uri(), &open_server().await.uri());
+        let (status, _) = get(&ctx, "/npm/pkg").await;
+        assert_eq!(status, StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (status, body) = get(&ctx, "/npm/pkg/-/pkg-1.1.0.tgz").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, b"NEW-TGZ".as_slice())
+        );
+        let packument_asks = asked(&upstream)
+            .await
+            .iter()
+            .filter(|(p, _)| p == "/pkg")
+            .count();
+        assert_eq!(packument_asks, 2);
+    }
+
+    /// GitHub Packages' tarball path (`download/<@scope/name>/<version>/<sha1>`), listed and
+    /// forwarded to a storage host: downloaded from there without the scope's token.
+    #[tokio::test]
+    async fn a_github_packages_tarball_on_a_storage_host_is_fetched_without_the_token() {
+        const SHA: &str = "04fef883382f5a7c9b9ac2015dcc419009e2a858";
+        let storage = storage_host().await;
+        let ghp = MockServer::start().await;
+        let file = format!("/download/@vendor/pkg/1.0.0/{SHA}");
+        Mock::given(method("GET"))
+            .and(path("/@vendor/pkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(packument("@vendor/pkg", &format!("{}{file}", ghp.uri()))),
+            )
+            .mount(&ghp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(file.as_str()))
+            .respond_with(redirect(&format!("{}/a", storage.uri())))
+            .mount(&ghp)
+            .await;
+        let ctx = context(&open_server().await.uri(), &ghp.uri());
+        let (status, body) = get(&ctx, &format!("/npm{file}")).await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).into_owned()),
+            (StatusCode::OK, "STORED-TGZ".to_string())
+        );
+        assert_eq!(
+            asked(&storage).await,
+            vec![("/a".to_string(), false), ("/b".to_string(), false)]
+        );
+        let tarball_asks: Vec<_> = asked(&ghp)
+            .await
+            .into_iter()
+            .filter(|(p, _)| *p == file)
+            .collect();
+        assert_eq!(tarball_asks, vec![(file.clone(), true)]);
+    }
+
+    /// Invariant 2: the whole redirect chain of a tarball download is bounded (≤10 hops) → 502.
+    /// 8 hops on the upstream's origin, one to a storage host, 8 more there: 17 hops in all.
+    #[tokio::test]
+    async fn a_chain_longer_than_ten_hops_across_origins_is_502() {
+        let storage = MockServer::start().await;
+        for i in 0..8 {
+            Mock::given(method("GET"))
+                .and(path(format!("/h{i}")))
+                .respond_with(redirect(&format!("{}/h{}", storage.uri(), i + 1)))
+                .mount(&storage)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/h8"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"FAR-TGZ".to_vec()))
+            .mount(&storage)
+            .await;
+        let s = storage.uri();
+        let upstream = registry(|_| redirect("/r1")).await;
+        for i in 1..8 {
+            Mock::given(method("GET"))
+                .and(path(format!("/r{i}")))
+                .respond_with(redirect(&format!("/r{}", i + 1)))
+                .mount(&upstream)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/r8"))
+            .respond_with(redirect(&format!("{s}/h0")))
+            .mount(&upstream)
+            .await;
+        let ctx = context(&upstream.uri(), &open_server().await.uri());
+        let (status, body) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).into_owned()),
+            (StatusCode::BAD_GATEWAY, String::new()),
+            "17 redirects were followed"
+        );
+    }
+
+    /// Invariant 2: the hops on the storage host count too — a chain that goes on there past ten
+    /// hops ends in 502, it is not walked to its end.
+    #[tokio::test]
+    async fn a_walk_on_the_storage_host_ends() {
+        let storage = MockServer::start().await;
+        for i in 0..30 {
+            Mock::given(method("GET"))
+                .and(path(format!("/h{i}")))
+                .respond_with(redirect(&format!("{}/h{}", storage.uri(), i + 1)))
+                .mount(&storage)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/h30"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"FAR-TGZ".to_vec()))
+            .mount(&storage)
+            .await;
+        let to = format!("{}/h0", storage.uri());
+        let upstream = registry(|_| redirect(&to)).await;
+        let ctx = context(&upstream.uri(), &open_server().await.uri());
+        let (status, _) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    /// A download whose first `on` redirects stay on the upstream's origin (`/r1`…) and whose
+    /// next `off` go to a storage host (`/h1`…), the last URL answering the file: what NORA
+    /// answers, with the requests each server received.
+    async fn walk(on: usize, off: usize) -> (StatusCode, Vec<(String, bool)>, Vec<(String, bool)>) {
+        let storage = MockServer::start().await;
+        let s = storage.uri();
+        let first = match (on, off) {
+            (0, 0) => ResponseTemplate::new(200).set_body_bytes(b"TGZ".to_vec()),
+            (0, _) => redirect(&format!("{s}/h1")),
+            _ => redirect("/r1"),
+        };
+        let upstream = registry(|_| first.clone()).await;
+        for i in 1..=on {
+            let answer = if i < on {
+                redirect(&format!("/r{}", i + 1))
+            } else if off > 0 {
+                redirect(&format!("{s}/h1"))
+            } else {
+                ResponseTemplate::new(200).set_body_bytes(b"TGZ".to_vec())
+            };
+            Mock::given(method("GET"))
+                .and(path(format!("/r{i}")))
+                .respond_with(answer)
+                .mount(&upstream)
+                .await;
+        }
+        for j in 1..=off {
+            let answer = if j < off {
+                redirect(&format!("{s}/h{}", j + 1))
+            } else {
+                ResponseTemplate::new(200).set_body_bytes(b"TGZ".to_vec())
+            };
+            Mock::given(method("GET"))
+                .and(path(format!("/h{j}")))
+                .respond_with(answer)
+                .mount(&storage)
+                .await;
+        }
+        let ctx = context(&with_userinfo(&upstream), &open_server().await.uri());
+        let (status, _) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+        (status, asked(&upstream).await, asked(&storage).await)
+    }
+
+    /// Invariant 2: ten redirects of one download pass and the eleventh is 502, however the
+    /// chain is split between the upstream's origin and a storage host; the credential goes on
+    /// each hop on the origin and on none on the storage host.
+    #[tokio::test]
+    async fn ten_redirects_pass_and_the_eleventh_is_502_across_origins() {
+        for (on, off, expected) in [
+            (10, 0, StatusCode::OK),
+            (11, 0, StatusCode::BAD_GATEWAY),
+            (0, 10, StatusCode::OK),
+            (0, 11, StatusCode::BAD_GATEWAY),
+            (4, 6, StatusCode::OK),
+            (4, 7, StatusCode::BAD_GATEWAY),
+            (9, 1, StatusCode::OK),
+            (10, 1, StatusCode::BAD_GATEWAY),
+        ] {
+            let (status, upstream, storage) = walk(on, off).await;
+            assert_eq!(status, expected, "{on} on the origin, {off} off it");
+            let hops: Vec<_> = upstream
+                .iter()
+                .filter(|(p, _)| p.starts_with("/r"))
+                .collect();
+            assert!(hops.iter().all(|(_, credential)| *credential), "{hops:?}");
+            assert!(
+                storage.iter().all(|(_, credential)| !credential),
+                "{storage:?}"
+            );
+            if expected == StatusCode::BAD_GATEWAY {
+                // The eleventh redirect is not followed.
+                assert_eq!(
+                    hops.len() + storage.len(),
+                    10,
+                    "{on} {off}: {upstream:?} {storage:?}"
+                );
+            }
+        }
+    }
+
+    /// A chain that leaves the upstream's origin and comes back to it goes on without the
+    /// credential: the hop back is asked on behalf of the storage host's answer.
+    #[tokio::test]
+    async fn a_hop_back_to_the_origin_goes_without_the_credential() {
+        for (uri, file) in [
+            ("/npm/pkg/-/pkg-1.0.0.tgz", TARBALL),
+            ("/npm/@vendor/pkg/-/@vendor/pkg-1.0.0.tgz", SCOPED),
+        ] {
+            let storage = MockServer::start().await;
+            let upstream = registry(|_| redirect(&format!("{}/a", storage.uri()))).await;
+            Mock::given(method("GET"))
+                .and(path("/a"))
+                .respond_with(redirect(&format!("{}/back", upstream.uri())))
+                .mount(&storage)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/back"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"BACK-TGZ".to_vec()))
+                .mount(&upstream)
+                .await;
+            let ctx = context(&with_userinfo(&upstream), &upstream.uri());
+            let (status, body) = get(&ctx, uri).await;
+            assert_eq!(
+                (status, body.as_slice()),
+                (StatusCode::OK, b"BACK-TGZ".as_slice()),
+                "{uri}"
+            );
+            let hops: Vec<_> = asked(&upstream)
+                .await
+                .into_iter()
+                .filter(|(p, _)| p == file || p == "/back")
+                .collect();
+            assert_eq!(
+                hops,
+                vec![(file.to_string(), true), ("/back".to_string(), false)],
+                "{uri}"
+            );
+        }
+    }
+
+    /// An upstream that has no packument for the package lists no version of it: the tarball
+    /// is not asked for, 404, nothing cached.
+    #[tokio::test]
+    async fn a_package_without_a_packument_upstream_is_not_asked_for_a_tarball() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg/-/pkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UNLISTED".to_vec()))
+            .mount(&upstream)
+            .await;
+        let ctx = context(&upstream.uri(), &open_server().await.uri());
+        let (status, _) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(asks_of(&upstream, "/pkg/-/pkg-1.0.0.tgz").await, 0);
+        assert!(cached_tarballs(&ctx).await.is_empty());
+    }
+}
+
+/// An upstream bound to a scope answers that scope's metadata from its own origin only: a
+/// redirect off it is not followed — 502, nothing asked of the other origin, nothing cached —
+/// for a packument, a version manifest, any other metadata path and the packument a tarball
+/// download reads. The default upstream follows redirects as before.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod scoped_metadata_origin {
+    use crate::config::{NpmConfig, NpmProxyEntry};
+    use crate::secrets::ProtectedString;
+    use crate::test_helpers::{create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A server that sends every request to `to` + its path.
+    async fn redirecting(to: &str) -> MockServer {
+        let server = MockServer::start().await;
+        let to = to.to_string();
+        Mock::given(any())
+            .respond_with(move |req: &wiremock::Request| {
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{to}{}", req.url.path()).as_str())
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A server that answers anything with a packument listing `@vendor/pkg@1.0.0` and `pkg`'s.
+    async fn elsewhere() -> MockServer {
+        let server = MockServer::start().await;
+        let doc = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "versions": {"1.0.0": {"name": name, "version": "1.0.0", "dist": {}}},
+                "dist-tags": {"latest": "1.0.0"},
+            })
+        };
+        Mock::given(any())
+            .respond_with(move |req: &wiremock::Request| {
+                let name = if req.url.path().contains("@vendor") {
+                    "@vendor/pkg"
+                } else {
+                    "pkg"
+                };
+                ResponseTemplate::new(200).set_body_json(doc(name))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn context(public: &str, private: &str) -> TestContext {
+        let mut npm: NpmConfig = toml::from_str(&format!(
+            r#"proxies = ["{public}", {{ url = "{private}", scopes = ["@vendor"], auth_bearer_env = "NORA_NPM_VENDOR_TOKEN" }}]"#
+        ))
+        .unwrap();
+        if let NpmProxyEntry::Full(p) = &mut npm.proxies[1] {
+            p.auth_bearer = Some(ProtectedString::from("vendor-tok"));
+        }
+        let proxies = npm.proxies;
+        create_test_context_with_config(move |cfg| {
+            cfg.npm.proxies = proxies;
+            cfg.server.trust_upstream_dates = true;
+        })
+    }
+
+    #[tokio::test]
+    async fn a_scoped_upstream_redirecting_metadata_elsewhere_is_502() {
+        let foreign = elsewhere().await;
+        let private = redirecting(&foreign.uri()).await;
+        let public = MockServer::start().await;
+        let ctx = context(&public.uri(), &private.uri());
+        let mut wrong = Vec::new();
+        for (uri, expected) in [
+            ("/npm/@vendor%2fpkg", StatusCode::BAD_GATEWAY),
+            ("/npm/@vendor/pkg", StatusCode::BAD_GATEWAY),
+            ("/npm/@vendor/pkg/1.0.0", StatusCode::BAD_GATEWAY),
+            ("/npm/@vendor/pkg/a/b", StatusCode::BAD_GATEWAY),
+            (
+                "/npm/-/package/@vendor/pkg/dist-tags",
+                StatusCode::BAD_GATEWAY,
+            ),
+            ("/npm/@vendor/pkg/-/pkg-1.0.0.tgz", StatusCode::BAD_GATEWAY),
+        ] {
+            let status = send(&ctx.app, Method::GET, uri, "").await.status();
+            if status != expected {
+                wrong.push(format!("{uri}: {status}, expected {expected}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let asked = foreign.received_requests().await.unwrap();
+        assert!(asked.is_empty(), "the other origin was asked: {asked:?}");
+        assert!(public.received_requests().await.unwrap().is_empty());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let written = ctx.state.storage.list("npm/").await.unwrap();
+        assert!(written.is_empty(), "cached: {written:?}");
+    }
+
+    /// A scoped upstream that answers its packument after `hops` redirects on its own origin
+    /// (`/hop/1/…`, `/hop/2/…`, …).
+    async fn walking(hops: usize) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |req: &wiremock::Request| {
+                let p = req.url.path();
+                let (n, rest) = match p.strip_prefix("/hop/").and_then(|r| r.split_once('/')) {
+                    Some((n, rest)) => (n.parse::<usize>().unwrap(), format!("/{rest}")),
+                    None => (0, p.to_string()),
+                };
+                if n < hops {
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("/hop/{}{rest}", n + 1).as_str())
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "name": "@vendor/pkg",
+                        "versions": {"1.0.0": {"name": "@vendor/pkg", "version": "1.0.0", "dist": {}}},
+                        "dist-tags": {"latest": "1.0.0"},
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// On its own origin a scoped upstream's metadata follows ten redirects, each with the
+    /// token, and the eleventh is 502.
+    #[tokio::test]
+    async fn a_scoped_upstreams_metadata_follows_ten_redirects_on_its_origin() {
+        for (hops, expected) in [(10, StatusCode::OK), (11, StatusCode::BAD_GATEWAY)] {
+            let private = walking(hops).await;
+            let public = MockServer::start().await;
+            let ctx = context(&public.uri(), &private.uri());
+            let status = send(&ctx.app, Method::GET, "/npm/@vendor/pkg", "")
+                .await
+                .status();
+            assert_eq!(status, expected, "{hops} redirects");
+            let asked = private.received_requests().await.unwrap();
+            assert!(
+                asked
+                    .iter()
+                    .all(|r| r.headers.contains_key("authorization")),
+                "{asked:?}"
+            );
+            if expected == StatusCode::OK {
+                assert_eq!(asked.len(), hops + 1, "{asked:?}");
+            }
+        }
+    }
+
+    /// Control: the default upstream's redirect is followed, as before.
+    #[tokio::test]
+    async fn the_default_upstream_still_follows_a_redirect() {
+        let foreign = elsewhere().await;
+        let public = redirecting(&foreign.uri()).await;
+        let private = MockServer::start().await;
+        let ctx = context(&public.uri(), &private.uri());
+        let status = send(&ctx.app, Method::GET, "/npm/pkg", "").await.status();
+        assert_eq!(status, StatusCode::OK);
+        assert!(!foreign.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The audit endpoints name no scope, so they go to the default upstream — never one bound
+    /// to a scope, whose redirects are not followed.
+    #[test]
+    fn the_audit_endpoints_go_to_the_default_upstream() {
+        let ctx = context("https://registry.example", "https://vendor.example");
+        for path in [
+            "-/npm/v1/security/advisories/bulk",
+            "-/npm/v1/security/audits/quick",
+            "-/npm/v1/security/audits",
+        ] {
+            let upstream = ctx.state.config.npm.route(path).unwrap();
+            assert_eq!(upstream.url, "https://registry.example", "{path}");
+            assert!(!upstream.scoped, "{path}");
+        }
+        assert!(ctx.state.config.npm.route("@vendor/pkg").unwrap().scoped);
+    }
+}
+
+/// `trust_upstream_dates` decides whose clock judges an upstream release: trusted, a direct
+/// tarball download reads the date in the upstream's packument, which it caches first (#748) so
+/// the date is there on the same request; untrusted, the date is NORA's own (when NORA cached
+/// the packument), never the upstream's, and a download does not fetch the packument for a date.
+/// Judged by the min-release-age verdict on the first download of a version.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod upstream_dates_gate {
+    use crate::test_helpers::{create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// An upstream listing `agepkg` 1.0.0, released in 2020, and 2.0.0, released an hour ago.
+    async fn upstream() -> MockServer {
+        let server = MockServer::start().await;
+        let fresh = crate::datetime::ago(3600)
+            .rfc3339_secs()
+            .replace('Z', ".000Z");
+        let link = |v: &str| format!("{}/agepkg/-/agepkg-{v}.tgz", server.uri());
+        let doc = serde_json::json!({
+            "name": "agepkg",
+            "versions": {
+                "1.0.0": {"name": "agepkg", "version": "1.0.0", "dist": {"tarball": link("1.0.0")}},
+                "2.0.0": {"name": "agepkg", "version": "2.0.0", "dist": {"tarball": link("2.0.0")}},
+            },
+            "time": {"1.0.0": "2020-01-15T10:30:00.000Z", "2.0.0": fresh},
+            "dist-tags": {"latest": "2.0.0"},
+        });
+        Mock::given(method("GET"))
+            .and(path("/agepkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(doc))
+            .mount(&server)
+            .await;
+        for v in ["1.0.0", "2.0.0"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/agepkg/-/agepkg-{v}.tgz")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"TGZ".to_vec()))
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    /// What NORA holds of the package before its first tarball download.
+    #[derive(Clone, Copy, Debug)]
+    enum Before {
+        Nothing,
+        /// A client read the packument.
+        Packument,
+        /// A packument an older release cached.
+        OlderCopy,
+    }
+
+    fn context(server: &MockServer, trust: bool) -> TestContext {
+        let uri = server.uri();
+        create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.server.trust_upstream_dates = trust;
+            cfg.curation.mode = crate::config::CurationMode::Enforce;
+            cfg.curation.min_release_age = Some("7d".to_string());
+        })
+    }
+
+    #[tokio::test]
+    async fn whose_clock_judges_a_release_follows_the_trust_in_upstream_dates() {
+        let mut wrong = Vec::new();
+        // (trust, what NORA holds before the download, version, verdict, why)
+        for (trust, before, version, expected, why) in [
+            (
+                true,
+                Before::Nothing,
+                "1.0.0",
+                StatusCode::OK,
+                "upstream says 2020",
+            ),
+            (
+                true,
+                Before::Nothing,
+                "2.0.0",
+                StatusCode::FORBIDDEN,
+                "upstream says an hour ago",
+            ),
+            (
+                true,
+                Before::Packument,
+                "1.0.0",
+                StatusCode::OK,
+                "upstream says 2020, cached",
+            ),
+            (
+                false,
+                Before::Nothing,
+                "2.0.0",
+                StatusCode::OK,
+                "no date of NORA's own yet",
+            ),
+            (
+                false,
+                Before::Packument,
+                "1.0.0",
+                StatusCode::FORBIDDEN,
+                "NORA first saw it now",
+            ),
+            (
+                false,
+                Before::OlderCopy,
+                "1.0.0",
+                StatusCode::FORBIDDEN,
+                "NORA wrote that copy now",
+            ),
+        ] {
+            let server = upstream().await;
+            let ctx = context(&server, trust);
+            match before {
+                Before::Nothing => {}
+                Before::Packument => {
+                    let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                }
+                // What an older release cached, with the upstream's dates and no first-seen
+                // ledger: a release is as old as NORA's copy, not as the upstream says.
+                Before::OlderCopy => {
+                    let doc = serde_json::json!({
+                        "name": "agepkg",
+                        "versions": {"1.0.0": {"name": "agepkg", "version": "1.0.0", "dist": {}}},
+                        "time": {"1.0.0": "2020-01-15T10:30:00.000Z"},
+                    });
+                    ctx.state
+                        .storage
+                        .put(
+                            "npm/agepkg/metadata.json",
+                            &serde_json::to_vec(&doc).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            let uri = format!("/npm/agepkg/-/agepkg-{version}.tgz");
+            let status = send(&ctx.app, Method::GET, &uri, "").await.status();
+            if status != expected {
+                wrong.push(format!(
+                    "trust {trust}, {before:?}, {version}: {status}, expected {expected} ({why})"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
+/// #1225: the abbreviated form (`Accept: application/vnd.npm.install-v1+json`) exists only for
+/// a packument. A version manifest — by version or by dist-tag — is answered as the full document
+/// whatever the Accept, as registry.npmjs.org does; corepack reads `dist` off `GET <name>/latest`.
+#[cfg(test)]
+mod install_v1_version_manifest {
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send_with_headers};
+    use axum::http::{header, Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const INSTALL_V1: &str =
+        "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
+
+    fn manifest(base: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": "pnpm",
+            "version": "10.17.1",
+            "bin": { "pnpm": "bin/pnpm.cjs" },
+            "dist": {
+                "integrity": "sha512-AAAA",
+                "shasum": "0000000000000000000000000000000000000000",
+                "tarball": format!("{base}/pnpm/-/pnpm-10.17.1.tgz")
+            }
+        })
+    }
+
+    async fn upstream() -> MockServer {
+        let server = MockServer::start().await;
+        for spec in ["latest", "10.17.1"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/pnpm/{spec}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(manifest(&server.uri())))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/pnpm"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "pnpm",
+                "dist-tags": { "latest": "10.17.1" },
+                "readme": "dropped from the abbreviated form",
+                "versions": { "10.17.1": manifest(&server.uri()) }
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn get(ctx: &crate::test_helpers::TestContext, uri: &str) -> (String, serde_json::Value) {
+        let resp =
+            send_with_headers(&ctx.app, Method::GET, uri, vec![("accept", INSTALL_V1)], "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let doc = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        (content_type, doc)
+    }
+
+    fn assert_full_manifest(uri: &str, content_type: &str, doc: &serde_json::Value) {
+        assert_eq!(doc["version"], "10.17.1", "{uri}: {doc}");
+        assert_eq!(doc["dist"]["integrity"], "sha512-AAAA", "{uri}: {doc}");
+        assert!(doc["dist"]["tarball"].is_string(), "{uri}: {doc}");
+        assert!(
+            doc.get("versions").is_none(),
+            "{uri}: not a packument: {doc}"
+        );
+        assert_eq!(content_type, "application/json", "{uri}");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_version_manifest_is_full_cold_and_cached() {
+        let server = upstream().await;
+        let uri = server.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.npm.metadata_ttl = 3600;
+        });
+        for spec in ["latest", "10.17.1"] {
+            let uri = format!("/npm/pnpm/{spec}");
+            // Cold: fetched from the upstream.
+            let (content_type, doc) = get(&ctx, &uri).await;
+            assert_full_manifest(&uri, &content_type, &doc);
+            // Warm: served from the cache once it is written.
+            let key = format!("npm/pnpm/upstream/manifests/{spec}.json");
+            ctx.state.cache_writes.settled().await;
+            assert!(
+                ctx.state.storage.stat(&key).await.is_some(),
+                "{key} never written"
+            );
+            let (content_type, doc) = get(&ctx, &uri).await;
+            assert_full_manifest(&uri, &content_type, &doc);
+        }
+        // The packument of the same package is still the abbreviated form (#957).
+        let (content_type, doc) = get(&ctx, "/npm/pnpm").await;
+        assert_eq!(content_type, "application/vnd.npm.install-v1+json");
+        assert!(doc.get("readme").is_none(), "{doc}");
+        assert_eq!(
+            doc["versions"]["10.17.1"]["dist"]["integrity"], "sha512-AAAA",
+            "{doc}"
+        );
+    }
+
+    /// The stale copy served while the upstream is down is the full manifest too.
+    #[tokio::test]
+    async fn a_stale_version_manifest_is_full() {
+        let server = upstream().await;
+        let uri = server.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.npm.metadata_ttl = 0;
+            cfg.npm.serve_stale = true;
+        });
+        let (content_type, doc) = get(&ctx, "/npm/pnpm/latest").await;
+        assert_full_manifest("/npm/pnpm/latest", &content_type, &doc);
+        let key = "npm/pnpm/upstream/manifests/latest.json";
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            ctx.state.storage.stat(key).await.is_some(),
+            "{key} never written"
+        );
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/npm/pnpm/latest",
+            vec![("accept", INSTALL_V1)],
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-nora-stale")
+                .and_then(|v| v.to_str().ok()),
+            Some("true"),
+            "served from the stale copy"
+        );
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let doc = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_full_manifest("/npm/pnpm/latest (stale)", &content_type, &doc);
+    }
+
+    /// Endpoints answered by the upstream uncached — the dist-tags of a package NORA has not
+    /// published, and search — have no abbreviated form either: the upstream's document as it is.
+    #[tokio::test]
+    async fn uncached_endpoints_are_served_as_the_upstream_sends_them() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/package/pnpm/dist-tags"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "latest": "10.17.1", "next-10": "10.18.0" }),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/-/v1/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "objects": [{ "package": { "name": "pnpm", "version": "10.17.1" } }],
+                "total": 1
+            })))
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let ctx = create_test_context_with_config(move |cfg| cfg.npm.proxy = Some(uri));
+
+        let (content_type, tags) = get(&ctx, "/npm/-/package/pnpm/dist-tags").await;
+        assert_eq!(tags["latest"], "10.17.1", "{tags}");
+        assert!(tags.get("versions").is_none(), "{tags}");
+        assert_eq!(content_type, "application/json");
+
+        let (content_type, found) = get(&ctx, "/npm/-/v1/search?text=pnpm").await;
+        assert_eq!(found["total"], 1, "{found}");
+        assert_eq!(found["objects"][0]["package"]["name"], "pnpm", "{found}");
+        assert_eq!(content_type, "application/json");
+    }
+}
+
+#[cfg(test)]
+mod url_fold {
+    //! A name or version holding a byte the upstream URL drops or cuts at (`%09`, `%0A`, `%0D`,
+    //! `%3F`, `%23`) is refused by this handler with a 400 before curation, storage or the upstream
+    //! sees it, and the upstream is never asked. Legitimate names of the format still reach it.
+    use crate::test_helpers::{assert_refused, assert_served_upstream, SMUGGLED};
+
+    fn npm_proxy(cfg: &mut crate::config::Config, up: &str) {
+        cfg.npm.proxy = Some(up.to_string());
+    }
+
+    #[tokio::test]
+    async fn name_with_a_smuggled_byte_is_refused() {
+        let mut uris = Vec::new();
+        for s in SMUGGLED {
+            uris.push(format!("/npm/ev{s}il"));
+            uris.push(format!("/npm/@sc{s}ope/pkg"));
+            uris.push(format!("/npm/ev{s}il/-/evil-1.0.0.tgz"));
+            uris.push(format!("/npm/evil/-/evil-1.0.0{s}.tgz"));
+        }
+        assert_refused("npm", &uris, npm_proxy).await;
+    }
+
+    /// A dist-tag may hold any character `encodeURIComponent` leaves alone (npm-package-arg
+    /// `lib/npa.js`: `encodeURIComponent(spec) !== spec` is the refusal): `! * ' ( )` among them.
+    #[tokio::test]
+    async fn legitimate_dist_tag_characters_reach_upstream() {
+        for uri in [
+            "/npm/pkg/canary!test",
+            "/npm/pkg/canary*test",
+            "/npm/pkg/canary'test",
+            "/npm/pkg/canary(test)",
+        ] {
+            assert_served_upstream("npm", uri, npm_proxy).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn legitimate_name_still_reaches_upstream() {
+        assert_served_upstream("npm", "/npm/@scope/my.pkg-name_2", npm_proxy).await;
+    }
+
+    /// Every version the measured npm corpus (`semver.clean`, `testdata/npm/versions/clean.tsv`)
+    /// yields for a valid input is a version a client puts in a tarball name: none may be refused.
+    #[test]
+    fn every_corpus_cleaned_version_is_accepted() {
+        let corpus = include_str!("../../testdata/npm/versions/clean.tsv");
+        let refused: Vec<String> = corpus
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.contains("INVALID"))
+            .filter_map(|line| line.split('\t').nth(1))
+            .map(|version| format!("pkg/-/pkg-{version}.tgz"))
+            .filter(|path| !super::is_npm_path(path))
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "legitimate versions refused: {refused:?}"
+        );
+    }
+}
+
+/// #1064 round 3: the reads of one packument object, and the convergence of its cache after a
+/// partial write. The counting backend sits over the in-memory object store.
+#[cfg(test)]
+mod revalidation_1064_round3 {
+    use super::*;
+    use crate::registry::{read_validators, write_validators, Validators};
+    use crate::storage::{FileMeta, Result as StoreResult, StorageBackend, StorageError};
+    use crate::test_helpers::{body_bytes, create_test_context_with_storage_and_config, send};
+    use async_trait::async_trait;
+    use axum::http::{Method, StatusCode};
+    use std::path::Path;
+    use std::sync::Mutex;
+    use wiremock::matchers::header_exists;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PACKUMENT: &str = "npm/testpkg/upstream/packument.json";
+
+    /// The in-memory object store, counting the reads of [`PACKUMENT`] and refusing one write of
+    /// `refuse_once` (an exact key) when it is armed.
+    struct Observed {
+        inner: Arc<dyn StorageBackend>,
+        reads: Mutex<usize>,
+        refuse_once: Mutex<Option<String>>,
+        /// `(key, data, skip)`: stored before the read of `key` that follows `skip` reads of it, once.
+        inject: Mutex<Option<(String, Vec<u8>, usize)>>,
+        /// Reads of this key fail, as an unreachable store would.
+        fail_get: Mutex<Option<String>>,
+        /// `(key, modified)`: `stat` of the key reports this time.
+        modified: Mutex<Option<(String, u64)>>,
+        /// `(trigger, target)`: reading `trigger` first deletes `target`, once.
+        delete_on_read: Mutex<Option<(String, String)>>,
+    }
+
+    impl Observed {
+        fn reads(&self) -> usize {
+            *self.reads.lock().unwrap()
+        }
+        fn count(&self, key: &str) {
+            if key == PACKUMENT {
+                *self.reads.lock().unwrap() += 1;
+            }
+        }
+        /// Applies the armed failure and deletion for a read of `key`; `Err` refuses the read.
+        async fn before_read(&self, key: &str) -> StoreResult<()> {
+            let doomed = {
+                let mut armed = self.delete_on_read.lock().unwrap();
+                match armed.as_ref() {
+                    Some((trigger, _)) if trigger == key => armed.take().map(|(_, t)| t),
+                    _ => None,
+                }
+            };
+            if let Some(target) = doomed {
+                self.inner.delete(&target).await.unwrap();
+            }
+            if self.fail_get.lock().unwrap().as_deref() == Some(key) {
+                return Err(StorageError::Network("store unreachable".into()));
+            }
+            Ok(())
+        }
+        /// Stores the armed object for `key` if it is the one armed, before the read goes on.
+        async fn inject_before_read(&self, key: &str) {
+            let armed = {
+                let mut slot = self.inject.lock().unwrap();
+                let fire = match slot.as_mut() {
+                    Some((k, _, skip)) if k == key => {
+                        if *skip == 0 {
+                            true
+                        } else {
+                            *skip -= 1;
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if fire {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((k, data, _)) = armed {
+                let sha = hex::encode(sha2::Sha256::digest(&data));
+                self.inner
+                    .put(
+                        &k,
+                        &data,
+                        &sha,
+                        &nora_registry::annotations::Annotations::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for Observed {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> StoreResult<()> {
+            let refuse = {
+                let mut armed = self.refuse_once.lock().unwrap();
+                if armed.as_deref() == Some(key) {
+                    armed.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if refuse {
+                return Err(StorageError::Network("provenance write refused".into()));
+            }
+            self.inner.put(key, data, sha256, annotations).await
+        }
+        async fn get(
+            &self,
+            key: &str,
+        ) -> StoreResult<(axum::body::Bytes, crate::storage::Recorded)> {
+            self.before_read(key).await?;
+            self.inject_before_read(key).await;
+            self.count(key);
+            self.inner.get(key).await
+        }
+        async fn get_reader(
+            &self,
+            key: &str,
+        ) -> StoreResult<(
+            u64,
+            crate::storage::Recorded,
+            std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        )> {
+            self.before_read(key).await?;
+            self.inject_before_read(key).await;
+            self.count(key);
+            self.inner.get_reader(key).await
+        }
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
+        }
+        async fn delete(&self, key: &str) -> StoreResult<()> {
+            self.inner.delete(key).await
+        }
+        async fn list(&self, prefix: &str) -> StoreResult<Vec<String>> {
+            self.inner.list(prefix).await
+        }
+        async fn stat(&self, key: &str) -> Option<FileMeta> {
+            let meta = self.inner.stat(key).await?;
+            match self.modified.lock().unwrap().as_ref() {
+                Some((k, modified)) if k == key => Some(FileMeta {
+                    size: meta.size,
+                    modified: *modified,
+                }),
+                _ => Some(meta),
+            }
+        }
+        async fn health_check(&self) -> bool {
+            self.inner.health_check().await
+        }
+        async fn total_size(&self) -> u64 {
+            self.inner.total_size().await
+        }
+        fn backend_name(&self) -> &'static str {
+            "observed-1064"
+        }
+        async fn put_from_path(
+            &self,
+            key: &str,
+            src: &Path,
+            sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
+        }
+        async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> StoreResult<()> {
+            self.inner.copy(src, dst, sha256).await
+        }
+    }
+
+    fn observed(refuse_once: Option<&str>) -> Arc<Observed> {
+        Arc::new(Observed {
+            inner: Arc::new(crate::storage::ObjectStorage::in_memory()),
+            reads: Mutex::new(0),
+            refuse_once: Mutex::new(refuse_once.map(str::to_string)),
+            inject: Mutex::new(None),
+            fail_get: Mutex::new(None),
+            modified: Mutex::new(None),
+            delete_on_read: Mutex::new(None),
+        })
+    }
+
+    fn store_of(obs: &Arc<Observed>) -> crate::Storage {
+        let dynamic: Arc<dyn StorageBackend> = obs.clone();
+        crate::Storage::from_backend(dynamic)
+    }
+
+    /// A packument listing `versions` (each with its tarball under `server`).
+    fn listing(server: &MockServer, versions: &[&str]) -> Vec<u8> {
+        let files: Vec<(&str, String)> = versions
+            .iter()
+            .map(|v| (*v, format!("testpkg/-/testpkg-{v}.tgz")))
+            .collect();
+        let entries: serde_json::Map<String, serde_json::Value> = files
+            .iter()
+            .map(|(v, at)| {
+                (
+                    v.to_string(),
+                    serde_json::json!({"name": "testpkg", "version": v,
+                        "dist": {"tarball": format!("{}/{at}", server.uri())}}),
+                )
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({"name": "testpkg", "versions": entries})).unwrap()
+    }
+
+    /// Lead 4: a tarball of a version the cached packument does not list costs the packument one
+    /// read (the trusted copy's), as on main: the refetch does not read the object again.
+    #[tokio::test]
+    async fn tarball_of_an_unlisted_version_reads_the_packument_as_main_does() {
+        let upstream = MockServer::start().await;
+        mount_listing_for(&upstream, &[("1.0.0", "testpkg/-/testpkg-1.0.0.tgz")]).await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg/-/testpkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"TGZ".to_vec()))
+            .mount(&upstream)
+            .await;
+
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+        });
+        // The cached packument lists 0.9.0 only: 1.0.0 is not in it, so the tarball refetches.
+        let old = serde_json::json!({"name": "testpkg", "versions": {"0.9.0": {"name": "testpkg",
+            "version": "0.9.0", "dist": {"tarball": "http://nora.test/npm/testpkg/-/testpkg-0.9.0.tgz"}}}});
+        ctx.state
+            .storage
+            .put(PACKUMENT, &serde_json::to_vec(&old).unwrap())
+            .await
+            .unwrap();
+        // The first-seen ledger exists, so the refetch has no reason to read the packument.
+        ctx.state
+            .storage
+            .put(
+                &first_seen_key(PACKUMENT),
+                &serde_json::to_vec(&FirstSeen::new()).unwrap(),
+            )
+            .await
+            .unwrap();
+        ctx.state.cache_writes.settled().await;
+        let before = obs.reads();
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg/-/testpkg-1.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"TGZ");
+        ctx.state.cache_writes.settled().await;
+
+        // Measured on github/main (c5350aa) with this test: 3 reads of the packument object.
+        assert_eq!(
+            obs.reads() - before,
+            3,
+            "the packument is read as often as on main (3, measured on github/main c5350aa)"
+        );
+    }
+
+    async fn mount_listing_for(server: &MockServer, files: &[(&str, &str)]) {
+        let versions: Vec<&str> = files.iter().map(|(v, _)| *v).collect();
+        let body = listing(server, &versions);
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Lead 3: two 304s (proxy_coalesce off) on the same held body and validators. The second
+    /// finds the sidecar's `checked` moved by the first and must not read the body again: a 304
+    /// about the same copy changes nothing but the time of confirmation.
+    #[tokio::test]
+    async fn a_304_after_another_304_on_the_same_copy_does_not_read_the_packument_again() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .and(header("if-none-match", "\"e1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&upstream)
+            .await;
+
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.revalidate = true;
+        });
+        let body = listing(&upstream, &["1.0.0"]);
+        let state = &ctx.state;
+        state.storage.put(PACKUMENT, &body).await.unwrap();
+        put_with_origin(
+            &state.storage,
+            PACKUMENT,
+            &body,
+            &origin_of(&upstream.uri()),
+        )
+        .await
+        .unwrap();
+        let asked = Validators {
+            etag: Some("\"e1\"".to_string()),
+            last_modified: None,
+            checked: Some(10),
+        };
+        write_validators(&state.storage, PACKUMENT, &asked).await;
+        // Both requests read the copy and its validators before either writes.
+        let held = Some((axum::body::Bytes::from(body.clone()), asked.clone()));
+
+        let first = refetch_metadata(
+            state,
+            "testpkg",
+            PACKUMENT,
+            (PACKUMENT, Some(axum::body::Bytes::from(body.clone()))),
+            false,
+            true,
+            held.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, body);
+        state.cache_writes.settled().await;
+
+        let before = obs.reads();
+        let second = refetch_metadata(
+            state,
+            "testpkg",
+            PACKUMENT,
+            (PACKUMENT, Some(axum::body::Bytes::from(body.clone()))),
+            false,
+            true,
+            held,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, body, "the same copy is served");
+        assert_eq!(
+            obs.reads() - before,
+            0,
+            "the held body is confirmed again: no second read of the packument"
+        );
+    }
+
+    /// Lead 2, over HTTP: a 200 whose provenance write fails leaves the body with a record for the
+    /// bytes before it. Each later 304 must converge: at most one extra read, then the stored state
+    /// is complete again and the 304 path stops reading the body twice.
+    #[tokio::test]
+    async fn a_200_that_lost_its_provenance_converges_to_a_confirmed_copy() {
+        let upstream = MockServer::start().await;
+        let b1 = listing(&upstream, &["1.0.0"]);
+        let b2 = listing(&upstream, &["1.0.0", "1.1.0"]);
+        // The asked validators decide the answer: E1 gets the new body, E2 is confirmed, and a
+        // request without validators gets the new body with a fresh ETag.
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .and(header("if-none-match", "\"e1\""))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"e2\"")
+                    .set_body_bytes(b2.clone()),
+            )
+            .with_priority(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .and(header("if-none-match", "\"e2\""))
+            .respond_with(ResponseTemplate::new(304))
+            .with_priority(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"e3\"")
+                    .set_body_bytes(b2.clone()),
+            )
+            .with_priority(5)
+            .mount(&upstream)
+            .await;
+
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 0; // stale on every request
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+        });
+        let state = &ctx.state;
+        state.storage.put(PACKUMENT, &b1).await.unwrap();
+        put_with_origin(&state.storage, PACKUMENT, &b1, &origin_of(&upstream.uri()))
+            .await
+            .unwrap();
+        write_validators(
+            &state.storage,
+            PACKUMENT,
+            &Validators {
+                etag: Some("\"e1\"".to_string()),
+                last_modified: None,
+                checked: Some(1),
+            },
+        )
+        .await;
+
+        // The next provenance write of the packument refuses: the 200 below loses it.
+        *obs.refuse_once.lock().unwrap() = Some(origin_key(PACKUMENT));
+        // Per request: the reads beyond the one that serves the cached copy.
+        let mut extra = Vec::new();
+        for _ in 0..4 {
+            let before = obs.reads();
+            let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            ctx.state.cache_writes.settled().await;
+            extra.push(obs.reads() - before);
+        }
+        let reads_beyond_serve: Vec<usize> = extra.iter().map(|r| r.saturating_sub(1)).collect();
+        assert_eq!(
+            reads_beyond_serve,
+            vec![0, 1, 0, 0],
+            "request 1 is the 200 with the lost provenance; request 2 is the 304 that rereads once; \
+             request 3 is the unconditional 200 that rewrites the copy whole; request 4 is confirmed"
+        );
+    }
+
+    /// Lead 2 guard, deterministic: the sidecar is emptied only while it still names the copy the
+    /// 304 was asked with. A sidecar a newer writer put meanwhile is not touched.
+    #[tokio::test]
+    async fn a_304_empties_the_sidecar_only_while_it_still_names_the_asked_copy() {
+        for newer_writer in [false, true] {
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/testpkg"))
+                .and(header("if-none-match", "\"e1\""))
+                .respond_with(ResponseTemplate::new(304))
+                .mount(&upstream)
+                .await;
+            let obs = observed(None);
+            let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+                cfg.npm.proxy = Some(upstream.uri());
+                cfg.npm.revalidate = true;
+            });
+            let state = &ctx.state;
+            let body = listing(&upstream, &["1.0.0"]);
+            let other = listing(&upstream, &["2.0.0"]);
+            state.storage.put(PACKUMENT, &body).await.unwrap();
+            // The record names other bytes: the 304 confirms nothing and takes the drop path.
+            let record = provenance_record(&origin_of(&upstream.uri()), &other);
+            state
+                .storage
+                .put(&origin_key(PACKUMENT), record.as_bytes())
+                .await
+                .unwrap();
+            let asked = Validators {
+                etag: Some("\"e1\"".to_string()),
+                last_modified: None,
+                checked: Some(1),
+            };
+            write_validators(&state.storage, PACKUMENT, &asked).await;
+            if newer_writer {
+                // A newer writer's sidecar lands between the 304's decision (its first read of the
+                // sidecar) and the cleanup's read of it (the second): the cleanup finds that copy.
+                let newer = Validators {
+                    etag: Some("\"e2\"".to_string()),
+                    last_modified: None,
+                    checked: Some(2),
+                };
+                *obs.inject.lock().unwrap() = Some((
+                    validators_key(PACKUMENT),
+                    serde_json::to_vec(&newer).unwrap(),
+                    1,
+                ));
+            }
+            let served = refetch_metadata(
+                state,
+                "testpkg",
+                PACKUMENT,
+                (PACKUMENT, Some(axum::body::Bytes::from(body.clone()))),
+                false,
+                true,
+                Some((axum::body::Bytes::from(body.clone()), asked.clone())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(served, body);
+            state.cache_writes.settled().await;
+            // Read past the observed store: its armed injection belongs to the cleanup's read only.
+            let sidecar: Validators = match obs.inner.get(&validators_key(PACKUMENT)).await {
+                Ok((data, _)) => serde_json::from_slice(&data).unwrap(),
+                Err(_) => Validators::default(),
+            };
+            if newer_writer {
+                assert_eq!(
+                    sidecar.etag.as_deref(),
+                    Some("\"e2\""),
+                    "a newer writer's sidecar is not emptied"
+                );
+            } else {
+                assert!(
+                    sidecar.etag.is_none() && sidecar.checked.is_none(),
+                    "the sidecar of the asked copy is emptied: {sidecar:?}"
+                );
+            }
+        }
+    }
+
+    /// Lead 1: a sidecar that cannot be read dates the copy no older than its write. The date feeds
+    /// the ledger's seed and curation's fallback: an old date would let a fresh release pass the
+    /// minimum age. A sidecar that is absent keeps the body's own time.
+    #[tokio::test]
+    async fn an_unreadable_sidecar_dates_the_copy_no_older_than_its_write() {
+        let obs = observed(None);
+        let store = store_of(&obs);
+        store.put(PACKUMENT, b"{\"versions\":{}}").await.unwrap();
+        // The body was written long ago: its file time is the epoch.
+        *obs.modified.lock().unwrap() = Some((PACKUMENT.to_string(), 1));
+        write_validators(
+            &store,
+            PACKUMENT,
+            &Validators {
+                etag: Some("\"e1\"".to_string()),
+                last_modified: None,
+                checked: Some(1),
+            },
+        )
+        .await;
+        let now = crate::cache_ttl::now_unix() as i64;
+
+        *obs.fail_get.lock().unwrap() = Some(validators_key(PACKUMENT));
+        let dated = copy_time(&store, PACKUMENT).await.unwrap();
+        assert!(
+            dated >= now - 60,
+            "an unreadable sidecar dated the copy {dated}s; it must not be older than now"
+        );
+
+        // Control: no sidecar at all keeps the body's own time.
+        *obs.fail_get.lock().unwrap() = None;
+        store.delete(&validators_key(PACKUMENT)).await.unwrap();
+        assert_eq!(copy_time(&store, PACKUMENT).await, Some(1));
+    }
+
+    /// Lead 2, through the handler: the held body's object is removed while the 304 is in flight.
+    /// The 304 must not confirm a body the store no longer has: the validators are cleared (#867).
+    #[tokio::test]
+    async fn a_304_for_a_held_body_removed_meanwhile_clears_its_validators() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .and(header_exists("if-none-match"))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&upstream)
+            .await;
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 0;
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+        });
+        let state = &ctx.state;
+        let body = listing(&upstream, &["1.0.0"]);
+        state.storage.put(PACKUMENT, &body).await.unwrap();
+        put_with_origin(
+            &state.storage,
+            PACKUMENT,
+            &body,
+            &origin_of(&upstream.uri()),
+        )
+        .await
+        .unwrap();
+        write_validators(
+            &state.storage,
+            PACKUMENT,
+            &Validators {
+                etag: Some("\"e1\"".to_string()),
+                last_modified: None,
+                checked: Some(1),
+            },
+        )
+        .await;
+        // The body goes while the 304 is being handled: its provenance is read right after it.
+        *obs.delete_on_read.lock().unwrap() = Some((origin_key(PACKUMENT), PACKUMENT.to_string()));
+
+        let _ = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+        state.cache_writes.settled().await;
+
+        assert!(
+            read_validators(&state.storage, PACKUMENT).await.is_none(),
+            "the 304 confirmed a body the store no longer has, and kept its validators"
+        );
+    }
+
+    /// The date a copy takes from its sidecar and its body, by every state the sidecar can be in.
+    /// Information lost (an emptied or unreadable sidecar) dates the copy now: it never makes the
+    /// copy older. An absent sidecar keeps the body's own time, as on main (#1064).
+    #[tokio::test]
+    async fn copy_time_by_sidecar_state_and_body_time() {
+        let now = crate::cache_ttl::now_unix();
+        let old = 1u64;
+        let recent = now - 100;
+        let checked = now - 600;
+        let validators = |etag: Option<&str>, checked: Option<u64>| {
+            serde_json::to_vec(&Validators {
+                etag: etag.map(str::to_string),
+                last_modified: None,
+                checked,
+            })
+            .unwrap()
+        };
+        // (state, sidecar bytes, body's write time, expected date: Some(at) exact, None = now)
+        let rows: Vec<(&str, Option<Vec<u8>>, u64, Option<u64>)> = vec![
+            (
+                "checked, body old",
+                Some(validators(Some("\"e1\""), Some(checked))),
+                old,
+                Some(checked),
+            ),
+            (
+                "checked, body recent",
+                Some(validators(Some("\"e1\""), Some(checked))),
+                recent,
+                Some(recent),
+            ),
+            (
+                "checked without validators, body old",
+                Some(validators(None, Some(checked))),
+                old,
+                Some(checked),
+            ),
+            (
+                "validators without checked, body old",
+                Some(validators(Some("\"e1\""), None)),
+                old,
+                Some(old),
+            ),
+            (
+                "validators without checked, body recent",
+                Some(validators(Some("\"e1\""), None)),
+                recent,
+                Some(recent),
+            ),
+            ("absent, body old", None, old, Some(old)),
+            ("absent, body recent", None, recent, Some(recent)),
+            ("emptied to {}, body old", Some(b"{}".to_vec()), old, None),
+            (
+                "emptied to {}, body recent",
+                Some(b"{}".to_vec()),
+                recent,
+                None,
+            ),
+            (
+                "unreadable, body old",
+                Some(b"not json".to_vec()),
+                old,
+                None,
+            ),
+            (
+                "unreadable, body recent",
+                Some(b"not json".to_vec()),
+                recent,
+                None,
+            ),
+        ];
+        for (name, sidecar, body_time, expect) in rows {
+            let obs = observed(None);
+            let store = store_of(&obs);
+            store.put(PACKUMENT, b"{}").await.unwrap();
+            *obs.modified.lock().unwrap() = Some((PACKUMENT.to_string(), body_time));
+            if let Some(bytes) = sidecar {
+                store.put(&validators_key(PACKUMENT), &bytes).await.unwrap();
+            }
+            let before = crate::cache_ttl::now_unix() as i64;
+            let dated = copy_time(&store, PACKUMENT).await.unwrap();
+            let after = crate::cache_ttl::now_unix() as i64;
+            match expect {
+                Some(at) => assert_eq!(dated, at as i64, "{name}"),
+                None => assert!(
+                    dated >= before && dated <= after,
+                    "{name}: dated {dated}, but now is {before}..{after}"
+                ),
+            }
+        }
+    }
+
+    /// Codex r4 (P1), through the handler: a 304 whose provenance read fails empties the sidecar,
+    /// which held the confirmation of a copy whose body is a month old. With trusted dates off and
+    /// curation enforced, a release missing from the ledger is dated by the copy. Dated by its old
+    /// body it would pass the 7d gate; dated now, it is held (#1064).
+    #[tokio::test]
+    async fn a_release_of_a_copy_whose_confirmation_was_emptied_is_held_by_the_age_gate() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .and(header("if-none-match", "\"e1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .with_priority(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(listing(&upstream, &["1.0.0", "1.1.0"])),
+            )
+            .with_priority(5)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg/-/testpkg-1.1.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"TGZ".to_vec()))
+            .mount(&upstream)
+            .await;
+
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+            cfg.npm.proxy = Some(upstream.uri());
+            cfg.npm.metadata_ttl = 0;
+            cfg.npm.revalidate = true;
+            cfg.npm.serve_stale = false;
+            cfg.server.trust_upstream_dates = false;
+            cfg.curation.mode = crate::config::CurationMode::Enforce;
+            cfg.curation.min_release_age = Some("7d".to_string());
+        });
+        let state = &ctx.state;
+        let body = listing(&upstream, &["1.0.0"]);
+        state.storage.put(PACKUMENT, &body).await.unwrap();
+        put_with_origin(
+            &state.storage,
+            PACKUMENT,
+            &body,
+            &origin_of(&upstream.uri()),
+        )
+        .await
+        .unwrap();
+        let now = crate::cache_ttl::now_unix();
+        // The body was written a month ago; the copy was confirmed ten minutes ago.
+        *obs.modified.lock().unwrap() = Some((PACKUMENT.to_string(), now - 30 * 86400));
+        write_validators(
+            &state.storage,
+            PACKUMENT,
+            &Validators {
+                etag: Some("\"e1\"".to_string()),
+                last_modified: None,
+                checked: Some(now - 600),
+            },
+        )
+        .await;
+
+        // The provenance read fails during the 304: the 304 confirms nothing and empties the sidecar.
+        *obs.fail_get.lock().unwrap() = Some(origin_key(PACKUMENT));
+        let served = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+        assert_eq!(served.status(), StatusCode::OK, "the cached copy is served");
+        state.cache_writes.settled().await;
+        *obs.fail_get.lock().unwrap() = None;
+
+        // 1.1.0 is not in the ledger: its release is dated by the copy, which must not be old.
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg/-/testpkg-1.1.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "a release dated by an emptied sidecar's old body passed the 7d gate"
+        );
+    }
+
+    /// The pure rule, row by row: every sidecar state against an old, a recent and a future body
+    /// time. Lost information dates the copy now (#1064).
+    #[test]
+    fn copy_date_by_state_against_the_body_time() {
+        let now = 1_000_000u64;
+        let old = 1u64;
+        let recent = now - 100;
+        let future = now + 50;
+        let checked = now - 600;
+        // (state, body time, expected date)
+        let rows = [
+            (SidecarState::Checked(checked), old, checked),
+            (SidecarState::Checked(checked), recent, recent),
+            (SidecarState::Checked(checked), future, future),
+            (SidecarState::Unchecked, old, old),
+            (SidecarState::Unchecked, recent, recent),
+            (SidecarState::Absent, old, old),
+            (SidecarState::Absent, recent, recent),
+            (SidecarState::Emptied, old, now),
+            (SidecarState::Emptied, recent, now),
+            (SidecarState::Emptied, future, future),
+            (SidecarState::Unreadable, old, now),
+            (SidecarState::Unreadable, recent, now),
+            (SidecarState::Unreadable, future, future),
+        ];
+        for (state, written, expect) in rows {
+            assert_eq!(
+                copy_date(state, written, now),
+                expect,
+                "{state:?} at body time {written}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "npm_memory_tests.rs"]
+mod memory_tests;
+
+#[cfg(test)]
+mod meta_writes_tests {
+    //! The writes of one cached npm document — its body, its provenance record and its validator
+    //! sidecar — and the 304 that confirms it (#1295).
+    //!
+    //! Two requests for one package write at the same time: a 304 for the copy it read confirms that
+    //! copy by writing its validators again, and a 200 writes a newer body with its own validators.
+    //! Whatever the order, the stored body and its validators describe one upstream document, on the
+    //! local store and on an object store. The writes of one document wait for each other; the writes
+    //! of two packages do not.
+
+    use super::{
+        ensure_npm_metadata_cached, origin_key, origin_of, provenance_record, put_with_origin,
+        refetch_metadata,
+    };
+    use crate::registry::{read_validators, validators_key, write_validators, Validators};
+    use crate::storage::{FileMeta, Result as StoreResult, Storage, StorageBackend};
+    use crate::test_helpers::{create_test_context_with_storage_and_config, send, TestContext};
+    use axum::body::Bytes;
+    use axum::http::{Method, StatusCode};
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const KEY: &str = "npm/racepkg/upstream/packument.json";
+    const OTHER: &str = "npm/otherpkg/upstream/packument.json";
+    /// How long a paused read waits for the write it lets through: far longer than a write to a
+    /// local directory or to the in-process object store takes.
+    const WAIT: Duration = Duration::from_secs(1);
+
+    /// A store of the test's own, on a directory or in process (the S3 code path).
+    enum Store {
+        Local(tempfile::TempDir),
+        Object,
+    }
+
+    impl Store {
+        fn both() -> [Store; 2] {
+            [Store::Local(tempfile::tempdir().unwrap()), Store::Object]
+        }
+
+        fn backend(&self) -> Arc<dyn StorageBackend> {
+            match self {
+                Store::Local(dir) => Arc::new(crate::storage::LocalStorage::new(
+                    dir.path().to_str().unwrap(),
+                )),
+                Store::Object => Arc::new(crate::storage::ObjectStorage::in_memory()),
+            }
+        }
+
+        fn name(&self) -> &'static str {
+            match self {
+                Store::Local(_) => "local",
+                Store::Object => "object",
+            }
+        }
+    }
+
+    /// What the store does at the next read of [`KEY`]'s validator sidecar or provenance record.
+    enum Armed {
+        /// From now on, until the sidecar is written: the `k`-th such read is answered, then held
+        /// until the sidecar is written by another task, or [`WAIT`]; and the next write of [`KEY`]'s
+        /// body waits for that read, or [`WAIT`]. Another writer lands right after the `k`-th read of a
+        /// 304's check: run for every `k`, it lands after each read the check makes, whichever order
+        /// it reads in, and so after the last one, before the write the check decided on.
+        Pause(usize),
+        /// Store these bytes and their record (the validators untouched) before the read: a writer
+        /// that replaces the body and leaves the validators, as a first fetch does.
+        Replace(Vec<u8>, String),
+    }
+
+    /// A backend over a real one that interleaves one other writer with the reads of a check.
+    struct Interleaving {
+        inner: Arc<dyn StorageBackend>,
+        armed: Mutex<Option<Armed>>,
+        /// [`Armed::Pause`] is in force, the read it holds, and the reads it has seen.
+        pausing: std::sync::atomic::AtomicBool,
+        pause_at: std::sync::atomic::AtomicUsize,
+        paused_reads: std::sync::atomic::AtomicUsize,
+        sidecar_written: tokio::sync::Notify,
+        read_seen: tokio::sync::Notify,
+    }
+
+    impl Interleaving {
+        fn new(inner: Arc<dyn StorageBackend>) -> Self {
+            Self {
+                inner,
+                armed: Mutex::new(None),
+                pausing: std::sync::atomic::AtomicBool::new(false),
+                pause_at: std::sync::atomic::AtomicUsize::new(0),
+                paused_reads: std::sync::atomic::AtomicUsize::new(0),
+                sidecar_written: tokio::sync::Notify::new(),
+                read_seen: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn arm(&self, armed: Armed) {
+            if let Armed::Pause(k) = armed {
+                self.paused_reads.store(0, SeqCst);
+                self.pause_at.store(k, SeqCst);
+                self.pausing.store(true, SeqCst);
+            } else {
+                *self.armed.lock().unwrap() = Some(armed);
+            }
+        }
+
+        /// Wait until the held read has run, or [`WAIT`].
+        async fn held_read(&self) {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            loop {
+                let seen = self.read_seen.notified();
+                if self.paused_reads.load(SeqCst) >= self.pause_at.load(SeqCst) {
+                    return;
+                }
+                // CANCEL-SAFETY: only waits; dropped, it leaves nothing half-done.
+                if tokio::time::timeout_at(deadline, seen).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        fn sha(data: &[u8]) -> String {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(data))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for Interleaving {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> StoreResult<()> {
+            if key == KEY && self.pausing.load(SeqCst) {
+                self.held_read().await;
+            }
+            let put = self.inner.put(key, data, sha256, annotations).await;
+            if key == validators_key(KEY) && self.pausing.swap(false, SeqCst) {
+                self.sidecar_written.notify_waiters();
+            }
+            put
+        }
+
+        async fn get(&self, key: &str) -> StoreResult<(Bytes, crate::storage::Recorded)> {
+            let watched = key == validators_key(KEY) || key == origin_key(KEY);
+            let armed = if watched {
+                self.armed.lock().unwrap().take()
+            } else {
+                None
+            };
+            if watched && self.pausing.load(SeqCst) {
+                let written = self.sidecar_written.notified();
+                let got = self.inner.get(key).await;
+                let n = self.paused_reads.fetch_add(1, SeqCst) + 1;
+                self.read_seen.notify_waiters();
+                if n == self.pause_at.load(SeqCst) {
+                    // CANCEL-SAFETY: the wait only delays the answer of a read that already ran;
+                    // dropped, it leaves nothing half-done.
+                    let _ = tokio::time::timeout(WAIT, written).await;
+                }
+                return got;
+            }
+            match armed {
+                None | Some(Armed::Pause(_)) => self.inner.get(key).await,
+                Some(Armed::Replace(body, record)) => {
+                    self.inner
+                        .put(
+                            KEY,
+                            &body,
+                            &Self::sha(&body),
+                            &nora_registry::annotations::Annotations::default(),
+                        )
+                        .await
+                        .unwrap();
+                    let record = record.into_bytes();
+                    self.inner
+                        .put(
+                            &origin_key(KEY),
+                            &record,
+                            &Self::sha(&record),
+                            &nora_registry::annotations::Annotations::default(),
+                        )
+                        .await
+                        .unwrap();
+                    self.inner.get(key).await
+                }
+            }
+        }
+
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
+        }
+
+        async fn delete(&self, key: &str) -> StoreResult<()> {
+            self.inner.delete(key).await
+        }
+
+        async fn list(&self, prefix: &str) -> StoreResult<Vec<String>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn stat(&self, key: &str) -> Option<FileMeta> {
+            self.inner.stat(key).await
+        }
+
+        async fn health_check(&self) -> bool {
+            self.inner.health_check().await
+        }
+
+        async fn total_size(&self) -> u64 {
+            self.inner.total_size().await
+        }
+
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+
+        async fn put_from_path(
+            &self,
+            key: &str,
+            src: &Path,
+            sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
+        }
+
+        async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> StoreResult<()> {
+            self.inner.copy(src, dst, sha256).await
+        }
+
+        async fn get_reader(
+            &self,
+            key: &str,
+        ) -> StoreResult<(
+            u64,
+            crate::storage::Recorded,
+            Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        )> {
+            self.inner.get_reader(key).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            start: u64,
+            end: u64,
+        ) -> StoreResult<(
+            u64,
+            Option<String>,
+            Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        )> {
+            self.inner.get_range(key, start, end).await
+        }
+    }
+
+    /// The upstream's packument of `name` carrying `marker`, so a test can tell the documents apart.
+    fn document(upstream: &MockServer, name: &str, marker: &str) -> Vec<u8> {
+        let uri = upstream.uri();
+        format!(
+            concat!(
+                "{{\"name\":\"{n}\",\"marker\":\"{m}\",\"dist-tags\":{{\"latest\":\"1.0.0\"}},",
+                "\"versions\":{{\"1.0.0\":{{\"name\":\"{n}\",\"version\":\"1.0.0\",",
+                "\"dist\":{{\"tarball\":\"{u}/{n}/-/{n}-1.0.0.tgz\"}}}}}}}}"
+            ),
+            n = name,
+            m = marker,
+            u = uri
+        )
+        .into_bytes()
+    }
+
+    fn etag(tag: &str) -> Validators {
+        Validators {
+            etag: Some(format!("\"{tag}\"")),
+            last_modified: None,
+            checked: Some(10),
+        }
+    }
+
+    /// A context over `backend` whose npm proxy is `upstream`, with revalidation on.
+    fn context(upstream: &MockServer, backend: Arc<dyn StorageBackend>) -> TestContext {
+        let uri = upstream.uri();
+        create_test_context_with_storage_and_config(Storage::from_backend(backend), move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.npm.revalidate = true;
+        })
+    }
+
+    /// Cache `body` at `key` as a 200 with `validators` did.
+    async fn seed(
+        ctx: &TestContext,
+        upstream: &MockServer,
+        key: &str,
+        body: &[u8],
+        v: &Validators,
+    ) {
+        let storage = &ctx.state.storage;
+        put_with_origin(storage, key, body, &origin_of(&upstream.uri()))
+            .await
+            .unwrap();
+        write_validators(storage, key, v).await;
+    }
+
+    /// Revalidate `key` of package `name`, holding `body` read with `held`.
+    async fn revalidate(
+        ctx: &TestContext,
+        name: &str,
+        key: &str,
+        body: &[u8],
+        held: &Validators,
+    ) -> Vec<u8> {
+        let body = Bytes::from(body.to_vec());
+        refetch_metadata(
+            &ctx.state,
+            name,
+            key,
+            (key, Some(body.clone())),
+            false,
+            true,
+            Some((body, held.clone())),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The lock retention, publish and the rebuild hold for `racepkg`: every writer of its cached
+    /// documents holds it too (#1295).
+    fn package_lock(ctx: &TestContext) -> Arc<tokio::sync::Mutex<()>> {
+        ctx.state
+            .publish_lock(&super::published_packument_key("racepkg"))
+    }
+
+    /// Wait until the upstream has been asked `n` times, or [`WAIT`].
+    async fn asked(upstream: &MockServer, n: usize) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while upstream.received_requests().await.map_or(0, |r| r.len()) < n
+            && tokio::time::Instant::now() < deadline
+        {
+            // A short sleep, not a yield: a spin would take a worker thread from the tests that
+            // measure liveness in the same process.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The marker of the document stored at `key`, and the ETag its sidecar holds.
+    async fn stored(storage: &Storage, key: &str) -> (String, Option<String>) {
+        let body = storage.get(key).await.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let marker = doc["marker"].as_str().unwrap().to_string();
+        let validators = read_validators(storage, key).await.unwrap_or_default();
+        (marker, validators.etag)
+    }
+
+    /// A 304 that read the validators of the copy it confirms, and a 200 for a newer document that
+    /// lands its body, record and validators after a read of the 304's check, before the 304 writes:
+    /// the 304's write must not put the older copy's validators next to the newer body. Both requests
+    /// held the same copy. The 200 lands after the first read of the check, then after the second.
+    #[tokio::test]
+    async fn a_304_and_a_concurrent_200_leave_the_validators_of_the_stored_body() {
+        for (k, store) in [1, 2]
+            .into_iter()
+            .flat_map(|k| Store::both().map(|s| (k, s)))
+        {
+            let upstream = MockServer::start().await;
+            // The first request is answered 304 for the copy it holds; the document then changes.
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .and(header("if-none-match", "\"v1\""))
+                .respond_with(ResponseTemplate::new(304))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&upstream)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("etag", "\"v2\"")
+                        .set_body_bytes(document(&upstream, "racepkg", "V2")),
+                )
+                .mount(&upstream)
+                .await;
+            let backend = Arc::new(Interleaving::new(store.backend()));
+            let ctx = context(&upstream, backend.clone());
+            let v1 = document(&upstream, "racepkg", "V1");
+            seed(&ctx, &upstream, KEY, &v1, &etag("v1")).await;
+
+            let first = revalidate(&ctx, "racepkg", KEY, &v1, &etag("v1")).await;
+            assert_eq!(
+                first,
+                v1,
+                "{}: the 304 serves the copy it held",
+                store.name()
+            );
+            // The 304's write has not run yet: its check is held until the 200's write lands.
+            backend.arm(Armed::Pause(k));
+            let second = revalidate(&ctx, "racepkg", KEY, &v1, &etag("v1")).await;
+            assert!(
+                String::from_utf8_lossy(&second).contains("V2"),
+                "{}: the 200 serves the newer document",
+                store.name()
+            );
+            ctx.state.cache_writes.settled().await;
+
+            let (marker, tag) = stored(&ctx.state.storage, KEY).await;
+            assert_eq!(
+                (marker.as_str(), tag.as_deref()),
+                ("V2", Some("\"v2\"")),
+                "{} (after read {k}): the stored body and its validators describe two documents",
+                store.name()
+            );
+            let record = ctx.state.storage.get(&origin_key(KEY)).await.unwrap();
+            let body = ctx.state.storage.get(KEY).await.unwrap();
+            assert_eq!(
+                record.as_ref(),
+                provenance_record(&origin_of(&upstream.uri()), &body).as_bytes(),
+                "{}: the record does not name the stored bytes",
+                store.name()
+            );
+        }
+    }
+
+    /// A 304 whose copy was replaced, after it read it, by a writer that leaves the validators as they
+    /// were (a first fetch, a prefetch for a tarball): the 304 sees another stored body than the one it
+    /// confirms, and writes nothing.
+    #[tokio::test]
+    async fn a_304_that_sees_another_stored_body_writes_nothing() {
+        for store in Store::both() {
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .and(header("if-none-match", "\"v1\""))
+                .respond_with(ResponseTemplate::new(304))
+                .mount(&upstream)
+                .await;
+            let backend = Arc::new(Interleaving::new(store.backend()));
+            let ctx = context(&upstream, backend.clone());
+            let v1 = document(&upstream, "racepkg", "V1");
+            seed(&ctx, &upstream, KEY, &v1, &etag("v1")).await;
+
+            let served = revalidate(&ctx, "racepkg", KEY, &v1, &etag("v1")).await;
+            assert_eq!(
+                served,
+                v1,
+                "{}: the 304 serves the copy it held",
+                store.name()
+            );
+            let v3 = document(&upstream, "racepkg", "V3");
+            let record = provenance_record(&origin_of(&upstream.uri()), &v3);
+            backend.arm(Armed::Replace(v3.clone(), record.clone()));
+            ctx.state.cache_writes.settled().await;
+
+            let sidecar = read_validators(&ctx.state.storage, KEY).await.unwrap();
+            assert_eq!(
+                sidecar,
+                etag("v1"),
+                "{}: the 304 confirmed a body it did not see",
+                store.name()
+            );
+            assert_eq!(
+                ctx.state.storage.get(KEY).await.unwrap().as_ref(),
+                v3.as_slice(),
+                "{}: the body of the other writer was replaced",
+                store.name()
+            );
+            assert_eq!(
+                ctx.state
+                    .storage
+                    .get(&origin_key(KEY))
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                record.as_bytes(),
+                "{}: the record of the other writer was replaced",
+                store.name()
+            );
+        }
+    }
+
+    /// A 200's writes wait for the writes of the same document, and only for those: a write of
+    /// another package goes on while this one's is held (no lock over the whole cache).
+    #[tokio::test]
+    async fn the_writes_of_one_document_wait_for_each_other_and_not_for_another_package() {
+        for store in Store::both() {
+            let upstream = MockServer::start().await;
+            for name in ["racepkg", "otherpkg"] {
+                Mock::given(method("GET"))
+                    .and(path(format!("/{name}")))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("etag", "\"v2\"")
+                            .set_body_bytes(document(&upstream, name, "V2")),
+                    )
+                    .mount(&upstream)
+                    .await;
+            }
+            let ctx = context(&upstream, store.backend());
+            for (name, key) in [("racepkg", KEY), ("otherpkg", OTHER)] {
+                let v1 = document(&upstream, name, "V1");
+                seed(&ctx, &upstream, key, &v1, &etag("v1")).await;
+            }
+
+            // The writes of `racepkg` are held: those of `otherpkg` land.
+            let held = package_lock(&ctx);
+            let guard = held.lock().await;
+            let v1 = document(&upstream, "otherpkg", "V1");
+            revalidate(&ctx, "otherpkg", OTHER, &v1, &etag("v1")).await;
+            // The only write in flight is `otherpkg`'s: it ends while `racepkg`'s lock is held.
+            // CANCEL-SAFETY: `settled` only observes the writes; dropped at the deadline, they run on.
+            let other_landed =
+                tokio::time::timeout(WAIT * 10, ctx.state.cache_writes.settled()).await;
+            assert!(
+                other_landed.is_ok(),
+                "{}: the write of another package waited",
+                store.name()
+            );
+            assert_eq!(
+                stored(&ctx.state.storage, OTHER).await,
+                ("V2".to_string(), Some("\"v2\"".to_string())),
+                "{}: the write of another package did not land",
+                store.name()
+            );
+
+            // And those of `racepkg` wait until the lock is let go.
+            let v1 = document(&upstream, "racepkg", "V1");
+            revalidate(&ctx, "racepkg", KEY, &v1, &etag("v1")).await;
+            // CANCEL-SAFETY: `settled` only observes the writes; dropped at the deadline, they run on.
+            let settled = tokio::time::timeout(WAIT, ctx.state.cache_writes.settled()).await;
+            assert!(
+                settled.is_err(),
+                "{}: the 200 wrote while the document's writes were held",
+                store.name()
+            );
+            assert_eq!(
+                stored(&ctx.state.storage, KEY).await,
+                ("V1".to_string(), Some("\"v1\"".to_string())),
+                "{}: a write of the held document landed",
+                store.name()
+            );
+            drop(guard);
+            ctx.state.cache_writes.settled().await;
+            assert_eq!(
+                stored(&ctx.state.storage, KEY).await,
+                ("V2".to_string(), Some("\"v2\"".to_string())),
+                "{}: the held write did not land after the lock was let go",
+                store.name()
+            );
+        }
+    }
+
+    /// The writers that bring a body and no validators — a first fetch, and the prefetch of a
+    /// tarball request — wait for the document's other writes too: none of them lands a body between
+    /// another writer's body and its validators.
+    #[tokio::test]
+    async fn the_writers_without_validators_wait_for_the_document_too() {
+        for store in Store::both() {
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_bytes(document(&upstream, "racepkg", "V2")),
+                )
+                .mount(&upstream)
+                .await;
+            let ctx = context(&upstream, store.backend());
+            let held = package_lock(&ctx);
+
+            // A first fetch is served while its write waits.
+            let guard = held.lock().await;
+            let resp = send(&ctx.app, Method::GET, "/npm/racepkg", "").await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "{}: first fetch",
+                store.name()
+            );
+            // CANCEL-SAFETY: `settled` only observes the writes; dropped at the deadline, they run on.
+            let settled = tokio::time::timeout(WAIT, ctx.state.cache_writes.settled()).await;
+            assert!(
+                settled.is_err(),
+                "{}: the first fetch wrote while the document's writes were held",
+                store.name()
+            );
+            assert!(
+                ctx.state.storage.stat(KEY).await.is_none(),
+                "{}: the first fetch's body landed under the held lock",
+                store.name()
+            );
+            drop(guard);
+            ctx.state.cache_writes.settled().await;
+            assert!(
+                ctx.state.storage.stat(KEY).await.is_some(),
+                "{}",
+                store.name()
+            );
+
+            // The prefetch of a tarball request writes in the request: it waits there.
+            ctx.state.storage.delete(KEY).await.unwrap();
+            let guard = held.lock().await;
+            // CANCEL-SAFETY: dropped at the deadline before its write (it waits on the lock), the
+            // prefetch leaves nothing half-written.
+            let prefetch =
+                tokio::time::timeout(WAIT, ensure_npm_metadata_cached(&ctx.state, "racepkg")).await;
+            assert!(
+                prefetch.is_err() && ctx.state.storage.stat(KEY).await.is_none(),
+                "{}: the prefetch wrote while the document's writes were held",
+                store.name()
+            );
+            drop(guard);
+            ensure_npm_metadata_cached(&ctx.state, "racepkg").await;
+            assert!(
+                ctx.state.storage.stat(KEY).await.is_some(),
+                "{}",
+                store.name()
+            );
+        }
+    }
+
+    /// A 304 whose copy's record names other bytes empties the sidecar, so that the next request is
+    /// unconditional (#1064). A 200 that lands its body and validators right after that check's read
+    /// keeps them: the sidecar is emptied before the 200's write, never over it.
+    #[tokio::test]
+    async fn a_304_that_empties_the_sidecar_does_not_empty_a_concurrent_200s() {
+        for store in Store::both() {
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .and(header("if-none-match", "\"v1\""))
+                .respond_with(ResponseTemplate::new(304))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&upstream)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("etag", "\"v2\"")
+                        .set_body_bytes(document(&upstream, "racepkg", "V2")),
+                )
+                .mount(&upstream)
+                .await;
+            let backend = Arc::new(Interleaving::new(store.backend()));
+            let ctx = context(&upstream, backend.clone());
+            let v1 = document(&upstream, "racepkg", "V1");
+            seed(&ctx, &upstream, KEY, &v1, &etag("v1")).await;
+            // A record of other bytes: a provenance write that was lost.
+            let other = provenance_record(&origin_of(&upstream.uri()), b"other bytes");
+            ctx.state
+                .storage
+                .put(&origin_key(KEY), other.as_bytes())
+                .await
+                .unwrap();
+
+            // This 304 reads the sidecar and the record before it decides, then reads the body again
+            // and its emptying write may run meanwhile: the read held is the third, that write's check.
+            backend.arm(Armed::Pause(3));
+            revalidate(&ctx, "racepkg", KEY, &v1, &etag("v1")).await;
+            revalidate(&ctx, "racepkg", KEY, &v1, &etag("v1")).await;
+            ctx.state.cache_writes.settled().await;
+
+            assert!(
+                backend.paused_reads.load(SeqCst) >= 3,
+                "{}: the check of the emptying write was not the read held",
+                store.name()
+            );
+            assert_eq!(
+                stored(&ctx.state.storage, KEY).await,
+                ("V2".to_string(), Some("\"v2\"".to_string())),
+                "{}: the 200's validators were emptied by a 304 about another copy",
+                store.name()
+            );
+        }
+    }
+
+    /// A writer that brings a body and no validators — a first fetch, the prefetch of a tarball
+    /// request — and lands after another writer stored its body and validators leaves no
+    /// validators: those it found are the other body's, and a 304 for them would confirm its own.
+    #[tokio::test]
+    async fn a_body_without_validators_drops_the_validators_another_body_left() {
+        for store in Store::both() {
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_bytes(document(&upstream, "racepkg", "V3")),
+                )
+                .mount(&upstream)
+                .await;
+            let ctx = context(&upstream, store.backend());
+            let held = package_lock(&ctx);
+            let v2 = document(&upstream, "racepkg", "V2");
+
+            // First fetch: its write waits; a full 200 lands meanwhile.
+            let guard = held.lock().await;
+            let resp = send(&ctx.app, Method::GET, "/npm/racepkg", "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{}", store.name());
+            seed(&ctx, &upstream, KEY, &v2, &etag("v2")).await;
+            drop(guard);
+            ctx.state.cache_writes.settled().await;
+            assert_eq!(
+                stored(&ctx.state.storage, KEY).await,
+                ("V3".to_string(), None),
+                "{}: the first fetch kept another body's validators",
+                store.name()
+            );
+
+            // Prefetch: the same, the full 200 landing after the prefetch asked the upstream.
+            ctx.state.storage.delete(KEY).await.unwrap();
+            let _ = ctx.state.storage.delete(&validators_key(KEY)).await;
+            let before = upstream.received_requests().await.map_or(0, |r| r.len());
+            let guard = held.lock().await;
+            let interleave = async {
+                asked(&upstream, before + 1).await;
+                seed(&ctx, &upstream, KEY, &v2, &etag("v2")).await;
+                drop(guard);
+            };
+            tokio::join!(
+                ensure_npm_metadata_cached(&ctx.state, "racepkg"),
+                interleave
+            );
+            ctx.state.cache_writes.settled().await;
+            assert_eq!(
+                stored(&ctx.state.storage, KEY).await,
+                ("V3".to_string(), None),
+                "{}: the prefetch kept another body's validators",
+                store.name()
+            );
+        }
+    }
+
+    /// A 304 whose body is gone clears the sidecar (#867) under the document's lock, and only while
+    /// the body is still gone: a 200 that stored a body and validators meanwhile keeps them.
+    #[tokio::test]
+    async fn a_304_for_a_body_gone_clears_the_sidecar_only_while_it_is_gone() {
+        for store in Store::both() {
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .and(header("if-none-match", "\"v1\""))
+                .respond_with(ResponseTemplate::new(304))
+                .mount(&upstream)
+                .await;
+            let ctx = context(&upstream, store.backend());
+            let v1 = document(&upstream, "racepkg", "V1");
+            let v2 = document(&upstream, "racepkg", "V2");
+            write_validators(&ctx.state.storage, KEY, &etag("v1")).await;
+            let held = package_lock(&ctx);
+            let guard = held.lock().await;
+            let body = Bytes::from(v1.clone());
+            let revalidation = refetch_metadata(
+                &ctx.state,
+                "racepkg",
+                KEY,
+                (KEY, Some(body.clone())),
+                false,
+                true,
+                Some((body, etag("v1"))),
+            );
+            let interleave = async {
+                asked(&upstream, 1).await;
+                tokio::time::sleep(WAIT / 2).await;
+                let kept = ctx.state.storage.get(&validators_key(KEY)).await.is_ok();
+                seed(&ctx, &upstream, KEY, &v2, &etag("v2")).await;
+                drop(guard);
+                kept
+            };
+            let (_, kept) = tokio::join!(revalidation, interleave);
+            ctx.state.cache_writes.settled().await;
+            assert!(
+                kept,
+                "{}: the sidecar was cleared while the document's writes were held",
+                store.name()
+            );
+            assert_eq!(
+                stored(&ctx.state.storage, KEY).await,
+                ("V2".to_string(), Some("\"v2\"".to_string())),
+                "{}: the 304 for a gone body cleared a later 200's validators",
+                store.name()
+            );
+        }
+    }
+
+    /// A prefetch whose request is dropped while its write waits still writes the whole document,
+    /// body and record: the write is not the request's to cancel.
+    #[tokio::test]
+    async fn a_dropped_prefetch_still_writes_the_whole_document() {
+        for store in Store::both() {
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/racepkg"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_bytes(document(&upstream, "racepkg", "V3")),
+                )
+                .mount(&upstream)
+                .await;
+            let ctx = context(&upstream, store.backend());
+            let held = package_lock(&ctx);
+            let guard = held.lock().await;
+            // CANCEL-SAFETY: the point of the test: the prefetch is dropped at the deadline.
+            let dropped =
+                tokio::time::timeout(WAIT, ensure_npm_metadata_cached(&ctx.state, "racepkg")).await;
+            assert!(
+                dropped.is_err(),
+                "{}: the prefetch did not wait",
+                store.name()
+            );
+            drop(guard);
+            ctx.state.cache_writes.settled().await;
+            let body = ctx.state.storage.get(KEY).await;
+            assert!(
+                body.is_ok(),
+                "{}: the dropped prefetch wrote nothing",
+                store.name()
+            );
+            let record = ctx.state.storage.get(&origin_key(KEY)).await.unwrap();
+            assert_eq!(
+                record.as_ref(),
+                provenance_record(&origin_of(&upstream.uri()), &body.unwrap()).as_bytes(),
+                "{}: the body and its record are not one write",
+                store.name()
+            );
+        }
+    }
+    /// The lock is the package's for every name, `upstream` and scoped ones included: the key
+    /// `npm/@scope/upstream/upstream/packument.json` belongs to `@scope/upstream`.
+    #[tokio::test]
+    async fn the_lock_is_the_packages_whatever_its_name() {
+        let upstream = MockServer::start().await;
+        let ctx = context(&upstream, Store::Object.backend());
+        for (name, key) in [
+            ("racepkg", "npm/racepkg/upstream/packument.json"),
+            ("upstream", "npm/upstream/upstream/packument.json"),
+            (
+                "@scope/upstream",
+                "npm/@scope/upstream/upstream/packument.json",
+            ),
+            (
+                "@scope/upstream",
+                "npm/@scope/upstream/upstream/manifests/1.0.0.json",
+            ),
+            (
+                "@upstream/upstream",
+                "npm/@upstream/upstream/upstream/manifests/latest.json",
+            ),
+        ] {
+            let want = ctx
+                .state
+                .publish_lock(&super::published_packument_key(name));
+            assert!(
+                Arc::ptr_eq(&super::document_lock(&ctx.state, key), &want),
+                "{key} is not under {name}'s lock"
+            );
+        }
     }
 }

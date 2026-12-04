@@ -11,7 +11,8 @@
 //! Persistence: append-only JSONL file, compacted on startup via atomic rewrite.
 //! Fail-open: corrupt or missing JSONL → empty store, all pulls pass.
 
-use chrono::Utc;
+use crate::datetime::now_unix;
+use crate::log_redact::RecordedUrl;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -82,8 +83,9 @@ pub struct DigestEntry {
     pub digest: String,
     /// Unix timestamp (seconds) when first seen by NORA.
     pub first_seen: i64,
-    /// Upstream that provided the content (e.g. "registry-1.docker.io").
-    pub upstream: String,
+    /// Upstream that provided the content (e.g. "registry-1.docker.io"), any userinfo in its
+    /// URL masked as in the log, by its type.
+    pub upstream: RecordedUrl,
 }
 
 // ============================================================================
@@ -137,7 +139,7 @@ impl DigestStore {
             match File::open(&path) {
                 Ok(file) => {
                     let reader = BufReader::new(file);
-                    let now = Utc::now().timestamp();
+                    let now = now_unix();
                     let cutoff = now - PRUNE_TTL_SECS;
                     let mut skipped = 0u32;
 
@@ -154,6 +156,8 @@ impl DigestStore {
                             continue;
                         }
                         match serde_json::from_str::<DigestEntry>(&line) {
+                            // A line written before the credential was masked is read masked,
+                            // and loses it in the rewrite below.
                             Ok(entry) => {
                                 if entry.first_seen >= cutoff {
                                     let key = format!("{}:{}", entry.registry, entry.digest);
@@ -238,8 +242,8 @@ impl DigestStore {
         let entry = DigestEntry {
             registry: registry.to_string(),
             digest: digest.to_string(),
-            first_seen: first_seen.unwrap_or_else(|| Utc::now().timestamp()),
-            upstream: upstream.to_string(),
+            first_seen: first_seen.unwrap_or_else(now_unix),
+            upstream: RecordedUrl::new(upstream),
         };
 
         entries.insert(key, entry.clone());
@@ -263,7 +267,7 @@ impl DigestStore {
         match entries.get(&key) {
             None => QuarantineStatus::New,
             Some(entry) => {
-                let age = Utc::now().timestamp() - entry.first_seen;
+                let age = now_unix() - entry.first_seen;
                 if age >= quarantine_secs {
                     QuarantineStatus::Mature
                 } else {
@@ -336,6 +340,14 @@ pub fn proxy_gate(
         upstream,
         None,
     )
+}
+
+/// The first-seen a proxy handler gives [`proxy_gate_dated`]: its release date, only when upstream
+/// dates are trusted (#750). Without trust a handler's date is NORA's cache-age of a metadata file —
+/// when NORA last wrote a listing, not when it first fetched these bytes — and taken as first-seen
+/// it would let a file fetched now pass as mature, so the quarantine keeps its own clock.
+pub fn first_seen_seed(trust_upstream_dates: bool, release_date: Option<i64>) -> Option<i64> {
+    release_date.filter(|_| trust_upstream_dates)
 }
 
 /// Like [`proxy_gate`], but seeds the first-seen clock from a trusted upstream
@@ -411,7 +423,7 @@ fn quarantine_forbidden(
         QuarantineStatus::Pending { remaining_secs } => *remaining_secs,
         QuarantineStatus::Mature => 0,
     };
-    let quarantine_until = Utc::now().timestamp() + remaining;
+    let quarantine_until = now_unix() + remaining;
     let body = serde_json::json!({
         "error": "quarantine",
         "message": format!(
@@ -651,6 +663,62 @@ mod tests {
         assert_eq!(store.len(), 1);
     }
 
+    /// An upstream configured with a credential is written down without it, in memory and in
+    /// the ledger file; the rest of its URL is kept.
+    #[tokio::test]
+    async fn the_ledger_names_an_upstream_without_its_credential() {
+        let tmp = TempDir::new().unwrap();
+        let store = DigestStore::empty(tmp.path().to_str().unwrap());
+        let entry = store.record(
+            "npm",
+            "sha256:abc",
+            "https://ci-user:s3cret@npm.example/pkg/-/pkg-1.0.0.tgz?x=1",
+            None,
+        );
+        let named = "https://***@npm.example/pkg/-/pkg-1.0.0.tgz?x=1";
+        assert_eq!(entry.upstream.as_str(), named);
+        let ledger = tmp.path().join("quarantine.jsonl");
+        let mut written = String::new();
+        for _ in 0..100 {
+            written = std::fs::read_to_string(&ledger).unwrap_or_default();
+            if !written.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(written.contains(named), "{written}");
+        assert!(
+            !written.contains("s3cret") && !written.contains("ci-user"),
+            "{written}"
+        );
+        let reloaded = DigestStore::load(tmp.path().to_str().unwrap());
+        assert_eq!(reloaded.len(), 1);
+    }
+
+    /// A ledger written before the credential was masked loses it on the next start: loading
+    /// rewrites the file.
+    #[test]
+    fn a_credential_already_in_the_ledger_is_masked_on_load() {
+        let tmp = TempDir::new().unwrap();
+        let ledger = tmp.path().join("quarantine.jsonl");
+        let line = serde_json::json!({
+            "registry": "npm", "digest": "sha256:abc", "first_seen": now_unix(),
+            "upstream": "https://ci-user:s3cret@npm.example/pkg/-/pkg-1.0.0.tgz",
+        });
+        std::fs::write(&ledger, format!("{line}\n")).unwrap();
+        let store = DigestStore::load(tmp.path().to_str().unwrap());
+        assert_eq!(store.len(), 1);
+        let written = std::fs::read_to_string(&ledger).unwrap();
+        assert!(
+            written.contains("https://***@npm.example/pkg/-/pkg-1.0.0.tgz"),
+            "{written}"
+        );
+        assert!(
+            !written.contains("s3cret") && !written.contains("ci-user"),
+            "{written}"
+        );
+    }
+
     #[tokio::test]
     async fn test_registry_isolation() {
         let tmp = TempDir::new().unwrap();
@@ -669,7 +737,7 @@ mod tests {
         // Mature (served), not held as "new to this mirror".
         let tmp = TempDir::new().unwrap();
         let store = DigestStore::empty(tmp.path().to_str().unwrap());
-        let two_years_ago = Utc::now().timestamp() - 2 * 365 * 86400;
+        let two_years_ago = now_unix() - 2 * 365 * 86400;
 
         store.record(
             "pypi",
@@ -688,7 +756,7 @@ mod tests {
             "pypi",
             "sha256:fresh",
             "files.pythonhosted.org",
-            Some(Utc::now().timestamp()),
+            Some(now_unix()),
         );
         assert!(matches!(
             store.check("pypi", "sha256:fresh", 14 * 86400),
@@ -705,7 +773,7 @@ mod tests {
         let jsonl_path = tmp.path().join("quarantine.jsonl");
 
         // Write JSONL directly (bypass async spawn_blocking in record())
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let entries = [
             DigestEntry {
                 registry: "docker".into(),
@@ -747,7 +815,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("quarantine.jsonl");
 
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let valid = serde_json::json!({
             "registry": "docker",
             "digest": "sha256:good",
@@ -765,7 +833,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("quarantine.jsonl");
 
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let old_ts = now - (91 * 24 * 3600); // 91 days — stale
         let fresh_ts = now - (10 * 24 * 3600); // 10 days — kept
 
@@ -810,7 +878,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("quarantine.jsonl");
 
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let entry = serde_json::json!({
             "registry": "docker", "digest": "sha256:dup",
             "first_seen": now, "upstream": "up"
@@ -838,7 +906,7 @@ mod tests {
             registry: "docker".to_string(),
             digest: "sha256:abc".to_string(),
             first_seen: 1700000000,
-            upstream: "registry-1.docker.io".to_string(),
+            upstream: "registry-1.docker.io".into(),
         };
         let json = serde_json::to_string(&entry).unwrap();
         assert!(json.contains("\"registry\":\"docker\""));
@@ -846,5 +914,104 @@ mod tests {
 
         let parsed: DigestEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.digest, "sha256:abc");
+    }
+
+    /// Every line of an old ledger loses its credential on load, not only the first: the
+    /// rewrite keeps none of the users or passwords any line carried.
+    #[test]
+    fn every_credential_already_in_the_ledger_is_masked_on_load() {
+        let tmp = TempDir::new().unwrap();
+        let ledger = tmp.path().join("quarantine.jsonl");
+        let now = now_unix();
+        let mut text = String::new();
+        for (digest, user) in [("sha256:aaa", "first-user"), ("sha256:bbb", "second-user")] {
+            let line = serde_json::json!({
+                "registry": "npm", "digest": digest, "first_seen": now,
+                "upstream": format!("https://{user}:s3cret@npm.example/pkg/-/pkg-1.0.0.tgz"),
+            });
+            text.push_str(&format!("{line}\n"));
+        }
+        std::fs::write(&ledger, text).unwrap();
+        let store = DigestStore::load(tmp.path().to_str().unwrap());
+        assert_eq!(store.len(), 2);
+        let written = std::fs::read_to_string(&ledger).unwrap();
+        assert!(!written.contains("s3cret"), "{written}");
+        assert!(!written.contains("-user"), "{written}");
+    }
+    /// Each line of a ledger is loaded as the log has its URL, whatever the lines around it
+    /// hold: userinfo masked up to its last `@`, a URL without userinfo kept as it is; the
+    /// rewritten file and a new record alike.
+    #[tokio::test]
+    async fn every_ledger_line_is_loaded_with_its_upstream_masked() {
+        let rows = [
+            (
+                "sha256:a1",
+                "https://ci-user:s3cret@npm.example/pkg/-/pkg-1.0.0.tgz",
+                "https://***@npm.example/pkg/-/pkg-1.0.0.tgz",
+            ),
+            (
+                "sha256:a2",
+                "https://npm.example/pkg/-/pkg-2.0.0.tgz",
+                "https://npm.example/pkg/-/pkg-2.0.0.tgz",
+            ),
+            (
+                "sha256:a3",
+                "https://ci-user:p@ss@w0rd@npm.example/pkg",
+                "https://***@npm.example/pkg",
+            ),
+            ("sha256:a4", "registry-1.docker.io", "registry-1.docker.io"),
+            (
+                "sha256:a5",
+                "http://only-user@127.0.0.1:4873/pkg",
+                "http://***@127.0.0.1:4873/pkg",
+            ),
+            (
+                "sha256:a6",
+                "https://second:s3cret@npm.example/x?q=a@b",
+                "https://***@npm.example/x?q=a@b",
+            ),
+        ];
+        let secrets = ["s3cret", "ci-user", "p@ss", "w0rd", "only-user", "second"];
+        let now = now_unix();
+        for reversed in [false, true] {
+            let mut lines: Vec<_> = rows.iter().collect();
+            if reversed {
+                lines.reverse();
+            }
+            let tmp = TempDir::new().unwrap();
+            let ledger = tmp.path().join("quarantine.jsonl");
+            let text: String = lines
+                .iter()
+                .map(|(digest, upstream, _)| {
+                    let line = serde_json::json!({
+                        "registry": "npm", "digest": digest, "first_seen": now,
+                        "upstream": upstream,
+                    });
+                    format!("{line}\n")
+                })
+                .collect();
+            std::fs::write(&ledger, text).unwrap();
+            let store = DigestStore::load(tmp.path().to_str().unwrap());
+            assert_eq!(store.len(), rows.len());
+            for (digest, upstream, recorded) in rows {
+                // A digest already recorded answers its entry as loaded.
+                let entry = store.record("npm", digest, "unused", None);
+                assert_eq!(
+                    entry.upstream.as_str(),
+                    recorded,
+                    "{upstream}, reversed: {reversed}"
+                );
+            }
+            let written = std::fs::read_to_string(&ledger).unwrap();
+            for secret in secrets {
+                assert!(!written.contains(secret), "{secret} in {written}");
+            }
+            for (_, upstream, _) in rows {
+                let entry = store.record("npm", &format!("new:{upstream}"), upstream, None);
+                for secret in secrets {
+                    assert!(!entry.upstream.as_str().contains(secret), "{entry:?}");
+                }
+            }
+        }
     }
 }

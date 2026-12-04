@@ -31,6 +31,28 @@ pub static HTTP_REQUESTS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("failed to create HTTP_REQUESTS_TOTAL metric at startup")
 });
 
+/// Panics of the server's long-lived background tasks, by task (`maintenance`,
+/// `pull_stats`, `cleanup`, `sighup`, `audit`). Any increase is a bug: the task was
+/// restarted, or the process exited (see `supervise.rs`).
+pub static TASK_PANICS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "nora_task_panics_total",
+        "Panics of long-lived background tasks",
+        &["task"]
+    )
+    .expect("failed to create TASK_PANICS_TOTAL metric at startup")
+});
+
+/// Maintenance ticks cut at their deadline, mostly because the store did not answer. The
+/// loop goes on; `/ready` says whether the store is reachable.
+pub static MAINTENANCE_TIMEOUTS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "nora_maintenance_timeouts_total",
+        "Maintenance ticks cut at their deadline"
+    )
+    .expect("failed to create MAINTENANCE_TIMEOUTS_TOTAL metric at startup")
+});
+
 /// Curation engine decisions, by effective outcome. Makes allow/deny visible in
 /// telemetry — previously curation only kept internal counters, so an operator
 /// could not see from Prometheus how often curation allowed vs blocked.
@@ -146,6 +168,19 @@ pub static PROXY_REVALIDATION_ERRORS_TOTAL: LazyLock<IntCounterVec> = LazyLock::
         &["registry"]
     )
     .expect("failed to create PROXY_REVALIDATION_ERRORS_TOTAL metric at startup")
+});
+
+/// Answers served from a stored copy because the upstream could not revalidate it — failed,
+/// timed out or unreachable — and `serve_stale` allowed it. Each such answer carries
+/// `X-Nora-Stale: true`. A steady rise means clients are running on copies NORA cannot refresh
+/// (#1230).
+pub static PROXY_STALE_SERVED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "nora_proxy_stale_served_total",
+        "Answers served from a stored copy the upstream could not revalidate",
+        &["registry"]
+    )
+    .expect("failed to create PROXY_STALE_SERVED_TOTAL metric at startup")
 });
 
 /// Concurrent upstream fetches collapsed into one by the single-flight

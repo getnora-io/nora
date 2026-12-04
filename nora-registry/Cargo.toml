@@ -25,15 +25,21 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tracing-appender.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
+# Docker tokens (#1226). hmac 0.12 speaks digest 0.10, so it is paired with sha2 0.10, not the
+# workspace sha2 0.11; both are already in the graph through jsonwebtoken (hmac 0.13 adds crates).
+hmac = "0.12"
+hmac-sha2 = { package = "sha2", version = "0.10" }
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 sha1 = "0.11"
 md-5 = "0.11"
 async-trait.workspace = true
 hex.workspace = true
-object_store = { version = "0.13", features = ["aws", "gcp"] }
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "gcp-base", "reqwest", "ring"] }
+# object_store's reqwest without its aws-lc-rs provider; storage/object.rs installs ring.
+reqwest13 = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures = "0.3"
 toml = "1.1"
 # Lists config keys no field reads, so a typo is reported instead of ignored.
@@ -42,22 +48,30 @@ uuid = { version = "1", features = ["v4"] }
 bcrypt = "0.19"
 base64 = "0.22"
 prometheus = "0.14"
-utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+utoipa = { version = "5", features = ["axum_extras"] }
 clap = { version = "4", features = ["derive"] }
 tar = "0.4"
 flate2 = "1.1"
 indicatif = "0.18"
-chrono = { version = "0.4", features = ["serde"] }
+# HTTP-date in its three forms (RFC 9110 5.6.7) for If-Modified-Since (#1315); already in the graph through hyper.
+httpdate = "1"
+# Calendar math for NORA's dates (src/datetime.rs); years up to ±262143, as before #1282.
+time = { version = "0.3", default-features = false, features = ["std", "large-dates"] }
 thiserror = "2"
 tower_governor = "0.8"
 governor = "0.10"
 parking_lot = "0.12"
 zeroize = { version = "1.8", features = ["derive"] }
 argon2 = { version = "0.5", features = ["std", "rand"] }
-tower-http = { version = "0.6", features = ["set-header"] }
+tower-http = { version = "0.6", features = ["set-header", "catch-panic"] }
+# The HTTP/1 and HTTP/2 server under axum, driven directly for the header and keep-alive
+# timeouts axum::serve does not set; all three already in the tree through axum.
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-graceful", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
 percent-encoding = "2"
 subtle = "2"
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 arc-swap = "1"
 memchr = "2"
 quick-xml = "0.41"
@@ -76,22 +90,28 @@ rand = "0.8"
 mimalloc = { version = "0.1", features = ["no_thp"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# flock(2) on the local backend's staging lock, without unsafe; already in the tree
-# through tempfile.
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+# flock(2) on the local backend's staging lock and setrlimit(2) for the open-file limit at
+# startup (#1321), without unsafe; already in the tree through tempfile.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
+# Paused clock for the tests of timers measured in seconds and minutes.
+tokio = { workspace = true, features = ["test-util"] }
 # Tests build real .rpm fixtures; payload+gzip stay out of the release binary.
 rpm = { version = "0.25", default-features = false, features = ["payload", "gzip-compression"] }
 proptest = "1"
 tempfile = "3"
 wiremock = "0.6"
 criterion = { version = "0.8", features = ["html_reports"] }
-tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 insta = { version = "1", features = ["json"] }
-# Reads `impl Storage` for the list test of the UI storage boundary (already in the lock).
-syn = { version = "2", default-features = false, features = ["full", "parsing"] }
+# Reads `impl Storage` for the list test of the UI storage boundary, and every `cfg` of the
+# sources for the test that no shipped build compiles fault-injection (already in the lock).
+syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
+# Counts the allocations of the current thread: the peak memory of one npm metadata request
+# (#1305). Its GlobalAlloc impl lives in the crate, so `#![forbid(unsafe_code)]` holds; it is the
+# global allocator of the unit-test binary only (mimalloc is left out under `cfg(test)`).
+allocation-counter = "0.8"
 
 [[bench]]
 name = "parsing"
@@ -101,7 +121,7 @@ harness = false
 workspace = true
 
 [package.metadata.cargo-machete]
-ignored = ["md-5"]
+ignored = ["md-5", "reqwest13"]
 
 [features]
 default = ["mimalloc"]
@@ -109,3 +129,6 @@ default = ["mimalloc"]
 # system allocator (musl's malloc on the static build).
 mimalloc = ["dep:mimalloc"]
 demo = []
+# `/__fi/` routes that make a handler, a background task or the maintenance loop panic or
+# hang, for `scripts/release-panic-check.sh`. Never in a shipped build.
+fault-injection = []

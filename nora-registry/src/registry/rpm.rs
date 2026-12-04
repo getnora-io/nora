@@ -70,6 +70,12 @@ fn repomd_key(repo: &str) -> String {
     format!("rpm/{repo}/{REPODATA}/repomd.xml")
 }
 
+/// The publish lock of a repository: every upload, delete, reindex and index rebuild of it holds
+/// it, and so does retention while it deletes a version of it.
+pub(crate) fn repo_publish_lock_key(repo: &str) -> String {
+    repomd_key(repo)
+}
+
 /// Validate the `{repo}` segment and the tail path of a package operation.
 /// The storage-key wrapper re-validates centrally; this is edge defence with
 /// format-specific rules (single-segment repo, `.rpm` suffix, reserved dirs).
@@ -758,7 +764,7 @@ async fn upload(
     // Serialize publishes/deletes per repo: the repodata rebuild is a
     // list-read-generate-write cycle over the whole repo (same TOCTOU
     // rationale as the maven-metadata.xml lock).
-    let lock = state.publish_lock(&repomd_key(&repo));
+    let lock = state.publish_lock(&repo_publish_lock_key(&repo));
     let _guard = lock.lock().await;
 
     if let Err(e) = state.storage.put(&key, &body).await {
@@ -817,6 +823,11 @@ async fn download(
     // which are server-generated only for hosted repos) proxies to the
     // configured upstream. Packages are immutable; metadata is TTL-bounded.
     if let Some(entry) = state.config.rpm.proxies.get(&repo) {
+        // A byte the upstream URL cuts at is no byte of a package path: refused before the upstream
+        // is asked.
+        if !crate::registry::rpm_upstream_path_ok(&path) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         let key = package_key(&repo, &path);
         if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
             return StatusCode::BAD_REQUEST.into_response();
@@ -972,7 +983,7 @@ async fn delete_package(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    let lock = state.publish_lock(&repomd_key(&repo));
+    let lock = state.publish_lock(&repo_publish_lock_key(&repo));
     let _guard = lock.lock().await;
 
     match state.storage.delete(&key).await {
@@ -1033,7 +1044,7 @@ async fn reindex(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let lock = state.publish_lock(&repomd_key(&repo));
+    let lock = state.publish_lock(&repo_publish_lock_key(&repo));
     let _guard = lock.lock().await;
 
     let prefix = format!("rpm/{repo}/");
@@ -2117,20 +2128,26 @@ mod reindex_tests {
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
     use crate::config::registry::RepoProxyEntry;
-    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_config, create_test_context_with_storage_and_config,
+        send,
+    };
     use axum::http::{Method, StatusCode};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Wait for the background `spawn_cache` write to land.
+    /// Wait for the background `spawn_cache` write to land, up to a deadline. The wait is for
+    /// the write, not for the disk: on a store in memory it lands at the first yield, while a
+    /// local store fsyncs it and took up to 0.9 s on a loaded runner (past the 1 s this waited).
     async fn await_cached(state: &crate::AppState, key: &str) {
-        for _ in 0..100 {
-            if state.storage.stat(key).await.is_some() {
-                return;
-            }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.storage.stat(key).await.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cache write for {key} never landed"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!("cache write for {key} never landed");
     }
 
     #[tokio::test]
@@ -2144,7 +2161,11 @@ mod proxy_tests {
             .await;
 
         let uri = upstream.uri();
-        let ctx = create_test_context_with_config(move |cfg| {
+        // A store in memory: the test is of the cache, which a disk's fsync only slows.
+        let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        let ctx = create_test_context_with_storage_and_config(storage, move |cfg| {
             cfg.rpm.enabled = true;
             cfg.rpm
                 .proxies
@@ -2301,5 +2322,98 @@ mod proxy_tests {
         // A hosted repo (not in the proxies map) is untouched by the guard.
         let resp = send(&ctx.app, Method::PUT, "/rpm/hosted/not-an-rpm.txt", "x").await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod url_fold {
+    //! A proxied path with a byte the upstream URL drops or cuts at (a control byte, `?`, `#`) is
+    //! refused with a 400 before the upstream is asked: the URL built from the path
+    //! (`{upstream}/{path}`) would otherwise end at that byte and fetch another file.
+    use crate::config::registry::RepoProxyEntry;
+    use crate::test_helpers::{create_test_context_with_config, send, upstream_paths, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn upstream() -> MockServer {
+        let up = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UP".to_vec()))
+            .mount(&up)
+            .await;
+        up
+    }
+
+    fn context(up: &str) -> TestContext {
+        let up = up.to_string();
+        create_test_context_with_config(move |cfg| {
+            cfg.rpm.enabled = true;
+            cfg.rpm
+                .proxies
+                .insert("rpmrepo".to_string(), RepoProxyEntry::Simple(up));
+        })
+    }
+
+    #[tokio::test]
+    async fn proxied_path_with_a_cut_or_control_byte_is_refused() {
+        let cases: [&str; 3] = [
+            "/rpm/rpmrepo/Packages/ev%23il-1.0-1.x86_64.rpm",
+            "/rpm/rpmrepo/repodata/x%3F-primary.xml.gz",
+            "/rpm/rpmrepo/Packages/ev%09il-1.0-1.x86_64.rpm",
+        ];
+        assert_eq!(cases.len(), 3);
+        for uri in cases {
+            let up = upstream().await;
+            let ctx = context(&up.uri());
+            let resp = send(&ctx.app, Method::GET, uri, "").await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let asked = upstream_paths(&up).await;
+            assert!(asked.is_empty(), "{uri} reached the upstream as {asked:?}");
+        }
+    }
+
+    /// `^` is the RPM snapshot operator, admitted by the rpm library's version and release check
+    /// (`rpm-0.25.1` `src/rpm/util.rs` `validate_version`: alphanumeric plus `._+%{}~^`). The URL
+    /// parser keeps it, so it names the same file upstream: a snapshot version or release must
+    /// reach it.
+    #[tokio::test]
+    async fn caret_snapshot_version_and_release_still_reach_upstream() {
+        for uri in [
+            "/rpm/rpmrepo/Packages/pkg-1.0%5Egit1-1.x86_64.rpm",
+            "/rpm/rpmrepo/Packages/pkg-1.0-1%5Egit1.x86_64.rpm",
+        ] {
+            let up = upstream().await;
+            let ctx = context(&up.uri());
+            let resp = send(&ctx.app, Method::GET, uri, "").await;
+            assert_ne!(resp.status(), StatusCode::BAD_REQUEST, "{uri} refused");
+            assert!(
+                !upstream_paths(&up).await.is_empty(),
+                "{uri} never reached upstream"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legitimate_proxied_path_still_reaches_upstream() {
+        let up = upstream().await;
+        let ctx = context(&up.uri());
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/rpm/rpmrepo/Packages/e/evil-1.0~rc1-1.fc40+x.x86_64.rpm",
+            "",
+        )
+        .await;
+        assert_ne!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "legitimate path refused"
+        );
+        assert!(
+            !upstream_paths(&up).await.is_empty(),
+            "legitimate path never reached the upstream"
+        );
     }
 }

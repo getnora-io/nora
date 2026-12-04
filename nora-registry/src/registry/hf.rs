@@ -45,7 +45,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use nora_registry::annotations::Annotations;
 use nora_registry::verified::{stream_body, verify_while_streaming};
 use serde_json::Value;
@@ -230,8 +230,14 @@ async fn files(
     headers: HeaderMap,
 ) -> Response {
     let rest = uri.path().strip_prefix("/hf/").unwrap_or_default();
-    let Some(file) = parse_file_request(rest) else {
-        return error_response(StatusCode::NOT_FOUND, NOT_A_FILE_PATH);
+    let file = match parse_file_request(rest) {
+        Ok(file) => file,
+        // A byte the upstream URL drops or cuts at, or a repo id outside the Hub's name bytes: a
+        // bad path, refused before curation and the upstream.
+        Err(FileRefusal::BadName) => return error_response(StatusCode::BAD_REQUEST, BAD_PATH),
+        Err(FileRefusal::NotAFile) => {
+            return error_response(StatusCode::NOT_FOUND, NOT_A_FILE_PATH)
+        }
     };
     let Some(upstream) = upstream_base(&state) else {
         return error_response(StatusCode::NOT_FOUND, NO_UPSTREAM);
@@ -1145,6 +1151,8 @@ struct FillStore {
     path: PathBuf,
     /// Removes the temp file on every path but a committed fill.
     guard: TempFileGuard,
+    /// The commit runs after the response; a graceful stop waits for it.
+    writes: crate::cache_writes::CacheWrites,
 }
 
 /// Plans the check (and the fill) of a full GET. `None` — the file is passed through unchecked
@@ -1202,6 +1210,7 @@ async fn fill_store(state: &AppState, key: String) -> Option<FillStore> {
             file,
             guard: TempFileGuard::new(path.clone()),
             path,
+            writes: state.cache_writes.clone(),
         }),
         Err(e) => {
             tracing::warn!(registry = "hf", path = %path.display(), error = %e, "no temp file for the cache fill; serving uncached");
@@ -1293,6 +1302,7 @@ mod checked {
             crate::storage::Storage,
             std::sync::Arc<crate::repo_index::RepoIndex>,
             String,
+            crate::cache_writes::CacheWrites,
         )>,
     }
 
@@ -1301,10 +1311,11 @@ mod checked {
         storage: crate::storage::Storage,
         index: std::sync::Arc<crate::repo_index::RepoIndex>,
         key: String,
+        writes: crate::cache_writes::CacheWrites,
     ) -> Healing {
         Healing {
             inner,
-            drop_on_mismatch: Some((storage, index, key)),
+            drop_on_mismatch: Some((storage, index, key, writes)),
         }
     }
 
@@ -1315,8 +1326,8 @@ mod checked {
             let next = Pin::new(&mut self.inner).poll_next(cx);
             if let Poll::Ready(Some(Err(e))) = &next {
                 if e.kind() == std::io::ErrorKind::InvalidData {
-                    if let Some((storage, index, key)) = self.drop_on_mismatch.take() {
-                        super::drop_bad_copy(storage, index, key);
+                    if let Some((storage, index, key, writes)) = self.drop_on_mismatch.take() {
+                        super::drop_bad_copy(storage, index, key, &writes);
                     }
                 }
             }
@@ -1382,9 +1393,9 @@ fn drop_bad_copy(
     storage: Storage,
     index: std::sync::Arc<crate::repo_index::RepoIndex>,
     key: String,
+    writes: &crate::cache_writes::CacheWrites,
 ) {
-    use std::panic::AssertUnwindSafe;
-    let task = async move {
+    writes.spawn("hf", async move {
         match storage.delete(&key).await {
             Ok(()) => {
                 index.invalidate("hf");
@@ -1394,20 +1405,15 @@ fn drop_bad_copy(
                 tracing::warn!(registry = "hf", key = %key, error = %e, "cached copy failed its pin; drop failed")
             }
         }
-    };
-    tokio::spawn(AssertUnwindSafe(task).catch_unwind().map(|done| {
-        if let Err(panic) = done {
-            tracing::error!(panic = ?panic, "hf bad-copy drop task panicked");
-        }
-    }));
+    });
 }
 
 /// Commits a verified fill under its key, pinned to its sha256, in a task of its own: the
 /// client already has its bytes, and a client gone at the last moment must not cancel the
 /// commit halfway. A failure leaves the file uncached (the guard removes the temp file).
 fn commit_fill(store: FillStore, sha256: String) {
-    use std::panic::AssertUnwindSafe;
-    let task = async move {
+    let writes = store.writes.clone();
+    writes.spawn("hf", async move {
         let FillStore {
             storage,
             index,
@@ -1415,6 +1421,7 @@ fn commit_fill(store: FillStore, sha256: String) {
             file,
             path,
             mut guard,
+            writes: _,
         } = store;
         match sync_and_commit(&storage, &key, file, &path, &sha256).await {
             Ok(()) => {
@@ -1425,12 +1432,7 @@ fn commit_fill(store: FillStore, sha256: String) {
                 tracing::warn!(registry = "hf", key = %key, error = %e, "cache fill not committed")
             }
         }
-    };
-    tokio::spawn(AssertUnwindSafe(task).catch_unwind().map(|done| {
-        if let Err(panic) = done {
-            tracing::error!(panic = ?panic, "hf cache fill task panicked");
-        }
-    }));
+    });
 }
 
 /// Why a verified fill was not committed.
@@ -1540,6 +1542,7 @@ async fn cached_response(
             state.storage.clone(),
             std::sync::Arc::clone(&state.repo_index),
             key.to_string(),
+            state.cache_writes.clone(),
         )))
         .ok()
 }
@@ -1635,16 +1638,22 @@ struct FileRequest<'a> {
 /// `resolve` is the third segment (five or more), else a legacy one-segment id when it is the
 /// second (four or more) — so a repo named `resolve` under an org stays canonical. Every
 /// segment is a plain path segment; parts keep the client's encoding.
-fn parse_file_request(rest: &str) -> Option<FileRequest<'_>> {
+fn parse_file_request(rest: &str) -> Result<FileRequest<'_>, FileRefusal> {
     if rest.is_empty() || rest.len() > MAX_PATH {
-        return None;
+        return Err(FileRefusal::NotAFile);
     }
     let segments: Vec<&str> = rest.split('/').collect();
+    let mut decoded_segments = Vec::with_capacity(segments.len());
     for segment in &segments {
-        let decoded = decode_segment(segment)?;
+        let decoded = decode_segment(segment).ok_or(FileRefusal::NotAFile)?;
         if !plain_segment(&decoded) {
-            return None;
+            return Err(FileRefusal::NotAFile);
         }
+        decoded_segments.push(decoded);
+    }
+    // A control byte in any part is refused as a name, whatever its place in the route.
+    if decoded_segments.iter().any(|d| !control_free(d)) {
+        return Err(FileRefusal::BadName);
     }
     let start = |i: usize| -> usize { segments[..i].iter().map(|s| s.len() + 1).sum() };
     let (repo_end, revision) = if segments.len() >= 5 && segments[2] == "resolve" {
@@ -1652,13 +1661,29 @@ fn parse_file_request(rest: &str) -> Option<FileRequest<'_>> {
     } else if segments.len() >= 4 && segments[1] == "resolve" {
         (1, 2)
     } else {
-        return None;
+        return Err(FileRefusal::NotAFile);
     };
-    Some(FileRequest {
+    // The repo id segments hold the Hub's name bytes.
+    if decoded_segments[..repo_end]
+        .iter()
+        .any(|d| !hf_name_segment(d))
+    {
+        return Err(FileRefusal::BadName);
+    }
+    Ok(FileRequest {
         repo: &rest[..start(repo_end) - 1],
         revision: segments[revision],
         file: &rest[start(revision + 1)..],
     })
+}
+
+/// Why a file request is not forwarded: a name with a byte the upstream URL drops or cuts at, or a
+/// repo id outside the Hub's name bytes (`BadName`, a 400); anything else that is not a file path
+/// (`NotAFile`, a 404, as before).
+#[derive(Debug, PartialEq)]
+enum FileRefusal {
+    NotAFile,
+    BadName,
 }
 
 /// Why a metadata path is not forwarded.
@@ -1681,6 +1706,11 @@ fn models_api_upstream(base: &str, rest: &str, query: Option<&str>) -> Result<St
     for (i, segment) in rest.split('/').enumerate() {
         let decoded = decode_segment(segment).ok_or(Refusal::BadPath)?;
         if !plain_segment(&decoded) {
+            return Err(Refusal::BadPath);
+        }
+        // The repo id is the first one or two segments, and holds the Hub's name bytes; no part may
+        // hold a control byte.
+        if !control_free(&decoded) || (i < 2 && !hf_name_segment(&decoded)) {
             return Err(Refusal::BadPath);
         }
         if i > 0
@@ -1732,6 +1762,26 @@ fn plain_segment(decoded: &str) -> bool {
         && decoded
             .split(['/', '\\'])
             .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// A repo id segment as the Hub names it: ASCII letters, digits, `-`, `_`, `.` (the ASCII part of
+/// `huggingface_hub`'s `[\w\-.]`, `utils/_validators.py`). Any other byte is dropped or cut by the
+/// upstream URL, which would then name another repo than the one curation checked.
+fn hf_name_segment(decoded: &str) -> bool {
+    !decoded.is_empty()
+        && decoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Whether a decoded part of a file or metadata request holds no control byte. The URL parser
+/// drops them (`\t\n\r` and the rest), and no client has a reason to send one. `?` and `#` are not
+/// refused here: the upstream URL keeps the client's escape for every part past the repo id
+/// (`files`
+/// and `models_api_upstream` forward the path as encoded), so the Hub resolves them, and the URL
+/// parser never cuts at an escaped `?` or `#`.
+fn control_free(decoded: &str) -> bool {
+    decoded.bytes().all(|b| b >= 0x20 && b != 0x7f)
 }
 
 /// A path segment decoded, or `None` when it holds a byte outside RFC 3986, a broken
@@ -4120,37 +4170,32 @@ mod tests {
         format!("hf/models/org/model/blobs/{CONFIG_BLOB}")
     }
 
-    /// A fill is committed by a task of its own once the body ends: wait for it, with a deadline.
-    /// Committed means pinned — the object is visible a moment before its pin is recorded, and
-    /// a copy without a pin is not served.
+    /// A fill is committed by a task of its own once the body ends, a counted cache write: wait
+    /// for the cache writes to finish. Committed means pinned — the object is visible a moment
+    /// before its pin is recorded, and a copy without a pin is not served.
     async fn wait_stored(ctx: &TestContext, key: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !matches!(
-            ctx.state.storage.get_reader(key).await,
-            Ok((
-                _,
-                crate::storage::Recorded {
-                    sha256: Some(_),
-                    ..
-                },
-                _
-            ))
-        ) {
-            assert!(tokio::time::Instant::now() < deadline, "{key} never stored");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            matches!(
+                ctx.state.storage.get_reader(key).await,
+                Ok((
+                    _,
+                    crate::storage::Recorded {
+                        sha256: Some(_),
+                        ..
+                    },
+                    _
+                ))
+            ),
+            "{key} never stored"
+        );
     }
 
-    /// A failed commit removes its temp file from its own task: wait for it, with a deadline.
+    /// A failed commit removes its temp file from its own task, a counted cache write: wait for
+    /// the cache writes to finish.
     async fn wait_no_fill_temps(ctx: &TestContext) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while fill_temps(ctx) != 0 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "a fill temp file stayed behind"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(fill_temps(ctx), 0, "a fill temp file stayed behind");
     }
 
     /// Long enough for a fill task that should not exist to have run.
@@ -4251,21 +4296,16 @@ mod tests {
         assert_eq!(body_bytes(second).await.to_vec(), CONFIG);
         wait_stored(&ctx, &config_key()).await;
         let size = (weights().len() + CONFIG.len()) as u64;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let idx = ctx.state.repo_index.get("hf", &ctx.state.storage).await;
-            if idx.first().is_some_and(|r| r.versions == 2) {
-                assert_eq!(idx.len(), 1, "{idx:?}");
-                assert_eq!(idx[0].name, "org/model");
-                assert_eq!(idx[0].size, size);
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the index never saw both cached files: {idx:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // Both commits have finished (wait_stored), and each marked the index stale on its way
+        // out: it is rebuilt on this read.
+        let idx = ctx.state.repo_index.get("hf", &ctx.state.storage).await;
+        assert!(
+            idx.first().is_some_and(|r| r.versions == 2),
+            "the index did not see both cached files: {idx:?}"
+        );
+        assert_eq!(idx.len(), 1, "{idx:?}");
+        assert_eq!(idx[0].name, "org/model");
+        assert_eq!(idx[0].size, size);
         let stats: Value = serde_json::from_slice(
             &body_bytes(send(&ctx.app, Method::GET, "/api/ui/stats", "").await).await,
         )
@@ -4556,6 +4596,7 @@ mod tests {
                 file,
                 guard: TempFileGuard::new(path.clone()),
                 path,
+                writes: ctx.state.cache_writes.clone(),
             }),
         };
         let body = weights();
@@ -4599,14 +4640,11 @@ mod tests {
         assert_eq!(upstream_paths(&cdn).await.len(), 1);
         // A copy that fails its pin is dropped, so the next download heals the cache instead
         // of failing the same way forever (a torn write after a power cut ends here too).
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while ctx.state.storage.stat(&weights_key()).await.is_some() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the bad copy stayed"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            ctx.state.storage.stat(&weights_key()).await.is_none(),
+            "the bad copy stayed"
+        );
         let resp = send(&ctx.app, Method::GET, WEIGHTS_PATH, "").await;
         assert_eq!(received(resp).await, (weights(), true));
         assert_eq!(upstream_paths(&cdn).await.len(), 2);
@@ -5269,7 +5307,9 @@ mod tests {
     #[test]
     fn file_requests_are_read_as_the_hub_routes_them() {
         fn ok(rest: &str) -> Option<(&str, &str, &str)> {
-            parse_file_request(rest).map(|r| (r.repo, r.revision, r.file))
+            parse_file_request(rest)
+                .ok()
+                .map(|r| (r.repo, r.revision, r.file))
         }
         assert_eq!(
             ok("org/model/resolve/main/config.json"),
@@ -5565,10 +5605,18 @@ mod tests {
                 continue;
             }
             let segment_ok = PCHAR.contains(&b);
+            // Past the repo id, a segment is judged by RFC 3986 alone.
             assert_eq!(
-                models_api_upstream(UP, &format!("org/a{c}b"), None).is_ok(),
+                models_api_upstream(UP, &format!("org/m/a{c}b"), None).is_ok(),
                 segment_ok,
                 "segment byte {b:#04x}"
+            );
+            // The repo id segments hold the Hub's name bytes only (`[A-Za-z0-9._-]`).
+            let name_ok = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+            assert_eq!(
+                models_api_upstream(UP, &format!("org/a{c}b"), None).is_ok(),
+                name_ok,
+                "repo name byte {b:#04x}"
             );
             let query_ok = segment_ok || b == b'?';
             assert_eq!(
@@ -5600,5 +5648,94 @@ mod tests {
                 "{good}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod url_fold {
+    //! A file or metadata request holding a byte the upstream URL drops or cuts at (`%09`, `%0A`,
+    //! `%0D`, `%3F`, `%23`) in a part of the repo id, the revision or the file name is refused with
+    //! a 400 before curation and the upstream. The Hub's own name rule (`huggingface_hub` 1.15.0,
+    //! `utils/_validators.py`) is `[\w\-.]`; the ASCII part of it is what a repo id may hold.
+    use crate::test_helpers::{assert_refused, assert_served_upstream, SMUGGLED};
+
+    fn hf_proxy(cfg: &mut crate::config::Config, up: &str) {
+        cfg.hf.enabled = true;
+        cfg.hf.proxy = Some(up.to_string());
+    }
+
+    /// The control bytes the URL parser drops: refused in every part of a request. `?` and `#` in a
+    /// file name or a revision are not here: the upstream URL keeps the client's escape (see
+    /// `number_sign_and_question_mark_in_a_file_or_revision_go_upstream_escaped`).
+    const CONTROLS: [&str; 3] = ["%09", "%0A", "%0D"];
+
+    #[tokio::test]
+    async fn file_request_with_a_smuggled_byte_is_refused() {
+        let mut uris = Vec::new();
+        for s in SMUGGLED {
+            uris.push(format!("/hf/ev{s}il/repo/resolve/main/model.bin"));
+            uris.push(format!("/hf/org/rep{s}o/resolve/main/model.bin"));
+            uris.push(format!("/hf/gpt{s}2/resolve/main/model.bin"));
+        }
+        for s in CONTROLS {
+            uris.push(format!("/hf/org/repo/resolve/ma{s}in/model.bin"));
+            uris.push(format!("/hf/org/repo/resolve/main/mo{s}del.bin"));
+        }
+        // Not control bytes: only the repo id's name bytes refuse them.
+        uris.push("/hf/org/re!po/resolve/main/model.bin".to_string());
+        uris.push("/hf/org/re+po/resolve/main/model.bin".to_string());
+        uris.push("/hf/org/re%25po/resolve/main/model.bin".to_string());
+        assert_refused("hf file", &uris, hf_proxy).await;
+    }
+
+    #[tokio::test]
+    async fn metadata_request_with_a_smuggled_byte_is_refused() {
+        let mut uris = Vec::new();
+        for s in SMUGGLED {
+            uris.push(format!("/hf/api/models/ev{s}il/repo"));
+            uris.push(format!("/hf/api/models/org/rep{s}o"));
+        }
+        for s in CONTROLS {
+            uris.push(format!("/hf/api/models/org/repo/tree/ma{s}in/dir"));
+            uris.push(format!("/hf/api/models/org/repo/revision/mai{s}n"));
+        }
+        assert_refused("hf metadata", &uris, hf_proxy).await;
+    }
+
+    /// `#` and `?` in a file name or a revision are sent as the client encoded them, so the Hub
+    /// gets the same escape and resolves the file the client asked for: the URL parser never cuts
+    /// there.
+    #[tokio::test]
+    async fn number_sign_and_question_mark_in_a_file_or_revision_go_upstream_escaped() {
+        use crate::test_helpers::{
+            answering_upstream, create_test_context_with_config, send, upstream_paths,
+        };
+        use axum::http::{Method, StatusCode};
+        for (uri, escaped) in [
+            (
+                "/hf/org/repo/resolve/main/model%231.bin",
+                "/org/repo/resolve/main/model%231.bin",
+            ),
+            (
+                "/hf/org/repo/resolve/main/model%3F1.bin",
+                "/org/repo/resolve/main/model%3F1.bin",
+            ),
+            (
+                "/hf/org/repo/resolve/release%231/model.bin",
+                "/org/repo/resolve/release%231/model.bin",
+            ),
+        ] {
+            let up = answering_upstream().await;
+            let ctx = create_test_context_with_config(|cfg| hf_proxy(cfg, &up.uri()));
+            let resp = send(&ctx.app, Method::GET, uri, "").await;
+            assert_ne!(resp.status(), StatusCode::BAD_REQUEST, "{uri} refused");
+            let asked = upstream_paths(&up).await;
+            assert_eq!(asked.first().map(String::as_str), Some(escaped), "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn legitimate_file_request_still_reaches_upstream() {
+        assert_served_upstream("hf", "/hf/org/my-repo_2.x/resolve/main/model.bin", hf_proxy).await;
     }
 }

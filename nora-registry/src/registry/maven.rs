@@ -11,10 +11,9 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
+use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
-use crate::registry::{
-    circuit_open_response, method_not_allowed, proxy_fetch, ProxyError, UpstreamMiss,
-};
+use crate::registry::{method_not_allowed, proxy_fetch_on_429, On429, UpstreamMiss};
 use crate::registry_type::RegistryType;
 use crate::storage::StorageError;
 use crate::validation::ends_with_ci;
@@ -40,6 +39,18 @@ use std::time::Duration;
 /// that GC/retention/UI browse walk as strings.
 pub(crate) fn storage_key(path: &str) -> String {
     format!("maven/{path}")
+}
+
+/// Whether a request path (as decoded) holds only what a Maven coordinate and its file name
+/// hold: ASCII letters and digits, `.`, `-`, `_`, `+` and `~` (versions), and `/`. Maven's version
+/// rule bans `\ / : " < > | ? *` and nothing else (`maven-model-builder`
+/// `DefaultModelValidator`, `ILLEGAL_VERSION_CHARS`), so `~` is a version byte; the group and
+/// artifact ids hold letters, digits, `-`, `_`, `.` (`validateId`). Anything else — `\t`, `\n`,
+/// `?`, `#` — is dropped or cut by the upstream URL, so the upstream would fetch a coordinate other
+/// than the one curation checked.
+fn is_maven_path(path: &str) -> bool {
+    path.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'~' | b'/'))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -193,6 +204,57 @@ fn classify_path(path: &str) -> MavenPathKind {
     MavenPathKind::Opaque
 }
 
+/// A stored file of one Maven version, read from its storage key
+/// `maven/<group path>/<artifact>/<version>/<file>` (#1291).
+///
+/// The key is split from its end: the file is the last segment, the version and the artifact
+/// the two before it, the group everything else. So `com/example/lib/1.0-SNAPSHOT/2.0/x.jar` is
+/// a file of version `2.0` of `com.example.lib:1.0-SNAPSHOT` and never one of version
+/// `1.0-SNAPSHOT` of `com.example:lib`. A `maven-metadata.xml` document is no version's file: its
+/// path alone does not tell whose document it is (a SNAPSHOT version's, or an artifact's that
+/// shares the directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MavenVersionFile<'k> {
+    pub(crate) group_path: &'k str,
+    pub(crate) artifact_id: &'k str,
+    pub(crate) version: &'k str,
+    pub(crate) file: &'k str,
+}
+
+impl<'k> MavenVersionFile<'k> {
+    pub(crate) fn parse(key: &'k str) -> Option<Self> {
+        let mut segments = key.strip_prefix("maven/")?.rsplitn(4, '/');
+        let file = segments.next()?;
+        let version = segments.next()?;
+        let artifact_id = segments.next()?;
+        let group_path = segments.next()?;
+        if [group_path, artifact_id, version, file]
+            .iter()
+            .any(|segment| segment.is_empty())
+            || is_metadata_document(file)
+        {
+            return None;
+        }
+        Some(Self {
+            group_path,
+            artifact_id,
+            version,
+            file,
+        })
+    }
+
+    /// Whether this is a file of `artifact_id` in group `group_path`.
+    pub(crate) fn of_artifact(&self, group_path: &str, artifact_id: &str) -> bool {
+        self.group_path == group_path && self.artifact_id == artifact_id
+    }
+}
+
+/// A `maven-metadata.xml` document or one of its checksums. An artifact whose id starts with
+/// `maven-metadata` (`maven-metadata-tools-1.0.jar`) is an artifact like any other.
+fn is_metadata_document(file: &str) -> bool {
+    file == "maven-metadata.xml" || file.starts_with("maven-metadata.xml.")
+}
+
 /// The artifacts a `maven-metadata.xml` path can belong to. maven-resolver writes metadata at
 /// three levels (`Maven2RepositoryLayoutFactory`): an artifact's (`group/artifact/`), a snapshot
 /// version's (`group/artifact/1.0-SNAPSHOT/`) and a group's plugin list (`group/`), and the path
@@ -308,8 +370,9 @@ async fn download(
 ) -> Response {
     let key = storage_key(&path);
     // A path with an empty segment names another artifact's file and must not reach
-    // curation, storage or an upstream (which may normalise it to that artifact).
-    if crate::validation::validate_storage_key(&key).is_err() {
+    // curation, storage or an upstream (which may normalise it to that artifact). Nor may one
+    // with a byte the upstream URL drops or cuts at (`%09`, `%3F`): see `is_maven_path`.
+    if !is_maven_path(&path) || crate::validation::validate_storage_key(&key).is_err() {
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
 
@@ -468,7 +531,12 @@ async fn download(
     }
 
     // Read the cached artifact eagerly — kept for the freshness check and the stale-on-error fallback.
-    let cached = state.storage.get(&key).await.ok();
+    let (cached, read_failure) = crate::registry::cached_read(state.storage.get(&key).await);
+    // A stored copy whose bytes fail their pin is not a cache miss: it is answered fail-closed, no
+    // upstream is asked and the copy is not replaced by upstream bytes (GHSA-x5jx-6r5j-hjj9).
+    if let Some(e @ crate::storage::StorageError::IntegrityViolation) = &read_failure {
+        return crate::registry::local_copy_unreadable("maven", &key, e);
+    }
 
     // maven-metadata.xml and SNAPSHOT artifacts are MUTABLE (rewritten as versions deploy); a
     // proxied mutable path must be revalidated against upstream unless within a positive
@@ -566,6 +634,9 @@ async fn download(
                 state.metrics.record_cache_hit("maven");
                 return with_content_type(&path, data.clone()).into_response();
             }
+            if let Some(e) = &read_failure {
+                return crate::registry::local_copy_unreadable("maven", &key, e);
+            }
             return crate::curation::check_namespace_isolation(
                 &state.curation().curation_engine,
                 crate::curation::RegistryType::Maven,
@@ -582,6 +653,9 @@ async fn download(
             state.metrics.record_download("maven");
             state.metrics.record_cache_hit("maven");
             return with_content_type(&path, data.clone()).into_response();
+        }
+        if let Some(e) = &read_failure {
+            return crate::registry::local_copy_unreadable("maven", &key, e);
         }
         if let Some((ref maven_name, _)) = curation_coords {
             return crate::curation::check_namespace_isolation(
@@ -616,13 +690,18 @@ async fn download(
             .unwrap_or(&path);
         let url = format!("{}/{}", proxy.url().trim_end_matches('/'), upstream_path);
 
-        match proxy_fetch(
+        match proxy_fetch_on_429(
             &state.http_client,
             &url,
             Duration::from_secs(state.config.maven.proxy_timeout),
             proxy.auth().map(UpstreamAuth::Basic),
             &state.circuit_breaker,
-            RegistryType::Maven,
+            BreakerScope::upstream(RegistryType::Maven, proxy.url()),
+            if state.config.maven.upstream_429_retryable {
+                On429::RateLimited
+            } else {
+                On429::NotFound
+            },
         )
         .await
         {
@@ -706,7 +785,7 @@ async fn download(
                 }
                 return with_content_type(&path, response_data).into_response();
             }
-            Err(ProxyError::CircuitOpen(reg)) => return circuit_open_response(&reg),
+            // An open breaker skips this upstream for the next, as a failure does (#1198).
             Err(e) => {
                 tracing::debug!(error = ?e, upstream = %proxy.url(), path = %path, "Maven proxy fetch failed, trying next");
                 miss.record(&e);
@@ -783,7 +862,12 @@ async fn upload(
     user: Option<Extension<crate::auth::AuthenticatedUser>>,
     body: Bytes,
 ) -> Response {
-    if !path.is_ascii() || path.contains("..") || path.contains('\0') || path.starts_with('/') {
+    if !path.is_ascii()
+        || path.contains("..")
+        || path.contains('\0')
+        || path.starts_with('/')
+        || !is_maven_path(&path)
+    {
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
     // An empty segment (`com//x`, `x.jar/`) would name another artifact's file: refuse it
@@ -821,6 +905,15 @@ async fn upload(
 
     match classify_path(&path) {
         MavenPathKind::VersionFile(coords) if is_checksum_file(&coords.filename) => {
+            // A checksum is a file of its version: it is stored under the artifact's lock, as
+            // the file it names is, so it never lands between the deletions of a version
+            // retention is removing (#1298).
+            let lock = state.publish_lock(&artifact_metadata_lock_key(
+                &coords.group_path,
+                &coords.artifact_id,
+            ));
+            let _guard = lock.lock().await;
+
             // Client uploading a checksum — verify against our computed value
             if state.config.maven.checksum_verify {
                 if let Ok(computed) = state.storage.get(&key).await {
@@ -838,7 +931,10 @@ async fn upload(
                 }
             }
             match state.storage.put(&key, &body).await {
-                Ok(()) => StatusCode::CREATED.into_response(),
+                Ok(()) => {
+                    state.repo_index.invalidate("maven");
+                    StatusCode::CREATED.into_response()
+                }
                 Err(e) => {
                     tracing::error!(error = %e, key = %key, "Failed to store Maven checksum");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -853,10 +949,8 @@ async fn upload(
             // Lock on metadata key to serialize all uploads for the same artifact.
             // This prevents TOCTOU races on both immutability checks and
             // maven-metadata.xml generation (read-list-generate-write cycle).
-            let metadata_lock_key = format!(
-                "maven/{}/{}/maven-metadata.xml",
-                coords.group_path, coords.artifact_id
-            );
+            let metadata_lock_key =
+                artifact_metadata_lock_key(&coords.group_path, &coords.artifact_id);
             let lock = state.publish_lock(&metadata_lock_key);
             let _guard = lock.lock().await;
 
@@ -902,7 +996,22 @@ async fn upload(
             StatusCode::CREATED.into_response()
         }
 
-        MavenPathKind::ArtifactMeta { filename, .. } => {
+        MavenPathKind::ArtifactMeta {
+            filename,
+            group_path,
+            artifact_id,
+        } => {
+            // A version-level document (`g/a/1.0-SNAPSHOT/maven-metadata.xml`) is deployed under
+            // the lock of its artifact's document: retention reconciles it under that same lock
+            // (#1281), so a deploy and the removal of a retired version's document never interleave.
+            let owner_lock =
+                version_document_owner(&group_path, &artifact_id).map(|(group, artifact)| {
+                    state.publish_lock(&artifact_metadata_lock_key(group, artifact))
+                });
+            let _owner_guard = match &owner_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
             let server_managed = if filename == "maven-metadata.xml" {
                 classify_metadata_level(&body) == Some(MavenMetadataLevel::Artifact)
             } else if let Some(metadata_key) = metadata_document_key(&key) {
@@ -932,6 +1041,7 @@ async fn upload(
             match state.storage.put(&key, &body).await {
                 Ok(()) => {
                     state.metrics.record_upload("maven");
+                    state.repo_index.invalidate("maven");
                     StatusCode::CREATED.into_response()
                 }
                 Err(e) => {
@@ -1068,23 +1178,25 @@ async fn stored_artifact_versions(
     group_path: &str,
     artifact_id: &str,
 ) -> Result<BTreeSet<String>, StorageError> {
+    stored_versions(&state.storage, group_path, artifact_id).await
+}
+
+/// The versions of an artifact that hold at least one file of their own (see
+/// [`MavenVersionFile`]): a key of another artifact nested under a version directory, or a
+/// `maven-metadata*` document left there, does not make that version stored (#1291).
+async fn stored_versions(
+    storage: &crate::storage::Storage,
+    group_path: &str,
+    artifact_id: &str,
+) -> Result<BTreeSet<String>, StorageError> {
     let prefix = format!("maven/{}/{}/", group_path, artifact_id);
-    let keys = state.storage.list(&prefix).await?;
-    let mut versions = BTreeSet::new();
-
-    for key in &keys {
-        let relative = match key.strip_prefix(&prefix) {
-            Some(relative) => relative,
-            None => continue,
-        };
-        if let Some(version) = relative.split('/').next() {
-            if !version.is_empty() && !version.starts_with("maven-metadata") {
-                versions.insert(version.to_string());
-            }
-        }
-    }
-
-    Ok(versions)
+    let keys = storage.list(&prefix).await?;
+    Ok(keys
+        .iter()
+        .filter_map(|key| MavenVersionFile::parse(key))
+        .filter(|file| file.of_artifact(group_path, artifact_id))
+        .map(|file| file.version.to_string())
+        .collect())
 }
 
 fn merge_artifact_metadata(
@@ -1172,6 +1284,20 @@ async fn merge_and_cache_proxy_metadata(
     // upload path locks the artifact's `maven-metadata.xml` key; locking the document key here
     // — identical for artifact-level metadata — keeps `publish_lock serializes all writes to the
     // same artifact path` intact on the proxy path too (#886). Held across the writes below.
+    //
+    // A SNAPSHOT version's document (`g/a/1.0-SNAPSHOT/maven-metadata.xml`) is also written
+    // under the lock of its artifact's document, the lock its deploy takes and retention's
+    // removal of a retired version's document holds (#1281): the document and its checksums
+    // are written whole or removed whole, never a checksum left without its document (#1291).
+    // The path may be the artifact-level document of `g.a:1.0-SNAPSHOT` too, so the document's
+    // own lock is held as well. The artifact's lock is taken first: every holder of two of these
+    // locks takes the shorter path first, so no two wait on each other.
+    let owner_lock = version_document_owner(group_path, artifact_id)
+        .map(|(group, artifact)| state.publish_lock(&artifact_metadata_lock_key(group, artifact)));
+    let _owner_guard = match &owner_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     let lock = state.publish_lock(&key);
     let _guard = lock.lock().await;
 
@@ -1205,10 +1331,186 @@ async fn merge_and_cache_proxy_metadata(
             tracing::warn!(key = %key, error = %error, "maven: failed to cache metadata");
         } else {
             compute_and_store_checksums(&state.storage, &key, &data).await;
+            state.repo_index.invalidate("maven");
         }
     }
 
     data
+}
+
+/// The key of an artifact's `maven-metadata.xml`: the lock every write of the artifact takes
+/// (its file deploys, its document's deploy, retention's reconciliation of it).
+pub(crate) fn artifact_metadata_lock_key(group_path: &str, artifact_id: &str) -> String {
+    format!("maven/{group_path}/{artifact_id}/maven-metadata.xml")
+}
+
+/// The artifact a version-level `maven-metadata.xml` belongs to: a path `g/a/1.0-SNAPSHOT/`
+/// reads as artifact `g/a` (the `ArtifactMeta` of a version has `artifact_id` = its version).
+/// Only a SNAPSHOT has a version-level document, so any other path has no owner.
+fn version_document_owner<'a>(
+    group_path: &'a str,
+    artifact_id: &str,
+) -> Option<(&'a str, &'a str)> {
+    if is_snapshot(artifact_id) {
+        group_path.rsplit_once('/')
+    } else {
+        None
+    }
+}
+
+/// The `<version>` a document declares as its own, read from the top level only: an artifact's
+/// document lists versions under `<versioning>`, and has no `<version>` of its own.
+fn top_level_version(data: &[u8]) -> Option<String> {
+    if classify_metadata_level(data) != Some(MavenMetadataLevel::Version) {
+        return None;
+    }
+    let mut reader = Reader::from_reader(data);
+    reader.config_mut().trim_text(true);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                if depth == 1 && element.local_name().as_ref() == b"version" {
+                    let text = reader.read_text(element.name()).ok()?.decode().ok()?;
+                    return quick_xml::escape::unescape(&text)
+                        .ok()
+                        .map(|v| v.into_owned());
+                }
+                depth += 1;
+            }
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Remove a retired SNAPSHOT's version-level `maven-metadata.xml` and its checksums (#1281).
+///
+/// The document is part of the version only when retention has taken the version's files and
+/// nothing deployed since keeps a file in the version directory, and when its own `<version>` is
+/// that version: a directory of an artifact-level document of another artifact (`g:a` and
+/// `g.a:1.0-SNAPSHOT` share one) keeps it. A file in a nested directory belongs to another
+/// coordinate and does not count. Nothing is removed for a non-SNAPSHOT version.
+///
+/// The caller holds the artifact's `publish_lock` (see [`artifact_metadata_lock_key`]), the lock
+/// a deploy of this document takes, so the directory check and the removal see no deploy between.
+pub(crate) async fn reconcile_version_metadata_after_retention(
+    storage: &crate::storage::Storage,
+    group_path: &str,
+    artifact_id: &str,
+    version: &str,
+) -> Result<(), MetadataReconcileError> {
+    if !is_snapshot(version) {
+        return Ok(());
+    }
+    let dir = format!("maven/{group_path}/{artifact_id}/{version}/");
+    let keys = storage.list(&dir).await?;
+    let direct: Vec<&String> = keys
+        .iter()
+        .filter(|key| {
+            key.strip_prefix(&dir)
+                .is_some_and(|rest| !rest.contains('/'))
+        })
+        .collect();
+    let own_file = |key: &&String| {
+        MavenVersionFile::parse(key).is_some_and(|file| {
+            file.of_artifact(group_path, artifact_id) && file.version == version
+        })
+    };
+    if direct.iter().any(own_file) {
+        return Ok(());
+    }
+    let document_key = format!("{dir}maven-metadata.xml");
+    let current = match storage.get(&document_key).await {
+        Ok(data) => data,
+        Err(StorageError::NotFound) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if top_level_version(&current).as_deref() != Some(version) {
+        return Ok(());
+    }
+    for key in direct {
+        match storage.delete(key).await {
+            Ok(()) | Err(StorageError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Why retention could not bring an artifact's `maven-metadata.xml` back in line with storage.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MetadataReconcileError {
+    #[error("storage: {0}")]
+    Storage(#[from] StorageError),
+    #[error("the stored document is not artifact-level maven-metadata.xml")]
+    NotArtifactMetadata,
+}
+
+/// Remove from an artifact's stored `maven-metadata.xml` the `retired` versions retention
+/// deleted (#1281). Every other version stays, including those a hosted+proxy read merged in
+/// from an upstream (#885): rebuilding the document from storage alone would drop them.
+///
+/// A retired version that holds a key again (deployed between the deletion and this call)
+/// stays listed. A `<latest>` or `<release>` that named a removed version is re-pointed at the
+/// highest version left (`<release>`: the highest that is not a SNAPSHOT). A document left
+/// with no version is deleted together with its checksums. Nothing is written when no listed
+/// version was removed.
+///
+/// The caller holds the `publish_lock` of the document key, the lock uploads and proxy merges
+/// of this artifact take.
+pub(crate) async fn reconcile_metadata_after_retention(
+    storage: &crate::storage::Storage,
+    group_path: &str,
+    artifact_id: &str,
+    retired: &BTreeSet<String>,
+) -> Result<(), MetadataReconcileError> {
+    let key = format!("maven/{group_path}/{artifact_id}/maven-metadata.xml");
+    let current = match storage.get(&key).await {
+        Ok(data) => data,
+        Err(StorageError::NotFound) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut metadata =
+        parse_artifact_metadata(&current).ok_or(MetadataReconcileError::NotArtifactMetadata)?;
+    let stored = stored_versions(storage, group_path, artifact_id).await?;
+    let removed = |version: &String| retired.contains(version) && !stored.contains(version);
+    if !metadata.versions.iter().any(removed) {
+        return Ok(());
+    }
+    metadata.versions.retain(|version| !removed(version));
+
+    if metadata.versions.is_empty() {
+        for suffix in ["", ".md5", ".sha1", ".sha256", ".sha512"] {
+            match storage.delete(&format!("{key}{suffix}")).await {
+                Ok(()) | Err(StorageError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok(());
+    }
+
+    let mut sorted = metadata.versions.clone();
+    sort_maven_versions(&mut sorted);
+    if metadata.latest.as_ref().is_none_or(removed) {
+        metadata.latest = sorted.last().cloned();
+    }
+    if metadata.release.as_ref().is_none_or(removed) {
+        metadata.release = sorted.iter().rev().find(|v| !is_snapshot(v)).cloned();
+    }
+    let last_updated = crate::datetime::UtcTime::now().maven_last_updated();
+    let xml = generate_metadata_xml_with_versioning(
+        &group_path.replace('/', "."),
+        artifact_id,
+        &metadata.versions,
+        metadata.latest.as_deref().unwrap_or(""),
+        metadata.release.as_deref().unwrap_or(""),
+        Some(&last_updated),
+    );
+    storage.put(&key, xml.as_bytes()).await?;
+    compute_and_store_checksums(storage, &key, xml.as_bytes()).await;
+    Ok(())
 }
 
 async fn update_artifact_metadata(state: &AppState, group_path: &str, artifact_id: &str) {
@@ -1228,7 +1530,7 @@ async fn update_artifact_metadata(state: &AppState, group_path: &str, artifact_i
     let metadata_key = format!("{}maven-metadata.xml", prefix);
     let current = state.storage.get(&metadata_key).await.ok();
     let group_id_dotted = group_path.replace('/', ".");
-    let last_updated = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    let last_updated = crate::datetime::UtcTime::now().maven_last_updated();
     let xml = merge_artifact_metadata(
         &group_id_dotted,
         artifact_id,
@@ -1322,7 +1624,7 @@ fn generate_metadata_xml_with_versioning(
     let last_updated = match last_updated {
         Some(last_updated) => last_updated,
         None => {
-            generated_last_updated = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+            generated_last_updated = crate::datetime::UtcTime::now().maven_last_updated();
             &generated_last_updated
         }
     };
@@ -1639,7 +1941,17 @@ mod tests {
         assert!(xml.contains("<release>1.0.0</release>"));
         assert!(xml.contains("<version>0.9.0</version>"));
         assert!(xml.contains("<version>1.0.0</version>"));
-        assert!(xml.contains("<lastUpdated>"));
+        // `yyyyMMddHHmmss`, as NORA always wrote it (#1282).
+        let last_updated = xml
+            .split("<lastUpdated>")
+            .nth(1)
+            .and_then(|rest| rest.split("</lastUpdated>").next())
+            .unwrap();
+        assert_eq!(last_updated.len(), 14, "{last_updated}");
+        assert!(
+            last_updated.bytes().all(|b| b.is_ascii_digit()),
+            "{last_updated}"
+        );
     }
 
     #[test]
@@ -1686,6 +1998,87 @@ mod tests {
                 .unwrap();
         assert!(merged.contains("<latest>2.0.0</latest>"));
         assert!(merged.contains("<release>2.0.0</release>"));
+    }
+
+    /// Retention reconciles the document under the artifact's publish lock, after the
+    /// deletions. A retired version deployed again in between holds keys and stays listed;
+    /// a version the document does not list changes nothing, not even `lastUpdated`.
+    #[tokio::test]
+    async fn test_reconcile_after_retention_keeps_a_version_stored_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = crate::storage::Storage::new_local(dir.path().to_str().unwrap());
+        let doc = generate_metadata_xml_with_versioning(
+            "com.example",
+            "lib",
+            &["1.0.0".to_string(), "2.0.0".to_string()],
+            "2.0.0",
+            "2.0.0",
+            Some("20260101000000"),
+        );
+        let key = "maven/com/example/lib/maven-metadata.xml";
+        storage.put(key, doc.as_bytes()).await.unwrap();
+        for v in ["1.0.0", "2.0.0"] {
+            storage
+                .put(&format!("maven/com/example/lib/{v}/lib-{v}.jar"), b"jar")
+                .await
+                .unwrap();
+        }
+        for retired in ["2.0.0", "3.0.0"] {
+            reconcile_metadata_after_retention(
+                &storage,
+                "com/example",
+                "lib",
+                &BTreeSet::from([retired.to_string()]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(storage.get(key).await.unwrap().as_ref(), doc.as_bytes());
+        }
+    }
+
+    /// The document retention rewrites carries `lastUpdated` as NORA always wrote it,
+    /// `yyyyMMddHHmmss` at the time of the rewrite (#1282).
+    #[tokio::test]
+    async fn test_reconcile_after_retention_dates_the_document_as_before() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = crate::storage::Storage::new_local(dir.path().to_str().unwrap());
+        let doc = generate_metadata_xml_with_versioning(
+            "com.example",
+            "lib",
+            &["1.0.0".to_string(), "2.0.0".to_string()],
+            "2.0.0",
+            "2.0.0",
+            Some("20260101000000"),
+        );
+        let key = "maven/com/example/lib/maven-metadata.xml";
+        storage.put(key, doc.as_bytes()).await.unwrap();
+        storage
+            .put("maven/com/example/lib/1.0.0/lib-1.0.0.jar", b"jar")
+            .await
+            .unwrap();
+        let before = crate::datetime::UtcTime::now().maven_last_updated();
+        reconcile_metadata_after_retention(
+            &storage,
+            "com/example",
+            "lib",
+            &BTreeSet::from(["2.0.0".to_string()]),
+        )
+        .await
+        .unwrap();
+        let after = crate::datetime::UtcTime::now().maven_last_updated();
+        let xml = String::from_utf8(storage.get(key).await.unwrap().to_vec()).unwrap();
+        assert!(!xml.contains("<version>2.0.0</version>"), "{xml}");
+        let last_updated = xml
+            .split("<lastUpdated>")
+            .nth(1)
+            .and_then(|rest| rest.split("</lastUpdated>").next())
+            .unwrap();
+        assert_eq!(last_updated.len(), 14, "{xml}");
+        assert!(last_updated.bytes().all(|b| b.is_ascii_digit()), "{xml}");
+        assert!(
+            before.as_str() <= last_updated && last_updated <= after.as_str(),
+            "{before} <= {last_updated} <= {after}"
+        );
     }
 
     #[test]
@@ -1834,6 +2227,45 @@ mod integration_tests {
         assert_eq!(get.status(), StatusCode::OK);
         let body = body_bytes(get).await;
         assert_eq!(&body[..], jar_data);
+    }
+
+    /// A deploy rewrites the artifact's `maven-metadata.xml` with `lastUpdated` as NORA always
+    /// wrote it, `yyyyMMddHHmmss` at the time of the deploy; the second deploy merges into the
+    /// stored document (#1282).
+    #[tokio::test]
+    async fn test_maven_deploy_dates_the_metadata_as_before() {
+        let ctx = create_test_context();
+        for v in ["1.0", "2.0"] {
+            let before = crate::datetime::UtcTime::now().maven_last_updated();
+            let put = send(
+                &ctx.app,
+                Method::PUT,
+                &format!("/maven2/com/example/dated/{v}/dated-{v}.jar"),
+                Body::from("jar"),
+            )
+            .await;
+            assert_eq!(put.status(), StatusCode::CREATED);
+            let after = crate::datetime::UtcTime::now().maven_last_updated();
+            let xml = ctx
+                .state
+                .storage
+                .get("maven/com/example/dated/maven-metadata.xml")
+                .await
+                .unwrap();
+            let xml = String::from_utf8(xml.to_vec()).unwrap();
+            assert!(xml.contains(&format!("<version>{v}</version>")), "{xml}");
+            let last_updated = xml
+                .split("<lastUpdated>")
+                .nth(1)
+                .and_then(|rest| rest.split("</lastUpdated>").next())
+                .unwrap();
+            assert_eq!(last_updated.len(), 14, "{xml}");
+            assert!(last_updated.bytes().all(|b| b.is_ascii_digit()), "{xml}");
+            assert!(
+                before.as_str() <= last_updated && last_updated <= after.as_str(),
+                "{v}: {before} <= {last_updated} <= {after}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2096,6 +2528,50 @@ mod integration_tests {
         assert!(xml.contains("<version>2.0.0</version>"));
         assert!(xml.contains("<latest>2.0.0</latest>"));
         assert!(xml.contains("<release>2.0.0</release>"));
+    }
+
+    /// An artifact whose id starts with `maven-metadata` is an artifact like any other: its jar
+    /// is a file of its version, so the generated document lists that version. Only the
+    /// metadata documents themselves (`maven-metadata.xml` and its checksums) are no version's
+    /// file (#1291).
+    async fn artifact_named_like_metadata_is_listed(ctx: crate::test_helpers::TestContext) {
+        for v in ["1.0", "2.0"] {
+            let r = send(
+                &ctx.app,
+                Method::PUT,
+                &format!(
+                    "/maven2/com/example/maven-metadata-tools/{v}/maven-metadata-tools-{v}.jar"
+                ),
+                Body::from(format!("jar {v}")),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::CREATED, "upload {v}");
+        }
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/maven-metadata-tools/maven-metadata.xml",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let xml = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(xml.contains("<version>1.0</version>"), "{xml}");
+        assert!(xml.contains("<version>2.0</version>"), "{xml}");
+        assert!(xml.contains("<latest>2.0</latest>"), "{xml}");
+    }
+
+    #[tokio::test]
+    async fn test_maven_artifact_named_like_metadata_is_listed_local() {
+        artifact_named_like_metadata_is_listed(create_test_context()).await;
+    }
+
+    #[tokio::test]
+    async fn test_maven_artifact_named_like_metadata_is_listed_object_store() {
+        artifact_named_like_metadata_is_listed(crate::test_helpers::create_test_context_in_memory(
+            |_| {},
+        ))
+        .await;
     }
 
     #[tokio::test]
@@ -2785,8 +3261,11 @@ mod index_cost_tests {
 
 #[cfg(test)]
 mod upstream_failure_cases {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::circuit_breaker::upstream_key;
     use crate::config::MavenProxyEntry;
-    use crate::test_helpers::{create_test_context_with_config, send};
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
     use axum::http::{Method, StatusCode};
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2812,6 +3291,245 @@ mod upstream_failure_cases {
         }
     }
 
+    /// #1325: an upstream `429` on a cold miss is a rate limit, not a missing artifact. The client
+    /// gets `429` with `Retry-After` (Maven retries it; a `404` it records in `*.lastUpdated`), the
+    /// body names no upstream, and the upstream is not asked again inside its window, by a repeat
+    /// or by the second attempt of a request already waiting on a 5xx. Another upstream's `404`
+    /// does not hide it; a held copy is still served; the window holds with the breaker off; the
+    /// switch off answers `404` as before.
+    #[tokio::test]
+    async fn an_upstream_429_on_a_cold_miss_is_not_a_missing_artifact() {
+        use wiremock::matchers::path as at;
+        let jar = "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar";
+        let upstream_jar = "/com/example/lib/1.0.0/lib-1.0.0.jar";
+        // 17, not the 30 NORA uses when the header is missing: a lost header must show.
+        let limited = || {
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "17")
+                .set_body_string("You have been rate limited by mirror.internal.example")
+        };
+        let mut wrong = Vec::new();
+
+        // (row, a second upstream answering 404, breaker on, switch on, expected status)
+        for (row, second_404, breaker, on, want) in [
+            ("alone", false, true, true, StatusCode::TOO_MANY_REQUESTS),
+            (
+                "then a 404",
+                true,
+                true,
+                true,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                "breaker off",
+                false,
+                false,
+                true,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            ("switch off", false, true, false, StatusCode::NOT_FOUND),
+        ] {
+            let first = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(limited())
+                .mount(&first)
+                .await;
+            let second = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&second)
+                .await;
+            let mut proxies = vec![MavenProxyEntry::Simple(first.uri())];
+            if second_404 {
+                proxies.push(MavenProxyEntry::Simple(second.uri()));
+            }
+            let ctx = create_test_context_with_config(move |c| {
+                c.circuit_breaker.enabled = breaker;
+                c.maven.upstream_429_retryable = on;
+                c.maven.proxies = proxies;
+            });
+            for attempt in ["first", "repeat"] {
+                let resp = send(&ctx.app, Method::GET, jar, "").await;
+                let got = resp.status();
+                let retry_after = resp
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+                if got != want {
+                    wrong.push(format!("{row} ({attempt}): {got}, want {want}"));
+                }
+                if want == StatusCode::TOO_MANY_REQUESTS {
+                    match retry_after {
+                        Some(secs) if (1..=17).contains(&secs) => {
+                            if body != crate::registry::rate_limited_body(secs) {
+                                wrong.push(format!("{row} ({attempt}): body {body:?}"));
+                            }
+                        }
+                        other => wrong.push(format!("{row} ({attempt}): Retry-After {other:?}")),
+                    }
+                }
+            }
+            let sent = first.received_requests().await.map_or(0, |r| r.len());
+            if on && sent != 1 {
+                wrong.push(format!(
+                    "{row}: the limited upstream was asked {sent} times, want 1"
+                ));
+            }
+        }
+
+        // #1339: the Retry-After is what is left of the window when NORA answers: a second
+        // upstream that takes 2 s to say 404 leaves 15 of the first one's 17.
+        let first = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(limited())
+            .mount(&first)
+            .await;
+        let slow = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404).set_delay(std::time::Duration::from_secs(2)))
+            .mount(&slow)
+            .await;
+        let proxies = vec![
+            MavenProxyEntry::Simple(first.uri()),
+            MavenProxyEntry::Simple(slow.uri()),
+        ];
+        let ctx = create_test_context_with_config(move |c| c.maven.proxies = proxies);
+        let resp = send(&ctx.app, Method::GET, jar, "").await;
+        let secs = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        // At most 15: a slow runner leaves less, never the 17 the upstream said.
+        if resp.status() != StatusCode::TOO_MANY_REQUESTS || !matches!(secs, Some(1..=15)) {
+            wrong.push(format!(
+                "after a slow second upstream: {} Retry-After {secs:?}, want 429 with 15",
+                resp.status()
+            ));
+        }
+
+        // A request waiting to retry a 5xx does not send its second attempt into a window that
+        // another request opened meanwhile.
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(at(upstream_jar))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&up)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(limited())
+            .mount(&up)
+            .await;
+        let url = up.uri();
+        let ctx = create_test_context_with_config(move |c| {
+            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+        });
+        let app = ctx.app.clone();
+        let waiting = tokio::spawn(async move { send(&app, Method::GET, jar, "").await.status() });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let other = "/maven2/com/example/other/1.0.0/other-1.0.0.pom";
+        let resp = send(&ctx.app, Method::GET, other, "").await;
+        if resp.status() != StatusCode::TOO_MANY_REQUESTS {
+            wrong.push(format!("the other request: {}", resp.status()));
+        }
+        let got = waiting.await.unwrap();
+        if got != StatusCode::TOO_MANY_REQUESTS {
+            wrong.push(format!("the waiting request: {got}, want 429"));
+        }
+        let jar_sent = up
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == upstream_jar)
+            .count();
+        if jar_sent != 1 {
+            wrong.push(format!(
+                "the waiting request sent {jar_sent} attempts, want 1"
+            ));
+        }
+
+        // A held copy (metadata past its TTL) is served stale over a 429.
+        let up = MockServer::start().await;
+        let meta = "/maven2/com/example/lib/maven-metadata.xml";
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<metadata><groupId>com.example</groupId><artifactId>lib</artifactId><versioning><versions><version>1.0.0</version></versions></versioning></metadata>",
+            ))
+            .up_to_n_times(1)
+            .mount(&up)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(limited())
+            .mount(&up)
+            .await;
+        let url = up.uri();
+        let ctx = create_test_context_with_config(move |c| {
+            c.maven.metadata_ttl = 0;
+            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+        });
+        let warm = send(&ctx.app, Method::GET, meta, "").await;
+        if warm.status() != StatusCode::OK {
+            wrong.push(format!("warm metadata: {}", warm.status()));
+        }
+        let mut resp = StatusCode::NOT_FOUND;
+        let mut stale = false;
+        for _ in 0..50 {
+            let r = send(&ctx.app, Method::GET, meta, "").await;
+            resp = r.status();
+            stale = r.headers().get("x-nora-stale").is_some();
+            if resp == StatusCode::OK && stale {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if resp != StatusCode::OK || !stale {
+            wrong.push(format!("held copy: {resp}, stale={stale}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Every spelling of an upstream with userinfo that the client sends: once its breaker
+    /// opens, neither the 503 body nor `/metrics` (anonymous by default) names the userinfo,
+    /// and both name the upstream the client was sending to.
+    #[tokio::test]
+    async fn an_open_upstream_never_shows_its_userinfo() {
+        use crate::url_userinfo::check::holds_no_secret;
+        for (form, secrets) in crate::url_userinfo::FORMS {
+            // Refused at once: nothing listens on port 9 of the loopback.
+            let url = form
+                .replace("mirror.example:8443", "127.0.0.1:9")
+                .replace("mirror.example", "127.0.0.1:9")
+                .replace("[2001:db8::1]:8443", "127.0.0.1:9")
+                .replace("127.0.0.1:1/", "127.0.0.1:9/");
+            let configured = url.clone();
+            let ctx = create_test_context_with_config(move |c| {
+                c.circuit_breaker.enabled = true;
+                c.circuit_breaker.failure_threshold = 1;
+                c.circuit_breaker.reset_timeout = 3600;
+                c.maven.proxies = vec![MavenProxyEntry::Simple(configured)];
+            });
+            let path = "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar";
+            send(&ctx.app, Method::GET, path, "").await; // trips the breaker
+            let resp = send(&ctx.app, Method::GET, path, "").await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{form}");
+            let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+            holds_no_secret(&body, form, secrets);
+            // The body names no upstream at all (#1335): neither its credentials nor its host.
+            assert_eq!(body, crate::registry::CIRCUIT_OPEN_BODY, "{form}");
+
+            let metrics = send(&ctx.app, Method::GET, "/metrics", "").await;
+            let metrics = String::from_utf8(body_bytes(metrics).await.to_vec()).unwrap();
+            assert!(
+                metrics.contains("registry=\"maven:"),
+                "{form}: a series per upstream"
+            );
+            holds_no_secret(&metrics, form, secrets);
+        }
+    }
+
     /// an open breaker on a maven upstream is still 503, not 502.
     #[tokio::test]
     async fn open_breaker_is_still_503() {
@@ -2825,6 +3543,110 @@ mod upstream_failure_cases {
         send(&ctx.app, Method::GET, path, "").await; // trips the breaker
         let resp = send(&ctx.app, Method::GET, path, "").await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// #1198: an upstream whose breaker is open is skipped, not asked, and the next one serves.
+    #[tokio::test]
+    async fn an_open_upstream_is_skipped_for_the_next() {
+        let (skipped, serving) = (MockServer::start().await, MockServer::start().await);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("from-skipped"))
+            .expect(0)
+            .mount(&skipped)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("from-next"))
+            .mount(&serving)
+            .await;
+        let urls = vec![skipped.uri(), serving.uri()];
+        let ctx = create_test_context_with_config(move |c| {
+            c.circuit_breaker.enabled = true;
+            c.circuit_breaker.reset_timeout = 3600;
+            c.maven.proxies = urls.into_iter().map(MavenProxyEntry::Simple).collect();
+        });
+        ctx.state
+            .circuit_breaker
+            .open_for_test(&upstream_key("maven", &skipped.uri()));
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"from-next");
+    }
+
+    /// #1198: each Maven upstream reports to a breaker of its own. A dead first upstream opens
+    /// only its own; the next one keeps serving, on the request that opened it and after.
+    #[tokio::test]
+    async fn a_dead_upstream_opens_only_its_own_breaker() {
+        let serving = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("from-next"))
+            .mount(&serving)
+            .await;
+        let dead = "http://127.0.0.1:9".to_string();
+        let urls = vec![dead.clone(), serving.uri()];
+        let ctx = create_test_context_with_config(move |c| {
+            c.circuit_breaker.enabled = true;
+            c.circuit_breaker.failure_threshold = 1;
+            c.circuit_breaker.reset_timeout = 3600;
+            c.maven.proxies = urls.into_iter().map(MavenProxyEntry::Simple).collect();
+        });
+        for version in ["1.0.0", "1.0.1", "1.0.2"] {
+            let path = format!("/maven2/com/example/lib/{version}/lib-{version}.jar");
+            let resp = send(&ctx.app, Method::GET, &path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
+        let mut keys = vec![
+            upstream_key("maven", &dead),
+            upstream_key("maven", &serving.uri()),
+        ];
+        keys.sort();
+        assert_eq!(ctx.state.circuit_breaker.keys(), keys);
+        let cb = &ctx.state.circuit_breaker;
+        assert!(cb.check(&upstream_key("maven", &dead)).is_err());
+        assert!(cb.check(&upstream_key("maven", &serving.uri())).is_ok());
+    }
+
+    /// #1198: a copy whose revalidation found every upstream skipped is served stale, as when
+    /// every upstream failed.
+    #[tokio::test]
+    async fn an_open_upstream_leaves_the_stale_copy_served() {
+        let skipped = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("from-skipped"))
+            .expect(0)
+            .mount(&skipped)
+            .await;
+        let url = skipped.uri();
+        let ctx = create_test_context_with_config(move |c| {
+            c.circuit_breaker.enabled = true;
+            c.circuit_breaker.reset_timeout = 3600;
+            c.maven.metadata_ttl = 0;
+            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+        });
+        let path = "/maven2/com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar";
+        ctx.state
+            .storage
+            .put(
+                &super::storage_key("com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar"),
+                b"cached-copy",
+            )
+            .await
+            .unwrap();
+        ctx.state
+            .circuit_breaker
+            .open_for_test(&upstream_key("maven", &skipped.uri()));
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-nora-stale").map(|v| v.as_bytes()),
+            Some(b"true".as_slice())
+        );
+        assert_eq!(body_bytes(resp).await.as_ref(), b"cached-copy");
     }
 }
 
@@ -3145,5 +3967,176 @@ mod maven_version_metadata_identity {
                 resp.status()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod url_fold {
+    //! A name or version holding a byte the upstream URL drops or cuts at (`%09`, `%0A`, `%0D`,
+    //! `%3F`, `%23`) is refused by this handler with a 400 before curation, storage or the upstream
+    //! sees it, and the upstream is never asked. Legitimate names of the format still reach it.
+    use crate::test_helpers::{assert_refused, assert_served_upstream, SMUGGLED};
+
+    fn maven_proxy(cfg: &mut crate::config::Config, up: &str) {
+        cfg.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(up.to_string())];
+    }
+
+    #[tokio::test]
+    async fn coordinate_with_a_smuggled_byte_is_refused() {
+        let mut uris = Vec::new();
+        for s in SMUGGLED {
+            uris.push(format!("/maven2/com/ev{s}il/x/1.0/x-1.0.jar"));
+            uris.push(format!("/maven2/com/evil/x{s}/1.0/x-1.0.jar"));
+        }
+        uris.push("/maven2/com/evil/x/1.0%091/x-1.0%091.jar".to_string());
+        assert_refused("maven", &uris, maven_proxy).await;
+    }
+
+    /// Maven's version rule bans `\\ / : " < > | ? *` and no other byte
+    /// (`DefaultModelValidator`), so `~` is a legitimate version byte, and the URL parser keeps it.
+    #[tokio::test]
+    async fn legitimate_tilde_version_reaches_upstream_and_deploys() {
+        assert_served_upstream(
+            "maven",
+            "/maven2/org/example/my-lib/1.0~rc1/my-lib-1.0~rc1.jar",
+            maven_proxy,
+        )
+        .await;
+        let ctx = crate::test_helpers::create_test_context();
+        let resp = crate::test_helpers::send_with_headers(
+            &ctx.app,
+            axum::http::Method::PUT,
+            "/maven2/org/example/my-lib/1.0~rc1/my-lib-1.0~rc1.jar",
+            vec![("content-type", "application/octet-stream")],
+            b"x".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::CREATED,
+            "tilde deploy refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn legitimate_coordinate_still_reaches_upstream() {
+        assert_served_upstream(
+            "maven",
+            "/maven2/org/example/my-lib_2/1.0.0-SNAPSHOT/my-lib_2-1.0.0-SNAPSHOT.pom",
+            maven_proxy,
+        )
+        .await;
+    }
+
+    /// Every artifact path in the measured Maven layout corpus (`maven-resolver` 1.9.27,
+    /// `testdata/maven/layout.tsv`) is a path a client requests: none may be refused.
+    #[test]
+    fn every_corpus_layout_path_is_accepted() {
+        let corpus = include_str!("../../testdata/maven/layout.tsv");
+        let refused: Vec<&str> = corpus
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.is_empty())
+            .filter_map(|line| line.split('\t').nth(7))
+            .filter(|path| !super::is_maven_path(path))
+            .collect();
+        assert!(refused.is_empty(), "legitimate paths refused: {refused:?}");
+    }
+
+    /// A deploy (PUT) to a coordinate with a byte the upstream URL drops or cuts at is refused with a
+    /// 400 before anything is stored; the same deploy of a legitimate coordinate is stored (201).
+    #[tokio::test]
+    async fn deploy_with_a_smuggled_byte_is_refused_and_a_legitimate_one_stored() {
+        for s in SMUGGLED {
+            let ctx = crate::test_helpers::create_test_context();
+            let resp = crate::test_helpers::send_with_headers(
+                &ctx.app,
+                axum::http::Method::PUT,
+                &format!("/maven2/com/ev{s}il/x/1.0/x-1.0.jar"),
+                vec![("content-type", "application/octet-stream")],
+                b"x".to_vec(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "deploy ev{s}il"
+            );
+        }
+        let ctx = crate::test_helpers::create_test_context();
+        let resp = crate::test_helpers::send_with_headers(
+            &ctx.app,
+            axum::http::Method::PUT,
+            "/maven2/com/evil/x/1.0/x-1.0.jar",
+            vec![("content-type", "application/octet-stream")],
+            b"x".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::CREATED,
+            "legitimate deploy refused"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod stored_copy_fails_pin_tests {
+    //! A stored artifact whose bytes no longer match their pin is answered fail-closed: it is not a
+    //! cache miss, no upstream is asked, and the stored copy is not replaced by upstream bytes.
+    use crate::test_helpers::{create_test_context_with_config, send};
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PATH: &str = "com/corp/app/1.0/app-1.0.jar";
+
+    #[tokio::test]
+    async fn a_stored_artifact_that_fails_its_pin_is_not_replaced_by_the_upstream() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream".to_vec()))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(uri)];
+        });
+        let put = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/{PATH}"),
+            Body::from("operator"),
+        )
+        .await;
+        assert!(put.status().is_success(), "upload: {}", put.status());
+
+        let file =
+            std::path::Path::new(&ctx.state.config.storage.path).join(format!("maven/{PATH}"));
+        std::fs::write(&file, b"tampered").unwrap();
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/maven2/{PATH}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        ctx.state
+            .cache_writes
+            .finish(std::time::Duration::from_secs(5))
+            .await;
+        assert_eq!(
+            upstream.received_requests().await.unwrap_or_default().len(),
+            0,
+            "no upstream is asked for an artifact whose stored copy fails its pin"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"tampered",
+            "the stored copy is not replaced"
+        );
     }
 }

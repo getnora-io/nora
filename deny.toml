@@ -7,16 +7,35 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [
     # rsa crate Marvin Attack (timing sidechannel). No upstream fix.
     # jsonwebtoken uses rsa for JWK decoding; NORA only verifies signatures.
-    # Also transitive via pgp (rpgp): index signing is Ed25519-only, so no
-    # rsa private-key operation is ever performed there either.
+    # Also transitive via pgp (rpgp): index signing is Ed25519-only — an RSA
+    # key at signing.key_path is refused at load (signing.rs:signs_with_ed25519),
+    # so no rsa private-key operation is ever performed there either.
     "RUSTSEC-2023-0071",
-    # quick-xml <0.41 DoS (quadratic-attr + NsReader memory-exhaustion).
-    # Transitive via object_store (S3 XML parsing); no upstream fix yet
-    # (object_store 0.14 still pins quick-xml <0.41). Low exposure: XML comes
-    # from the configured S3 backend, not attacker input. Remove when
-    # object_store ships quick-xml >=0.41. Tracking: #799
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
+    # crypto-bigint <0.7.6 timing variability in operations meant to be
+    # constant-time. Transitive via pgp (k256/p256/p384/p521/cx448) and
+    # jsonwebtoken (p256/p384); both pin elliptic-curve 0.13 -> crypto-bigint
+    # 0.5, no compatible fix. Not applicable: index signing is Ed25519-only
+    # (ed25519-dalek) — ECDSA/Ed448 keys at signing.key_path are refused at
+    # load (signing.rs:signs_with_ed25519) — and JWTs are only verified, so
+    # crypto-bigint never runs on a secret. Remove when pgp and jsonwebtoken
+    # move to crypto-bigint >=0.7.6.
+    "RUSTSEC-2026-0387",
+    # chrono and humantime are marked unmaintained (informational, no
+    # vulnerability, no patched version). Both come in only through
+    # object_store: NORA's own dates are on the time crate since #1282
+    # (src/datetime.rs), and nora-registry does not depend on chrono itself
+    # (datetime_golden.rs: nora_does_not_depend_on_chrono_itself). Remove
+    # these when object_store no longer pulls them in.
+    # curve25519-dalek 4.1.3: scalar multiplication bug in the AVX-512 (IFMA) backend, fixed in
+    # 5.1.0. Transitive via ed25519-dalek 2 (pgp, jsonwebtoken), both pinned to curve25519-dalek 4,
+    # no compatible upgrade. Not applicable: that backend is compiled only with a nightly compiler
+    # (curve25519-dalek build.rs sets `nightly` for the nightly channel alone; BackendKind::Avx512
+    # is cfg(all(curve25519_dalek_backend = "simd", nightly))), and NORA and its release images
+    # build with the stable toolchain pinned in rust-toolchain.toml. Remove when pgp and
+    # jsonwebtoken move to ed25519-dalek 3 / curve25519-dalek 5.
+    "RUSTSEC-2026-0620",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0542",
 ]
 
 [licenses]

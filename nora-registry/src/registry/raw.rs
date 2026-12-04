@@ -132,17 +132,38 @@ async fn download(
                         .response_headers()
                         .map(|(name, value)| (name.clone(), value.to_string())),
                 );
-                if let Some(response) = crate::registry::range::range_response_of(
-                    &state.storage,
-                    &[&key],
-                    &headers,
-                    len,
-                    recorded.sha256.as_deref(),
-                    content_type,
-                    &extra,
-                )
-                .await
-                {
+                // A raw client checks no digest of its own, so a range of a pinned file is cut from
+                // bytes that passed the pin (GHSA-x5jx-6r5j-hjj9). A pinned file above the size limit is not
+                // read whole for a range: the range is ignored and the full response streams through
+                // the pin check below.
+                let ranged = match recorded.sha256.as_deref() {
+                    Some(pin) if len <= state.config.raw.max_file_size => {
+                        crate::registry::range::verified_range_response(
+                            &state.storage,
+                            "raw",
+                            &key,
+                            &headers,
+                            (len, pin),
+                            content_type,
+                            &extra,
+                        )
+                        .await
+                    }
+                    Some(_) => None,
+                    None => {
+                        crate::registry::range::range_response_of(
+                            &state.storage,
+                            &[&key],
+                            &headers,
+                            len,
+                            None,
+                            content_type,
+                            &extra,
+                        )
+                        .await
+                    }
+                };
+                if let Some(response) = ranged {
                     if response.status() == StatusCode::PARTIAL_CONTENT {
                         state.metrics.record_download("raw");
                     }
@@ -764,12 +785,9 @@ fn raw_upload_temp_dir(data_dir: &str) -> std::path::PathBuf {
 
 /// Format a Unix timestamp as an HTTP-date (RFC 7231 §7.1.1.1).
 fn format_http_date(timestamp: u64) -> String {
-    use chrono::{TimeZone, Utc};
-    let dt = Utc.timestamp_opt(timestamp as i64, 0).single();
-    match dt {
-        Some(dt) => dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
-        None => String::new(),
-    }
+    crate::datetime::UtcTime::from_unix(timestamp as i64, 0)
+        .map(crate::datetime::UtcTime::http_date)
+        .unwrap_or_default()
 }
 
 /// Headers that make a raw download safe to serve: the browser saves the file
@@ -820,6 +838,23 @@ fn guess_content_type(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Last-Modified` of a raw file, as NORA 1.4.5 wrote it (#1282); no header value for a
+    /// date past the calendar.
+    #[test]
+    fn last_modified_is_the_http_date_it_was() {
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(
+            format_http_date(1_700_000_000),
+            "Tue, 14 Nov 2023 22:13:20 GMT"
+        );
+        assert_eq!(
+            format_http_date(253_402_300_800),
+            "Sat, 01 Jan +10000 00:00:00 GMT"
+        );
+        assert_eq!(format_http_date(8_210_266_876_800), "");
+        assert_eq!(format_http_date(u64::MAX), "Wed, 31 Dec 1969 23:59:59 GMT");
+    }
 
     /// A streamed upload orphaned by a crash is reaped once idle past the bound; a
     /// file still being written is kept (#1055: a SIGKILL mid-PUT left them
@@ -949,6 +984,24 @@ mod integration_tests {
         send_with_headers,
     };
     use axum::http::{Method, StatusCode};
+
+    #[tokio::test]
+    async fn a_name_with_a_number_sign_or_question_mark_round_trips() {
+        let ctx = create_test_context();
+        for path in ["/raw/report%232026.txt", "/raw/why%3F.txt"] {
+            let put = send(&ctx.app, Method::PUT, path, "hello").await;
+            assert_eq!(put.status(), StatusCode::OK, "PUT {path}");
+            let get = send(&ctx.app, Method::GET, path, "").await;
+            assert_eq!(get.status(), StatusCode::OK, "GET {path}");
+            assert_eq!(&body_bytes(get).await[..], b"hello", "GET {path}");
+            let del = send(&ctx.app, Method::DELETE, path, "").await;
+            assert_eq!(del.status(), StatusCode::NO_CONTENT, "DELETE {path}");
+        }
+        // A control byte in a name stays refused: no client writes one, and a stored one is
+        // unreadable.
+        let put = send(&ctx.app, Method::PUT, "/raw/report%092026.txt", "hello").await;
+        assert_eq!(put.status(), StatusCode::BAD_REQUEST, "control byte stored");
+    }
 
     fn scoped(mode: crate::config::ScopeEnforcement) -> crate::auth::NamespaceAuthority {
         crate::auth::NamespaceAuthority::from_oidc_scope("ci", &["myorg/**".to_string()], mode)
@@ -1880,7 +1933,14 @@ mod integration_tests {
             async fn put(&self, k: &str, d: &[u8], s: &str, a: &Annotations) -> SResult<()> {
                 self.0.put(k, d, s, a).await
             }
+            // The ranged read of a pinned raw file is a whole, checked read (GHSA-x5jx-6r5j-hjj9): the
+            // replacement lands just before it as it lands before a `get_range`.
             async fn get(&self, k: &str) -> SResult<(Bytes, Recorded)> {
+                if self.1.swap(false, Ordering::SeqCst) {
+                    let next = self.2.lock().unwrap().clone();
+                    let sha = hex::encode(sha2::Sha256::digest(&next));
+                    self.0.put(k, &next, &sha, &Annotations::default()).await?;
+                }
                 self.0.get(k).await
             }
             async fn recorded(&self, k: &str) -> Recorded {
@@ -2655,6 +2715,105 @@ mod integration_tests {
             )
             .await;
             assert_eq!(copy.status(), StatusCode::CONFLICT, "{dst}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod ranged_read_checks_pin_tests {
+    //! A raw client (curl, wget) has no digest of its own to check: a ranged read of a stored file
+    //! whose bytes fail their pin sends no byte of it.
+    use crate::test_helpers::{body_bytes, create_test_context, send, send_with_headers};
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+
+    /// A full read that streams a file whose bytes fail their pin is counted as an integrity
+    /// failure, as a buffered read is: the operator sees it in the metric, not in the log only.
+    #[tokio::test]
+    async fn a_streamed_read_that_fails_its_pin_is_counted() {
+        let ctx = create_test_context();
+        let content = vec![b'a'; 300_000];
+        let put = send(
+            &ctx.app,
+            Method::PUT,
+            "/raw/team/counted.bin",
+            Body::from(content.clone()),
+        )
+        .await;
+        assert!(put.status().is_success());
+        let file =
+            std::path::Path::new(&ctx.state.config.storage.path).join("raw/team/counted.bin");
+        let mut damaged = content;
+        damaged[10] = b'X';
+        std::fs::write(&file, &damaged).unwrap();
+        let counter =
+            crate::metrics::STORAGE_OPERATIONS.with_label_values(&["get", "integrity_fail"]);
+        let before = counter.get();
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/raw/team/counted.bin",
+            Body::empty(),
+        )
+        .await;
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+        assert!(
+            counter.get() > before,
+            "the streamed pin mismatch is counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ranged_read_of_a_file_that_fails_its_pin_sends_no_byte() {
+        let ctx = create_test_context();
+        let content = vec![b'a'; 300_000];
+        let put = send(
+            &ctx.app,
+            Method::PUT,
+            "/raw/team/big.bin",
+            Body::from(content.clone()),
+        )
+        .await;
+        assert!(put.status().is_success(), "upload: {}", put.status());
+
+        // Intact: a range is served from the stored bytes.
+        let ok = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/team/big.bin",
+            vec![("range", "bytes=0-7")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(ok).await[..], b"aaaaaaaa");
+
+        // Damaged outside the requested interval.
+        let file = std::path::Path::new(&ctx.state.config.storage.path).join("raw/team/big.bin");
+        let mut damaged = content.clone();
+        damaged[250_000] = b'X';
+        std::fs::write(&file, &damaged).unwrap();
+        for range in ["bytes=0-7", "bytes=8-", "bytes=-8"] {
+            let resp = send_with_headers(
+                &ctx.app,
+                Method::GET,
+                "/raw/team/big.bin",
+                vec![("range", range)],
+                Vec::new(),
+            )
+            .await;
+            let status = resp.status();
+            let body = body_bytes(resp).await;
+            assert_ne!(
+                status,
+                StatusCode::PARTIAL_CONTENT,
+                "{range}: a damaged file is not served as a range"
+            );
+            assert!(
+                !body.windows(8).any(|w| w == b"aaaaaaaa"),
+                "{range}: no byte of the file is sent"
+            );
         }
     }
 }

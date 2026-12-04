@@ -146,6 +146,68 @@ pub(crate) async fn range_response(
     range_response_of(storage, keys, headers, size, None, content_type, extra).await
 }
 
+/// A range of a stored object served from bytes that passed the object's pin: the whole object is
+/// read and checked (buffered, so the range is cut from the very bytes that were checked), and only
+/// then is the range sent. For a format whose clients check no digest of their own (raw files): a
+/// copy that fails its pin sends no byte (500), a store that cannot be read is 503. `None` when the
+/// request has no usable `Range` or the object is another version than `pin` names, so the caller
+/// serves the full response.
+pub(crate) async fn verified_range_response(
+    storage: &Storage,
+    registry: &str,
+    key: &str,
+    headers: &HeaderMap,
+    (size, pin): (u64, &str),
+    content_type: &str,
+    extra: &[(HeaderName, String)],
+) -> Option<Response> {
+    let (start, end) = match parse_byte_range(headers.get(header::RANGE)?.to_str().ok()?, size) {
+        ParsedRange::Satisfiable(start, end) => (start, end),
+        ParsedRange::Unsatisfiable => {
+            return Some(
+                Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", size))
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            )
+        }
+        ParsedRange::None => return None,
+    };
+    let bytes = match storage.get(key).await {
+        Ok(bytes) => bytes,
+        Err(e) => return Some(crate::registry::local_copy_unreadable(registry, key, &e)),
+    };
+    // The store checked these bytes against its pin; bytes of another version than the one the
+    // caller's pin (its ETag) names mean the object was replaced since the caller read it: the
+    // caller serves the full response from the reader it opened (#1153), not this version.
+    use sha2::Digest as _;
+    if bytes.len() as u64 != size || hex::encode(sha2::Sha256::digest(&bytes)) != pin {
+        return None;
+    }
+    let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+        return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    };
+    let mut response = Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, end - start + 1)
+        .header(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", start, end, size),
+        )
+        .header(header::ACCEPT_RANGES, "bytes");
+    for (name, value) in extra {
+        response = response.header(name, value.as_str());
+    }
+    Some(
+        response
+            .body(Body::from(bytes.slice(start..=end)))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    )
+}
+
 /// [`range_response`] for a caller that announces the object's pin as its ETag: the range
 /// is served only from that version, so a 206 never pairs the ETag of one version with the
 /// bytes of another (#1153). On a mismatch the caller serves the full 200 from the reader it

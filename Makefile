@@ -4,10 +4,11 @@
 #        make build   — release build
 #        make release — tagged release (runs checks first)
 #        make kani    — run Kani bounded-model-checking proofs (needs `cargo kani`)
+#        make release-panic-check — a release binary outlives panics (builds it, ~4 min run)
 
 CARGO := cargo
 
-.PHONY: check test build release fmt clippy coherence lock-audit version-check install-hooks verify-changelog kani
+.PHONY: check test build release fmt clippy coherence lock-audit version-check install-hooks verify-changelog kani release-panic-check
 
 check: version-check fmt clippy test coherence lock-audit verify-changelog
 	@echo ""
@@ -32,6 +33,7 @@ lock-audit:
 
 verify-changelog:
 	@if [ -x scripts/verify-changelog.sh ]; then scripts/verify-changelog.sh; fi
+	@scripts/changelog-fragments.sh --check
 
 # Kani proofs are NOT part of `check`: they need the Kani toolchain (`cargo kani`)
 # and run CBMC, which is far heavier than the unit suite. Run on demand / in the
@@ -42,6 +44,11 @@ kani:
 
 build:
 	$(CARGO) build --release
+
+# Tests always build with unwind; only a release binary shows what a panic does to the
+# shipped process. Not part of `check`: a release build plus about four minutes of waiting.
+release-panic-check:
+	scripts/release-panic-check.sh
 
 version-check:
 	@scripts/pre-commit-check.sh

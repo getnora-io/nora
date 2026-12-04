@@ -1,12 +1,16 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+pub mod answer;
 mod local;
 mod object;
 
 pub use local::LocalStorage;
 pub(crate) use local::NameTaken;
-pub use object::ObjectStorage;
+pub use object::{root_certificates, ObjectStorage};
+
+/// A certificate the S3 or GCS client trusts besides the system trust store (`[tls] ca_cert`).
+pub type RootCertificate = object_store::Certificate;
 
 use crate::metrics::{STORAGE_GET_BYTES, STORAGE_OPERATIONS, STORAGE_VERIFY_DURATION_SECONDS};
 use crate::validation::{listing_key, validate_storage_key, ValidationError};
@@ -36,6 +40,13 @@ pub(crate) fn is_reserved_signing_key(key: &str) -> bool {
     key.starts_with(SIGNING_KEY_PREFIX)
 }
 
+/// A storage verdict (reachable, writable) older than this is treated as unknown →
+/// unreachable. Five 30 s maintenance ticks: tolerates missed refreshes + jitter without
+/// flapping, but a stalled or dead maintenance loop un-readies the pod within the window
+/// instead of pinning a stale `true` (#872). Shared by every backend whose `health_check`
+/// serves a verdict the maintenance loop took.
+pub(crate) const HEALTH_MAX_STALE_SECS: i64 = 150;
+
 /// File metadata
 #[derive(Debug, Clone)]
 pub struct FileMeta {
@@ -47,6 +58,17 @@ pub struct FileMeta {
 pub struct Recorded {
     pub sha256: Option<String>,
     pub annotations: Annotations,
+}
+
+/// The objects under one prefix, each named by the key a read finds it under (#1172).
+#[derive(Debug, Default)]
+pub struct ListedAsRead {
+    /// Stored under the current encoding of their keys.
+    pub current: Vec<(String, FileMeta)>,
+    /// Stored under an older encoding that reads still fall back to — on S3, `@` spelled
+    /// `_at_` by NORA 0.9.2 and earlier (#534). `None` when the store holds no such form for
+    /// the prefix and was not asked.
+    pub older: Option<Vec<(String, FileMeta)>>,
 }
 
 #[derive(Debug, Error)]
@@ -68,6 +90,11 @@ pub enum StorageError {
     /// (handlers map this to 5xx). See #582.
     #[error("Integrity violation: artifact failed hash-pin verification")]
     IntegrityViolation,
+
+    /// The object store did not answer within `[storage] answer_timeout_secs`, or a write was
+    /// refused because it has not answered since it last failed to (#1182).
+    #[error("Storage unavailable: {0}")]
+    Unavailable(#[from] answer::Unanswered),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -90,6 +117,22 @@ fn registry_label(key: &str) -> &str {
 
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+/// Whether another NORA server is running on this storage, as a maintenance command run
+/// beside it can tell (#988). The command's deletions take its own publish locks, not the
+/// server's, so they are not serialized with that server's publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerPresence {
+    /// Another process holds a server's instance lock on this storage.
+    Running,
+    /// No other process holds one: no server is running, or only dead ones left their
+    /// staging behind. A server that started without a staging directory holds none and
+    /// reads as this too (its log says so at start).
+    NotRunning,
+    /// The backend cannot tell: an object store keeps no instance lock, and a local lock
+    /// that cannot be tested says nothing either way.
+    Unknown,
 }
 
 /// Outcome of [`Storage::repin`] — an operator integrity-recovery action (#601).
@@ -147,16 +190,40 @@ pub trait StorageBackend: Send + Sync {
         }
         Ok(out)
     }
+    /// Every object under `prefix` with its size/mtime, each named by the key a read finds it
+    /// under — for a caller that looks keys up in the listing rather than stat each one (#1172).
+    /// Backends whose listing names are those keys use [`list_with_meta`](Self::list_with_meta).
+    async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        Ok(ListedAsRead {
+            current: self.list_with_meta(prefix).await?,
+            older: None,
+        })
+    }
     async fn health_check(&self) -> bool;
     /// Total size of all stored artifacts in bytes
     async fn total_size(&self) -> u64;
     fn backend_name(&self) -> &'static str;
-    /// Refresh any cached size data. No-op for backends without caching.
+    /// Ask the store whether it answers, with one cheap request (the object store: the first
+    /// page of its listing; the local disk: a write probe), and keep the outcome for
+    /// `health_check`, so a probe never waits on the store. No-op for backends whose
+    /// `health_check` asks the store itself.
+    async fn refresh_reachability(&self) {}
+    /// How long a read waits for the store's answer (`None`: as long as the client retries).
+    /// No-op for backends that do not wait on a remote store (#1182).
+    fn set_answer_timeout(&self, _limit: Option<std::time::Duration>) {}
+    /// Refresh any cached size data. No-op for backends without caching. It may take as
+    /// long as listing the whole store, and does not say whether the store answers.
     async fn refresh_total_size(&self) {}
     /// Housekeeping at server start, before serving. The local backend opens this
     /// instance's staging directory and removes what dead instances left there; a
     /// no-op for backends without local staging.
     async fn prepare(&self) {}
+    /// Whether another server is running on this storage (#988). The local backend tests
+    /// the instance lock each server holds on its staging directory from start to exit;
+    /// backends without one cannot tell.
+    async fn server_presence(&self) -> ServerPresence {
+        ServerPresence::Unknown
+    }
     /// Move or copy a file from `src` into storage under `key`, pinned to
     /// `sha256` when the caller computed one (streaming paths do; legacy
     /// callers that verified integrity separately pass `None`, leaving the
@@ -234,8 +301,17 @@ pub struct Storage {
     inner: Arc<dyn StorageBackend>,
 }
 
+/// Counts a streamed pin mismatch in the integrity-failure metric, as a buffered read counts it
+/// (registered with the verifying stream on the first storage built; GHSA-x5jx-6r5j-hjj9).
+fn count_streamed_mismatch() {
+    STORAGE_OPERATIONS
+        .with_label_values(&["get", "integrity_fail"])
+        .inc();
+}
+
 impl Storage {
     pub fn new_local(path: &str) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(LocalStorage::new(path)),
         }
@@ -248,7 +324,9 @@ impl Storage {
         access_key: Option<&str>,
         secret_key: Option<&str>,
         virtual_hosted: bool,
+        roots: &[RootCertificate],
     ) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(ObjectStorage::new(
                 s3_url,
@@ -257,6 +335,7 @@ impl Storage {
                 access_key,
                 secret_key,
                 virtual_hosted,
+                roots,
             )),
         }
     }
@@ -265,12 +344,15 @@ impl Storage {
         bucket: &str,
         service_account_path: Option<&str>,
         base_url: Option<&str>,
+        roots: &[RootCertificate],
     ) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self {
             inner: Arc::new(ObjectStorage::new_gcs(
                 bucket,
                 service_account_path,
                 base_url,
+                roots,
             )),
         }
     }
@@ -280,7 +362,15 @@ impl Storage {
     /// driving GC's fail-closed "age unknown → keep and count" branch (#610).
     #[cfg(test)]
     pub(crate) fn from_backend(inner: Arc<dyn StorageBackend>) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
         Self { inner }
+    }
+
+    /// Test-only: how many handles share this store. Every clone is one, so a task that may
+    /// still write to the store is counted until it ends.
+    #[cfg(test)]
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.inner)
     }
 
     pub async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
@@ -540,6 +630,38 @@ impl Storage {
             .collect())
     }
 
+    /// Every object under `prefix`, named by the key a read finds it under, see
+    /// [`StorageBackend::list_with_meta_as_read`], with the `.nora-` filter of
+    /// [`list`](Self::list). Each listing the store does counts as one `list_with_meta`.
+    pub async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        if !prefix.is_empty() {
+            validate_storage_key(listing_key(prefix))?;
+        }
+        let listed = match self.inner.list_with_meta_as_read(prefix).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                STORAGE_OPERATIONS
+                    .with_label_values(&["list_with_meta", "error"])
+                    .inc();
+                return Err(e);
+            }
+        };
+        let listings = if listed.older.is_some() { 2 } else { 1 };
+        STORAGE_OPERATIONS
+            .with_label_values(&["list_with_meta", "ok"])
+            .inc_by(listings);
+        let visible = |entries: Vec<(String, FileMeta)>| -> Vec<(String, FileMeta)> {
+            entries
+                .into_iter()
+                .filter(|(k, _)| !k.starts_with(".nora-"))
+                .collect()
+        };
+        Ok(ListedAsRead {
+            current: visible(listed.current),
+            older: listed.older.map(visible),
+        })
+    }
+
     pub async fn stat(&self, key: &str) -> Option<FileMeta> {
         if validate_storage_key(key).is_err() {
             return None;
@@ -557,6 +679,12 @@ impl Storage {
     /// Startup housekeeping, see [`StorageBackend::prepare`].
     pub async fn prepare(&self) {
         self.inner.prepare().await
+    }
+
+    /// Whether another server is running on this storage, see
+    /// [`StorageBackend::server_presence`].
+    pub async fn server_presence(&self) -> ServerPresence {
+        self.inner.server_presence().await
     }
 
     pub async fn health_check(&self) -> bool {
@@ -645,7 +773,17 @@ impl Storage {
         })
     }
 
-    /// Refresh cached total_size. No-op for local storage, computes for S3.
+    /// See [`StorageBackend::set_answer_timeout`].
+    pub fn set_answer_timeout(&self, limit: Option<std::time::Duration>) {
+        self.inner.set_answer_timeout(limit);
+    }
+
+    /// See [`StorageBackend::refresh_reachability`].
+    pub async fn refresh_reachability(&self) {
+        self.inner.refresh_reachability().await;
+    }
+
+    /// Recount the size `total_size` serves, walking the whole store.
     pub async fn refresh_total_size_cache(&self) {
         self.inner.refresh_total_size().await;
     }
@@ -777,7 +915,7 @@ mod tests {
     /// The GCS wrapper constructs without credentials or network.
     #[test]
     fn test_new_gcs_wrapper() {
-        let storage = Storage::new_gcs("test-bucket", None, Some("http://localhost:4443"));
+        let storage = Storage::new_gcs("test-bucket", None, Some("http://localhost:4443"), &[]);
         assert_eq!(storage.backend_name(), "gcs");
     }
 
@@ -1217,6 +1355,43 @@ mod tests {
             count("pin", "error"),
             b_pin_err,
             "an unpinned key must never be recorded as pin/error"
+        );
+    }
+
+    /// #1172: each listing an as-read listing makes is a round-trip, counted as a
+    /// `list_with_meta` — one where the store keeps no older key form for the prefix, two where
+    /// it does — and a refused one is an error.
+    #[tokio::test]
+    async fn as_read_listings_are_counted() {
+        let count =
+            |op: &str, status: &str| STORAGE_OPERATIONS.with_label_values(&[op, status]).get();
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ok = count("list_with_meta", "ok");
+        let listed = storage
+            .list_with_meta_as_read("npm/@scope/pkg/tarballs/")
+            .await
+            .unwrap();
+        assert!(listed.older.is_some(), "an S3 store keeps the older form");
+        assert!(
+            count("list_with_meta", "ok") >= ok + 2,
+            "both listings counted"
+        );
+
+        let listed = storage
+            .list_with_meta_as_read("npm/pkg/tarballs/")
+            .await
+            .unwrap();
+        assert!(listed.older.is_none(), "no `@`: no older form, not asked");
+
+        outage.fail_older_listings_of("npm/@scope/pkg/tarballs/");
+        let error = count("list_with_meta", "error");
+        assert!(storage
+            .list_with_meta_as_read("npm/@scope/pkg/tarballs/")
+            .await
+            .is_err());
+        assert!(
+            count("list_with_meta", "error") > error,
+            "refused: an error"
         );
     }
 
@@ -1909,6 +2084,7 @@ mod tests {
         "list",
         "list_internal",
         "list_with_meta",
+        "list_with_meta_as_read",
         "pin",
         "put",
         "put_annotated",
@@ -1979,6 +2155,10 @@ mod tests {
                     ("list", s.list(prefix).await.is_err()),
                     ("list_internal", s.list_internal(prefix).await.is_err()),
                     ("list_with_meta", s.list_with_meta(prefix).await.is_err()),
+                    (
+                        "list_with_meta_as_read",
+                        s.list_with_meta_as_read(prefix).await.is_err(),
+                    ),
                 ];
                 for (method, ok) in checks {
                     assert!(ok, "{b} {method} {prefix}");
