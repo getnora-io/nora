@@ -34,8 +34,14 @@ pub(crate) fn storage_key(path: &str) -> String {
 /// Internal prefix holding the sha-256 each proxied path had at its first download.
 pub(crate) const PIN_RECORD_PREFIX: &str = ".nora-proxy-pins/raw/";
 
+/// The record of `path`, named by the sha-256 of the path: one flat folder, so on local storage
+/// the record of `a` (a file) cannot block the record of `a/b` (a folder).
 pub(crate) fn pin_record_key(path: &str) -> String {
-    format!("{PIN_RECORD_PREFIX}{path}")
+    use sha2::Digest;
+    format!(
+        "{PIN_RECORD_PREFIX}{}",
+        hex::encode(sha2::Sha256::digest(path.as_bytes()))
+    )
 }
 
 pub fn routes() -> Router<AppState> {
@@ -3011,6 +3017,24 @@ mod proxy_tests {
         );
         assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
         assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn the_record_of_a_deleted_file_does_not_block_a_file_below_its_path() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".to_vec()))
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/a", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        let delete = send(&ctx.app, Method::DELETE, "/raw/up/a", "").await;
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+        let get = send(&ctx.app, Method::GET, "/raw/up/a/b", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert!(ctx.state.storage.stat("raw/up/a/b").await.is_some());
     }
 
     #[tokio::test]
