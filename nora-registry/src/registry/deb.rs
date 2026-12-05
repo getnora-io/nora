@@ -768,22 +768,22 @@ async fn download(
             return StatusCode::BAD_REQUEST.into_response();
         }
         let lower = path.to_ascii_lowercase();
-        let immutable = lower.ends_with(".deb") || lower.ends_with(".udeb");
-        let url = format!("{}/{}", entry.url().trim_end_matches('/'), path);
-        return crate::registry::repo_proxy_download(
-            &state,
-            "deb",
-            crate::registry_type::RegistryType::Deb,
-            format!("{repo}/{path}"),
+        let file = crate::registry::RepoProxyFile {
+            state: &state,
+            registry: "deb",
+            rt: crate::registry_type::RegistryType::Deb,
+            display: format!("{repo}/{path}"),
             key,
-            url,
-            entry.auth().map(UpstreamAuth::Basic),
-            state.config.deb.proxy_timeout,
-            state.config.deb.metadata_ttl,
-            immutable,
-            content_type(&path),
-        )
-        .await;
+            url: format!("{}/{}", entry.url().trim_end_matches('/'), path),
+            auth: entry.auth().map(UpstreamAuth::Basic),
+            timeout_secs: state.config.deb.proxy_timeout,
+            content_type: content_type(&path),
+        };
+        return if lower.ends_with(".deb") || lower.ends_with(".udeb") {
+            file.package(state.config.deb.max_file_size).await
+        } else {
+            file.metadata(state.config.deb.metadata_ttl).await
+        };
     }
     if path == "pubkey.gpg" {
         return match &state.signer {

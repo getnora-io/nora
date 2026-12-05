@@ -5,8 +5,8 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::registry::{
-    content_length, method_not_allowed, sha256_of_file, stream_body_to_file, StreamOutcome,
-    TempFileGuard,
+    content_length, method_not_allowed, sha256_of_file, stream_body_to_file, stream_temp_dir,
+    StreamOutcome, TempFileGuard,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -320,7 +320,7 @@ async fn upload(
     // is enforced incrementally as frames arrive. Streamed BEFORE taking the
     // publish lock so a slow client cannot hold the key's lock for the
     // duration of a multi-GB transfer.
-    let temp_dir = raw_upload_temp_dir(&state.config.storage.path);
+    let temp_dir = stream_temp_dir(&state.config.storage.path);
     let temp_path = temp_dir.join(uuid::Uuid::new_v4().to_string());
     let mut temp_guard = TempFileGuard::new(temp_path.clone());
     let mut file = match tokio::fs::File::create(&temp_path).await {
@@ -635,35 +635,6 @@ async fn check_exists(State(state): State<AppState>, Path(path): Path<String>) -
     }
 }
 
-/// Where streamed raw uploads are written before commit, under the storage path.
-const RAW_UPLOAD_TEMP_SUBDIR: &str = "tmp/raw-uploads";
-
-/// Idle age after which a streamed raw upload's temp file is an orphan: the same
-/// bound as Docker proxy temp files (#580).
-const RAW_UPLOAD_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
-
-/// Remove streamed raw upload temp files orphaned by a crash mid-upload (SIGKILL,
-/// OOM) or a failed commit — nothing else ever removes them. Called at startup and
-/// every 5 minutes; an upload in progress keeps writing its file, so it is never
-/// this old.
-pub fn cleanup_upload_temp_dir(data_dir: &str) {
-    let dir = std::path::PathBuf::from(data_dir).join(RAW_UPLOAD_TEMP_SUBDIR);
-    let removed = super::remove_stale_temp_files(&dir, RAW_UPLOAD_TEMP_MAX_AGE);
-    if removed > 0 {
-        tracing::info!(removed, dir = %dir.display(), "Cleaned up stale raw upload temp files");
-    }
-}
-
-/// Temp directory for streamed raw uploads, created on demand. Lives inside
-/// the storage path so the local backend's commit is a same-filesystem rename.
-fn raw_upload_temp_dir(data_dir: &str) -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(data_dir).join(RAW_UPLOAD_TEMP_SUBDIR);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        tracing::error!(path = %dir.display(), error = %e, "failed to create raw upload temp directory");
-    }
-    dir
-}
-
 /// Format a Unix timestamp as an HTTP-date (RFC 7231 §7.1.1.1).
 fn format_http_date(timestamp: u64) -> String {
     crate::datetime::UtcTime::from_unix(timestamp as i64, 0)
@@ -735,34 +706,6 @@ mod tests {
         );
         assert_eq!(format_http_date(8_210_266_876_800), "");
         assert_eq!(format_http_date(u64::MAX), "Wed, 31 Dec 1969 23:59:59 GMT");
-    }
-
-    /// A streamed upload orphaned by a crash is reaped once idle past the bound; a
-    /// file still being written is kept (#1055: a SIGKILL mid-PUT left them
-    /// forever).
-    #[test]
-    fn test_cleanup_upload_temp_dir_reaps_only_idle_files() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().to_str().unwrap();
-        let dir = raw_upload_temp_dir(root);
-        let orphan = dir.join("orphan");
-        let live = dir.join("live");
-        std::fs::write(&orphan, b"partial").unwrap();
-        std::fs::write(&live, b"partial").unwrap();
-        let idle = std::time::SystemTime::now()
-            - RAW_UPLOAD_TEMP_MAX_AGE
-            - std::time::Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&orphan)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(idle))
-            .unwrap();
-
-        cleanup_upload_temp_dir(root);
-
-        assert!(!orphan.exists(), "an idle orphan must be reaped");
-        assert!(live.exists(), "a file still being written must be kept");
     }
 
     #[test]
@@ -1059,7 +1002,7 @@ mod integration_tests {
         assert_eq!(got.len(), body.len());
         assert_eq!(&got[..], &body[..]);
 
-        let tmp = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        let tmp = crate::registry::stream_temp_dir(&ctx.state.config.storage.path);
         let leftovers = std::fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0);
         assert_eq!(
             leftovers, 0,
@@ -1075,7 +1018,7 @@ mod integration_tests {
         let put = send(&ctx.app, Method::PUT, "/raw/big.bin", body).await;
         assert_eq!(put.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(ctx.state.storage.stat("raw/big.bin").await.is_none());
-        let tmp = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        let tmp = crate::registry::stream_temp_dir(&ctx.state.config.storage.path);
         let leftovers = std::fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0);
         assert_eq!(leftovers, 0, "aborted stream must not leak its temp file");
     }
