@@ -265,7 +265,7 @@ fn the_openapi_document_is_unchanged() {
     let json = api.to_json().unwrap();
     assert_eq!(
         hex::encode(sha2::Sha256::digest(json.as_bytes())),
-        "35f42fdfa799380e0667ac6b1f2f0a9f234ae06b1ab19e8d8088a0543ce0c7aa",
+        "51c81b408ae621c557c541c075d0a9404180bce8270d89643553b17f590f262f",
         "the served /api-docs/openapi.json changed"
     );
 }

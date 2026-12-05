@@ -56,8 +56,9 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
     // npm cache provenance (#1055) and first-seen times sit under internal prefixes that
     // list() hides. Without them a restored owned scope is not trusted — refetched from
     // its owner, and served by no one while that owner is down — and every npm release
-    // age starts over.
-    for prefix in crate::registry::npm::INTERNAL_PREFIXES {
+    // age starts over. Without the recorded sha-256 of the raw proxied paths a restored
+    // proxy stores whatever its upstream serves next.
+    for prefix in crate::registry::INTERNAL_PREFIXES {
         keys.extend(
             storage
                 .list_internal(prefix)
@@ -503,6 +504,27 @@ mod tests {
         assert_eq!(
             &restored.get(&first_seen_key(key)).await.unwrap()[..],
             br#"{"1.0.0":1700000000}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backup_carries_the_recorded_sha256_of_a_raw_proxied_path() {
+        use crate::registry::raw::pin_record_key;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        storage
+            .put(&pin_record_key("up/tool.zip"), b"ab12")
+            .await
+            .unwrap();
+
+        let backup_file = dir.path().join("backup.tar.gz");
+        create_backup(&storage, &backup_file).await.unwrap();
+        let restored = Storage::new_local(dir.path().join("restored").to_str().unwrap());
+        restore_backup(&restored, &backup_file).await.unwrap();
+
+        assert_eq!(
+            &restored.get(&pin_record_key("up/tool.zip")).await.unwrap()[..],
+            b"ab12"
         );
     }
 

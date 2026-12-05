@@ -1097,9 +1097,6 @@ pub(crate) fn first_seen_key(metadata_key: &str) -> String {
 /// Version → Unix time NORA first saw it listed in an upstream packument.
 type FirstSeen = std::collections::BTreeMap<String, i64>;
 
-/// The internal state carried by backup and migrate along with what `list()` shows.
-pub(crate) const INTERNAL_PREFIXES: &[&str] = &[ORIGINS_PREFIX, FIRST_SEEN_PREFIX];
-
 /// Whether release ages come from the first-seen ledger: upstream dates are not trusted
 /// and curation runs. Otherwise nothing reads it, and nothing is written.
 fn first_seen_tracked(state: &AppState) -> bool {
