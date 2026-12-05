@@ -31,6 +31,13 @@ pub(crate) fn storage_key(path: &str) -> String {
     format!("raw/{path}")
 }
 
+/// Internal prefix holding the sha-256 each proxied path had at its first download.
+pub(crate) const PIN_RECORD_PREFIX: &str = ".nora-proxy-pins/raw/";
+
+pub(crate) fn pin_record_key(path: &str) -> String {
+    format!("{PIN_RECORD_PREFIX}{path}")
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new().route("/raw/-/reindex", post(reindex)).route(
         "/raw/{*path}",
@@ -54,7 +61,10 @@ async fn reindex(State(state): State<AppState>) -> Response {
 }
 
 /// The upstream of a path under a `[raw.proxies]` prefix, and the path below that prefix.
-fn proxied<'a>(state: &'a AppState, path: &'a str) -> Option<(&'a RepoProxyEntry, &'a str)> {
+pub(crate) fn proxied<'a>(
+    state: &'a AppState,
+    path: &'a str,
+) -> Option<(&'a RepoProxyEntry, &'a str)> {
     let (prefix, rest) = path.split_once('/')?;
     let entry = state.config.raw.proxies.get(prefix)?;
     (!rest.is_empty()).then_some((entry, rest))
@@ -213,7 +223,8 @@ async fn shared_fill(
 }
 
 /// Store the upstream file of `rest` at `key`, unless another request stored it first. Nothing
-/// is stored when the upstream fails or the file is above `raw.max_file_size`.
+/// is stored when the upstream fails, the file is above `raw.max_file_size`, or its sha-256
+/// differs from the one recorded at the first download of `path`.
 async fn fill(
     state: &AppState,
     key: &str,
@@ -266,6 +277,7 @@ async fn fill(
     if state.storage.stat(key).await.is_some() {
         return Ok(());
     }
+    hold_to_recorded_sha256(state, path, &sha256).await?;
     match state
         .storage
         .put_from_path(key, &temp_path, Some(&sha256))
@@ -283,6 +295,44 @@ async fn fill(
             .into_response()),
         Err(e) => {
             tracing::error!(error = %e, key = %key, "Failed to store raw upstream file");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+/// Refuse an upstream file of `path` whose sha-256 is not the one recorded at its first
+/// download; record `sha256` when there is no record.
+async fn hold_to_recorded_sha256(
+    state: &AppState,
+    path: &str,
+    sha256: &str,
+) -> Result<(), Response> {
+    let record = pin_record_key(path);
+    match state.storage.get(&record).await {
+        Ok(recorded) if recorded == sha256.as_bytes() => Ok(()),
+        Ok(recorded) => {
+            let recorded = String::from_utf8_lossy(&recorded);
+            tracing::error!(path = %path, recorded = %recorded, upstream = %sha256, "upstream raw file differs from the recorded sha-256, not stored");
+            Err((
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "The upstream file {path} differs from the recorded sha-256 {recorded} (upstream: {sha256}); nothing was stored. An administrator clears the record with POST /api/v1/admin/raw/unpin?path={path}"
+                ),
+            )
+                .into_response())
+        }
+        Err(crate::storage::StorageError::NotFound) => {
+            state
+                .storage
+                .put(&record, sha256.as_bytes())
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, key = %record, "Failed to record the sha-256 of a raw upstream file");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                })
+        }
+        Err(e) => {
+            tracing::error!(error = %e, key = %record, "Failed to read the recorded sha-256 of a raw upstream file");
             Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
@@ -2914,11 +2964,53 @@ mod proxy_tests {
         assert_eq!(get.status(), StatusCode::OK);
         assert_eq!(&body_bytes(get).await[..], b"tool");
         assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_some());
+        assert_eq!(
+            &ctx.state
+                .storage
+                .get(&super::pin_record_key("up/tool.zip"))
+                .await
+                .unwrap()[..],
+            hex::encode(sha2::Sha256::digest(b"tool")).as_bytes()
+        );
 
         let delete = send(&ctx.app, Method::DELETE, "/raw/up/never.zip", "").await;
         assert_eq!(delete.status(), StatusCode::NOT_FOUND);
         let put = send(&ctx.app, Method::PUT, "/raw/up/tool.zip", "x").await;
         assert_eq!(put.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn after_a_delete_other_upstream_bytes_are_refused_and_not_stored() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tool".to_vec()))
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+        upstream.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"swapped".to_vec()))
+            .mount(&upstream)
+            .await;
+
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::BAD_GATEWAY);
+        let text = String::from_utf8(body_bytes(get).await.to_vec()).unwrap();
+        assert!(
+            text.contains(&hex::encode(sha2::Sha256::digest(b"tool"))),
+            "{text}"
+        );
+        assert!(
+            text.contains("/api/v1/admin/raw/unpin?path=up/tool.zip"),
+            "{text}"
+        );
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
     }
 
     #[tokio::test]

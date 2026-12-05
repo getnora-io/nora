@@ -156,6 +156,7 @@ use crate::AppState;
         // Admin
         crate::openapi::admin_reindex,
         crate::openapi::admin_create_token,
+        crate::openapi::admin_raw_unpin,
     ),
     components(
         schemas(
@@ -828,7 +829,7 @@ pub async fn go_module_zip() {}
         (status = 404, description = "File not found (here, or at the upstream of a `[raw.proxies]` prefix)"),
         (status = 413, description = "Upstream file larger than raw.max_file_size; not stored"),
         (status = 429, description = "Rate limit exceeded, by NORA or by the upstream. Retry-After header indicates wait time"),
-        (status = 502, description = "The upstream of a `[raw.proxies]` prefix failed"),
+        (status = 502, description = "The upstream of a `[raw.proxies]` prefix failed, or serves a file whose sha-256 differs from the one recorded at its first download"),
         (status = 503, description = "The circuit breaker of the upstream is open")
     )
 )]
@@ -1614,6 +1615,28 @@ pub async fn admin_create_token() {}
     )
 )]
 pub async fn admin_reindex() {}
+
+/// Remove the recorded sha-256 of a raw proxied path (admin only)
+///
+/// A file under a `[raw.proxies]` prefix keeps the sha-256 it had at its first download, and a
+/// later download with another sha-256 is refused. This removes the record only, not a stored
+/// copy, so the next download stores what the upstream serves then.
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/raw/unpin",
+    tag = "admin",
+    params(
+        ("path" = String, Query, description = "Raw path under a `[raw.proxies]` prefix (e.g. 'github/owner/repo/releases/download/v1/x.tar.gz')")
+    ),
+    responses(
+        (status = 204, description = "Record removed"),
+        (status = 400, description = "Invalid path"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Admin role required"),
+        (status = 404, description = "No record, or the path is not under a `[raw.proxies]` prefix")
+    )
+)]
+pub async fn admin_raw_unpin() {}
 
 // ============ Routes ============
 

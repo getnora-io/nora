@@ -200,7 +200,13 @@ check). A path below the base URL's own path keeps that path; no query string is
 - An upstream 404 is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
   open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
 - `PUT` under a prefix answers 409. `DELETE` removes the stored copy, so the next `GET` fetches the
-  file again; `DELETE` of a file not stored is 404. `HEAD` answers from storage only: a file not
+  file again; `DELETE` of a file not stored is 404.
+- A path keeps the sha-256 of its first download in an internal record. A later download whose
+  sha-256 differs (after a `DELETE`, the upstream replaced the file) is answered 502 with both
+  hashes and the clear step, logged as an error, and not stored. `DELETE` leaves the record.
+  `POST /api/v1/admin/raw/unpin?path=<prefix>/<path>` (admin token) removes the record only: 204,
+  404 when there is none or the path is not under a prefix, 400 for an invalid path. Backup and
+  migrate carry the records. `HEAD` answers from storage only: a file not
   fetched yet is 404.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
