@@ -6,10 +6,13 @@
 //! read. Every format handler uses this, so resumable downloads behave the
 //! same everywhere.
 
+use crate::registry::TempFileGuard;
 use crate::storage::Storage;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt as _;
+use std::path::Path;
 use tokio_util::io::ReaderStream;
 
 /// The result of matching a `Range` header against a known object size.
@@ -147,79 +150,117 @@ pub(crate) async fn range_response(
 }
 
 /// A range of a stored object served only once the whole object passed its pin. For a format whose
-/// clients check no digest of their own (raw files): the object is read to its end and hashed in
-/// bounded chunks, and the range is then sent by a second read of the same size and pin. A copy that
-/// fails its pin sends no byte (500), a store that cannot be read is 503. Bytes that change in the
-/// store between the two reads while its pin does not are sent. `None` when the request has no
-/// usable `Range` or the object is another version than `pin` names, so the caller serves the full
-/// response.
+/// clients check no digest of their own (raw files): the object is read once to its end in bounded
+/// chunks, hashed, and the bytes of the range are written to a temp file in `temp_dir` on the way.
+/// The range is sent from that file only after the pin check, so no byte of a copy that fails its
+/// pin is sent (500), a store that cannot be read is 503, and a temp file that cannot be written is
+/// 500. `None` when the request has no usable `Range` or the object is another version than `pin`
+/// names, so the caller serves the full response.
 pub(crate) async fn verified_range_response(
     storage: &Storage,
     registry: &str,
-    key: &str,
+    (key, temp_dir): (&str, &Path),
     headers: &HeaderMap,
     (size, pin): (u64, &str),
     content_type: &str,
     extra: &[(HeaderName, String)],
 ) -> Option<Response> {
-    if let ParsedRange::Satisfiable(..) =
+    let ParsedRange::Satisfiable(start, end) =
         parse_byte_range(headers.get(header::RANGE)?.to_str().ok()?, size)
-    {
-        let (stored_size, stored_pin, reader) = match storage.get_reader(key).await {
-            Ok(opened) => opened,
-            Err(e) => return Some(crate::registry::local_copy_unreadable(registry, key, &e)),
-        };
-        // Another size or pin than the caller's means the object was replaced since the caller
-        // read it: the caller serves the full response from the reader it opened (#1153).
-        if stored_size != size || stored_pin.as_deref() != Some(pin) {
-            return None;
-        }
-        match length_and_sha256(reader).await {
-            Ok((length, digest)) if length == size && digest == pin => {}
-            Ok((_, digest)) => {
-                let refused = crate::storage::integrity_violation(key, pin, &digest);
-                return Some(crate::registry::local_copy_unreadable(
-                    registry, key, &refused,
-                ));
-            }
-            Err(e) => {
-                return Some(crate::registry::local_copy_unreadable(
-                    registry,
-                    key,
-                    &e.into(),
-                ))
-            }
-        }
+    else {
+        return range_response_of(
+            storage,
+            &[key],
+            headers,
+            size,
+            Some(pin),
+            content_type,
+            extra,
+        )
+        .await;
+    };
+    let (stored_size, stored_pin, reader) = match storage.get_reader(key).await {
+        Ok(opened) => opened,
+        Err(e) => return Some(crate::registry::local_copy_unreadable(registry, key, &e)),
+    };
+    // Another size or pin than the caller's means the object was replaced since the caller
+    // read it: the caller serves the full response from the reader it opened (#1153).
+    if stored_size != size || stored_pin.as_deref() != Some(pin) {
+        return None;
     }
-    range_response_of(
-        storage,
-        &[key],
-        headers,
-        size,
-        Some(pin),
+    let path = temp_dir.join(uuid::Uuid::new_v4().to_string());
+    let guard = TempFileGuard::new(path.clone());
+    let file = match spool_range_and_hash(reader, &path, (start, end)).await {
+        Ok((file, length, digest)) if length == size && digest == pin => file,
+        Ok((_, _, digest)) => {
+            let refused = crate::storage::integrity_violation(key, pin, &digest);
+            return Some(crate::registry::local_copy_unreadable(
+                registry, key, &refused,
+            ));
+        }
+        Err(Pass::Read(e)) => {
+            return Some(crate::registry::local_copy_unreadable(
+                registry,
+                key,
+                &e.into(),
+            ))
+        }
+        Err(Pass::Spool(e)) => {
+            tracing::error!(registry, key, error = %e, "Failed to write range temp file");
+            return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    };
+    let body = ReaderStream::new(file).map(move |chunk| {
+        let _held = &guard;
+        chunk
+    });
+    Some(partial_content(
+        (start, end, size),
         content_type,
         extra,
-    )
-    .await
+        nora_registry::verified::open_world_stream_body(body),
+    ))
 }
 
-async fn length_and_sha256(
+enum Pass {
+    Read(std::io::Error),
+    Spool(std::io::Error),
+}
+
+async fn spool_range_and_hash(
     mut reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
-) -> std::io::Result<(u64, String)> {
+    path: &Path,
+    (start, end): (u64, u64),
+) -> Result<(tokio::fs::File, u64, String), Pass> {
     use sha2::Digest as _;
-    use tokio::io::AsyncReadExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
+    let mut file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .map_err(Pass::Spool)?;
     let mut hasher = sha2::Sha256::new();
     let mut chunk = vec![0u8; 256 * 1024];
     let mut length = 0u64;
     loop {
-        match reader.read(&mut chunk).await? {
-            0 => return Ok((length, hex::encode(hasher.finalize()))),
-            n => {
-                hasher.update(&chunk[..n]);
-                length += n as u64;
-            }
+        let n = reader.read(&mut chunk).await.map_err(Pass::Read)?;
+        if n == 0 {
+            break;
         }
+        hasher.update(&chunk[..n]);
+        let (from, to) = (start.max(length), (end + 1).min(length + n as u64));
+        if from < to {
+            file.write_all(&chunk[(from - length) as usize..(to - length) as usize])
+                .await
+                .map_err(Pass::Spool)?;
+        }
+        length += n as u64;
     }
+    file.flush().await.map_err(Pass::Spool)?;
+    file.rewind().await.map_err(Pass::Spool)?;
+    Ok((file, length, hex::encode(hasher.finalize())))
 }
 
 /// [`range_response`] for a caller that announces the object's pin as its ETag: the range
@@ -260,6 +301,20 @@ pub(crate) async fn range_response_of(
         }
     }
 
+    Some(partial_content(
+        (start, end, size),
+        content_type,
+        extra,
+        nora_registry::verified::open_world_stream_body(ReaderStream::new(reader?)),
+    ))
+}
+
+fn partial_content(
+    (start, end, size): (u64, u64, u64),
+    content_type: &str,
+    extra: &[(HeaderName, String)],
+    body: Body,
+) -> Response {
     let mut response = Response::builder()
         .status(StatusCode::PARTIAL_CONTENT)
         .header(header::CONTENT_TYPE, content_type)
@@ -272,13 +327,9 @@ pub(crate) async fn range_response_of(
     for (name, value) in extra {
         response = response.header(name, value.as_str());
     }
-    Some(
-        response
-            .body(nora_registry::verified::open_world_stream_body(
-                ReaderStream::new(reader?),
-            ))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-    )
+    response
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[cfg(test)]
@@ -357,10 +408,11 @@ mod tests {
         let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(backend));
         let mut headers = HeaderMap::new();
         headers.insert(header::RANGE, "bytes=0-3".parse().unwrap());
+        let temp = tempfile::tempdir().unwrap();
         let resp = super::verified_range_response(
             &storage,
             "raw",
-            "raw/f.bin",
+            ("raw/f.bin", temp.path()),
             &headers,
             (10, &pin),
             "x",
@@ -373,6 +425,61 @@ mod tests {
             .await
             .unwrap();
         assert!(!body.windows(4).any(|w| w == b"0123"), "{body:?}");
+    }
+
+    async fn verified_range_of_pinned_file(
+        storage: &crate::storage::Storage,
+        temp: &std::path::Path,
+    ) -> axum::response::Response {
+        use axum::http::{header, HeaderMap};
+        use sha2::Digest;
+        storage.put("raw/f.bin", b"0123456789").await.unwrap();
+        let pin = hex::encode(sha2::Sha256::digest(b"0123456789"));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=2-5".parse().unwrap());
+        super::verified_range_response(
+            storage,
+            "raw",
+            ("raw/f.bin", temp),
+            &headers,
+            (10, &pin),
+            "x",
+            &[],
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_verified_range_is_one_streamed_read_of_the_object() {
+        let (storage, counts) = crate::test_helpers::op_counting_storage();
+        let temp = tempfile::tempdir().unwrap();
+        counts.reset();
+        let resp = verified_range_of_pinned_file(&storage, temp.path()).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"2345");
+        let ops = counts.snapshot();
+        assert_eq!(ops.get("get_reader"), Some(&1), "{ops:?}");
+        assert!(!ops.contains_key("get_range"), "{ops:?}");
+        assert!(!ops.contains_key("get"), "{ops:?}");
+    }
+
+    #[tokio::test]
+    async fn the_temp_file_of_a_verified_range_is_gone_once_its_body_is_read() {
+        let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        let temp = tempfile::tempdir().unwrap();
+        let resp = verified_range_of_pinned_file(&storage, temp.path()).await;
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"2345");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
     proptest::proptest! {
