@@ -10,6 +10,8 @@ use std::env;
 pub struct RpmConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Largest package in bytes, published or proxied: a proxied package above it is answered
+    /// 413 and not stored.
     #[serde(default = "default_rpm_max_file_size")]
     pub max_file_size: u64,
     /// Changelog entries per package kept in other.xml (createrepo_c default: 10).

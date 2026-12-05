@@ -458,6 +458,7 @@ fn build_context_full(
         )),
         proxy_coalesce: crate::proxy_coalesce::InflightMap::new(),
         blob_flights: crate::proxy_coalesce::InflightMap::new(),
+        package_fills: crate::proxy_coalesce::InflightMap::new(),
         manifest_flights: crate::proxy_coalesce::InflightMap::new(),
         manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
         digest_store: Arc::new(crate::digest_quarantine::DigestStore::empty(&storage_path)),
@@ -1786,6 +1787,26 @@ pub fn quarantine_7d(cfg: &mut Config) {
     cfg.curation.mode = crate::config::CurationMode::Enforce;
     cfg.curation.quarantine = Some(crate::digest_quarantine::QuarantineMode::Enforce);
     cfg.curation.quarantine_ttl = Some("7d".to_string());
+}
+
+/// An upstream that sends `body` in one chunk with no `Content-Length`.
+pub async fn chunked_upstream(body: &'static [u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let chunk = format!("{:x}\r\n", body.len());
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(chunk.as_bytes()).await;
+            let _ = socket.write_all(body).await;
+            let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+        }
+    });
+    format!("http://{addr}")
 }
 
 /// The path of every request an upstream mock has received, in order.

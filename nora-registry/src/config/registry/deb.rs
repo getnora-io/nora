@@ -10,6 +10,8 @@ use std::env;
 pub struct DebConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Largest package in bytes, published or proxied: a proxied package above it is answered
+    /// 413 and not stored.
     #[serde(default = "default_deb_max_file_size")]
     pub max_file_size: u64,
     /// Pull-through repos: local repo name → upstream apt repo URL. A repo
