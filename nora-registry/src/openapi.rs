@@ -1633,7 +1633,7 @@ pub async fn admin_reindex() {}
         (status = 400, description = "Invalid path"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Admin role required"),
-        (status = 404, description = "No record, or the path is not under a `[raw.proxies]` prefix")
+        (status = 404, description = "No record, the path is not under a `[raw.proxies]` prefix, or raw is disabled")
     )
 )]
 pub async fn admin_raw_unpin() {}
