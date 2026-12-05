@@ -210,6 +210,8 @@ check). A path below the base URL's own path keeps that path; no query string is
   fetched yet is 404.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
+- Retention does not touch a key under a prefix: a `raw` rule removes hosted versions only, in
+  `retention-plan`, `retention-apply` and the scheduled run.
 - No digest quarantine: `curation.quarantine` does not hold raw files.
 - A global `curation.min_release_age` is refused at startup while `[raw.proxies]` is set, even with
   a quarantine: an upstream file has no publish date NORA reads.

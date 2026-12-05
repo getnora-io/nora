@@ -6,6 +6,7 @@
 //! Retention is per-registry and operates on "versions" (Maven versions,
 //! Docker tags, npm tarballs, PyPI files, Cargo versions, Go modules).
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +15,7 @@ use prometheus::{
 };
 use tracing::info;
 
-use crate::config::RetentionRule;
+use crate::config::{RepoProxyEntry, RetentionRule};
 use crate::storage::Storage;
 use crate::validation::ends_with_ci;
 use crate::PublishLocks;
@@ -448,8 +449,12 @@ async fn sidecar_version(
 /// groups under `raw:{top}` with every key below the prefix belonging to the
 /// version — a directory of related files ages out as one unit. A file
 /// directly under `raw/{top}/` is its own single-key version. Keys at the
-/// root of `raw/` have no grouping and are never collected (never deleted).
-async fn collect_raw_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
+/// root of `raw/` have no grouping and are never collected (never deleted), nor are keys under a
+/// `[raw.proxies]` prefix: a file there is a copy of one upstream file, not a version.
+async fn collect_raw_versions(
+    storage: &Storage,
+    raw_proxies: &BTreeMap<String, RepoProxyEntry>,
+) -> Vec<(String, Vec<VersionEntry>)> {
     let keys = match storage.list_with_meta("raw/").await {
         Ok(k) => k,
         Err(e) => {
@@ -471,6 +476,9 @@ async fn collect_raw_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntr
         let (Some(top), Some(second)) = (segs.next(), segs.next()) else {
             continue; // file at raw/ root: ungrouped, never collected
         };
+        if raw_proxies.contains_key(top) {
+            continue;
+        }
         let entry = groups
             .entry(format!("raw:{top}"))
             .or_default()
@@ -876,6 +884,7 @@ pub async fn run_retention(
     signer: Option<&crate::signing::RepoSigner>,
     rules: &[RetentionRule],
     dry_run: bool,
+    raw_proxies: &BTreeMap<String, RepoProxyEntry>,
 ) -> RetentionResult {
     let start = Instant::now();
     let now = SystemTime::now()
@@ -893,7 +902,7 @@ pub async fn run_retention(
     all_groups.extend(collect_go_versions(storage).await);
     all_groups.extend(collect_rpm_versions(storage).await);
     all_groups.extend(collect_deb_versions(storage).await);
-    all_groups.extend(collect_raw_versions(storage).await);
+    all_groups.extend(collect_raw_versions(storage, raw_proxies).await);
     all_groups.extend(collect_hf_versions(storage).await);
 
     let mut all_plans: Vec<(String, Vec<DeletionPlan>)> = Vec::new();
@@ -2163,8 +2172,15 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result =
-            super::run_retention(&storage, &test_publish_locks(), None, &rules, true).await;
+        let result = super::run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            true,
+            &Default::default(),
+        )
+        .await;
         assert_eq!(
             result.planned, 1,
             "exactly 1 tag should be planned for deletion"
@@ -2203,8 +2219,15 @@ mod tests {
             include_tags: Vec::new(),
             exclude_tags: vec![],
         }];
-        let result =
-            super::run_retention(&storage, &test_publish_locks(), None, &rules, true).await;
+        let result = super::run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            true,
+            &Default::default(),
+        )
+        .await;
         assert_eq!(
             result.planned, 1,
             "one real tag planned; the .stats.json sidecar is not a tag"
@@ -2251,8 +2274,15 @@ mod tests {
             include_tags: Vec::new(),
             exclude_tags: vec![],
         }];
-        let result =
-            super::run_retention(&storage, &test_publish_locks(), None, &rules, true).await;
+        let result = super::run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            true,
+            &Default::default(),
+        )
+        .await;
         assert_eq!(result.planned, 1, "1 of 4 tags deleted with keep_last=3");
     }
 
@@ -2286,7 +2316,15 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
+        let result = run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            false,
+            &Default::default(),
+        )
+        .await;
         assert_eq!(result.planned, 2); // 1.0 and 2.0 deleted, 3.0 kept
         assert!(storage
             .get("maven/com/example/lib/3.0/lib-3.0.jar")
@@ -2338,7 +2376,15 @@ mod tests {
             include_tags: Vec::new(),
             exclude_tags: vec![],
         }];
-        let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
+        let result = run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            false,
+            &Default::default(),
+        )
+        .await;
         for key in service {
             assert!(storage.get(key).await.is_ok(), "{key} pruned");
         }
@@ -2368,7 +2414,15 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(&storage, &test_publish_locks(), None, &rules, true).await;
+        let result = run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            true,
+            &Default::default(),
+        )
+        .await;
         assert_eq!(result.planned, 1);
         assert_eq!(result.deleted_keys, 0); // dry run
                                             // Both still exist
@@ -2396,7 +2450,15 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
+        let result = run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            false,
+            &Default::default(),
+        )
+        .await;
         assert_eq!(result.planned, 0);
     }
 
@@ -2423,7 +2485,15 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
+        let result = run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            false,
+            &Default::default(),
+        )
+        .await;
         assert!(result.planned >= 1); // at least 1.0 deleted
     }
 
@@ -2463,7 +2533,15 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
+        let result = run_retention(
+            &storage,
+            &test_publish_locks(),
+            None,
+            &rules,
+            false,
+            &Default::default(),
+        )
+        .await;
         assert_eq!(result.planned, 2); // v1.0.0 and v2.0.0 deleted
         assert_eq!(result.deleted_keys, 6); // 3 files per version * 2
                                             // v3.0.0 kept (newest by name tiebreaker)
@@ -2564,6 +2642,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 2, "two of three versions dominated");
@@ -2641,6 +2720,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             true,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -2657,6 +2737,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -2688,6 +2769,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
 
@@ -2794,6 +2876,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 2, "keep_last=2 of four files");
@@ -2891,6 +2974,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 2, "keep_last=2 of four versions");
@@ -2952,6 +3036,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
 
@@ -3003,6 +3088,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
 
@@ -3124,6 +3210,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -3157,6 +3244,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1, "keep_last=1 of two cached tarballs");
@@ -3213,6 +3301,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -3256,7 +3345,15 @@ mod format_retention_tests {
             .is_some());
 
         let rules = vec![rule("npm", None, Some(1), None)];
-        run_retention(storage, &ctx.state.publish_locks, None, &rules, false).await;
+        run_retention(
+            storage,
+            &ctx.state.publish_locks,
+            None,
+            &rules,
+            false,
+            &Default::default(),
+        )
+        .await;
 
         assert!(
             crate::registry::read_validators(storage, meta_key)
@@ -3301,7 +3398,15 @@ mod format_retention_tests {
         }
 
         let rules = vec![rule("npm", None, Some(1), None)];
-        run_retention(storage, &ctx.state.publish_locks, None, &rules, false).await;
+        run_retention(
+            storage,
+            &ctx.state.publish_locks,
+            None,
+            &rules,
+            false,
+            &Default::default(),
+        )
+        .await;
 
         for (package, vouches) in [("trusted", true), ("foreign", false)] {
             let key = format!("npm/{package}/upstream/packument.json");
@@ -3404,7 +3509,15 @@ mod format_retention_tests {
             .unwrap();
 
         let rules = vec![rule("npm", None, Some(1), None)];
-        let result = run_retention(storage, &ctx.state.publish_locks, None, &rules, false).await;
+        let result = run_retention(
+            storage,
+            &ctx.state.publish_locks,
+            None,
+            &rules,
+            false,
+            &Default::default(),
+        )
+        .await;
         assert_eq!(
             result.planned, 2,
             "the cached upstream tarball counts toward keep_last"
@@ -3438,6 +3551,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(
@@ -3487,6 +3601,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(
@@ -3524,6 +3639,7 @@ mod format_retention_tests {
             ctx.state.signer.as_deref(),
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1, "only jammy exceeds keep_last");
@@ -3613,6 +3729,7 @@ mod format_retention_tests {
             None,
             &wildcard,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 0);
@@ -3626,6 +3743,7 @@ mod format_retention_tests {
             None,
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 2);
@@ -3656,6 +3774,39 @@ mod format_retention_tests {
         assert!(find_matching_rule(&named, "hf", "hf:org/model").is_some());
     }
 
+    #[tokio::test]
+    async fn a_raw_rule_removes_hosted_versions_and_no_proxied_file() {
+        let ctx = create_test_context();
+        let proxied = ["raw/up/tool/1.0/tool.zip", "raw/up/other/2.0/other.zip"];
+        for k in ["raw/mine/v1/a.bin", "raw/mine/v2/a.bin"]
+            .into_iter()
+            .chain(proxied)
+        {
+            ctx.state.storage.put(k, b"data").await.unwrap();
+        }
+        let raw_proxies = BTreeMap::from([(
+            "up".to_string(),
+            RepoProxyEntry::Simple("https://upstream.invalid".to_string()),
+        )]);
+
+        let rules = vec![rule("raw", None, Some(1), None)];
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            None,
+            &rules,
+            false,
+            &raw_proxies,
+        )
+        .await;
+        assert_eq!(result.planned, 1);
+        assert!(ctx.state.storage.stat("raw/mine/v1/a.bin").await.is_none());
+        assert!(ctx.state.storage.stat("raw/mine/v2/a.bin").await.is_some());
+        for k in proxied {
+            assert!(ctx.state.storage.stat(k).await.is_some(), "{k}");
+        }
+    }
+
     /// Raw: a depth-2 prefix is the version unit — the whole CALVER-style
     /// directory ages out together; root-level files are never collected.
     #[tokio::test]
@@ -3670,7 +3821,7 @@ mod format_retention_tests {
             ctx.state.storage.put(k, b"data").await.unwrap();
         }
 
-        let groups = collect_raw_versions(&ctx.state.storage).await;
+        let groups = collect_raw_versions(&ctx.state.storage, &Default::default()).await;
         let stream = groups.iter().find(|(g, _)| g == "raw:stream").unwrap();
         assert_eq!(stream.1.len(), 2, "two prefix versions");
         assert!(
@@ -3685,6 +3836,7 @@ mod format_retention_tests {
             None,
             &rules,
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -3740,6 +3892,7 @@ mod format_retention_tests {
             None,
             &[rule],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, PRERELEASES.len(), "{:?}", result.plans);
@@ -3851,6 +4004,7 @@ mod format_retention_tests {
             None,
             &[maven_rule("*-rc*")],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -3916,6 +4070,7 @@ mod format_retention_tests {
             None,
             &[maven_rule("*-SNAPSHOT")],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4005,6 +4160,7 @@ mod format_retention_tests {
             None,
             &[maven_rule("*-rc*")],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4042,6 +4198,7 @@ mod format_retention_tests {
             None,
             &[maven_rule("*-rc*")],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4080,6 +4237,7 @@ mod format_retention_tests {
             None,
             &[keep_one],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 2, "one version of each artifact");
@@ -4118,6 +4276,7 @@ mod format_retention_tests {
             None,
             &[rule],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1, "version `tools` of com.example:lib");
@@ -4159,6 +4318,7 @@ mod format_retention_tests {
             None,
             &[rule],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4215,6 +4375,7 @@ mod format_retention_tests {
             None,
             &[maven_rule("*-SNAPSHOT")],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1, "only the SNAPSHOT of com.example:lib");
@@ -4469,6 +4630,7 @@ mod format_retention_tests {
             None,
             &[maven_rule("*-SNAPSHOT")],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4510,6 +4672,7 @@ mod format_retention_tests {
             None,
             &[maven_rule("1.0")],
             false,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4549,6 +4712,7 @@ mod format_retention_tests {
             None,
             &[maven_rule("*-rc*")],
             true,
+            &Default::default(),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4904,7 +5068,15 @@ mod upload_racing_retention {
                 ctx.state.signer.clone(),
             );
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             // Retention read the old sidecar: its plan takes the package, whatever runs next.
             planned_from.answered().await;
@@ -5089,7 +5261,15 @@ mod upload_racing_retention {
             );
             let rules = vec![snapshots];
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             // Retention deletes the jar first, then waits for the `.md5` lock.
             while ctx.state.storage.stat(&package).await.is_some() && !retention.is_finished() {
@@ -5180,7 +5360,15 @@ mod upload_racing_retention {
             );
             let rules = vec![snapshots];
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             // Both versions' files were read (stat of each `.sha512`): the plan is made.
             planned_from.answered().await;
@@ -5290,7 +5478,15 @@ mod upload_racing_retention {
             );
             let rules = vec![snapshots];
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             // Both versions' files were read (stat of each `.sha512`): the plan is made.
             planned_from.answered().await;
@@ -5374,7 +5570,15 @@ mod upload_racing_retention {
             );
             let rules = vec![snapshots];
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             // Retention deletes the jar first, then waits for the `.md5` lock.
             while ctx.state.storage.stat(&package).await.is_some() && !retention.is_finished() {
@@ -5481,6 +5685,7 @@ mod upload_racing_retention {
                 ctx.state.signer.as_deref(),
                 &[rule("rpm", Some(1), None), rule("deb", Some(1), None)],
                 false,
+                &Default::default(),
             ),
         )
         .await
@@ -5571,7 +5776,15 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
                 ctx.state.signer.clone(),
             );
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             // Retention deletes the file first, then waits for the record's lock.
             while ctx.state.storage.stat(&file_key).await.is_some() && !retention.is_finished() {
@@ -5665,7 +5878,15 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             );
             let rules = vec![rule("pypi", Some(0), None)];
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             // The file's age was read (its stat): the plan is made.
             planned_from.answered().await;
@@ -5746,7 +5967,15 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             );
             let rules = vec![rule("pypi", Some(0), None)];
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             planned_from.answered().await;
             held.release();
@@ -5812,7 +6041,15 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             );
             let rules = vec![rule("raw", Some(1), None)];
             let retention = tokio::spawn(async move {
-                run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
+                run_retention(
+                    &storage,
+                    &locks,
+                    signer.as_deref(),
+                    &rules,
+                    false,
+                    &Default::default(),
+                )
+                .await
             });
             // Unserialized, retention deletes the key within milliseconds; serialized, it waits
             // for the key's lock, and this wait is spent.
