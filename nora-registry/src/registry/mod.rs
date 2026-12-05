@@ -1095,7 +1095,7 @@ pub(crate) enum Refusal {
 pub(crate) struct Spooled {
     path: std::path::PathBuf,
     sha256: String,
-    _guard: TempFileGuard,
+    guard: TempFileGuard,
 }
 
 struct Download {
@@ -1424,11 +1424,7 @@ async fn fill_package(
             return Filled::Refused(Refusal::NotStored);
         }
     };
-    let spool::SpoolFile {
-        path,
-        file,
-        mut guard,
-    } = spool;
+    let spool::SpoolFile { path, file, guard } = spool;
     let sha256 = match spool::write_spool(response, file, limit).await {
         Ok(sha256) => sha256,
         Err(spool::Unspooled::TooLarge) => return Filled::Refused(Refusal::TooLarge),
@@ -1441,27 +1437,32 @@ async fn fill_package(
             return Filled::Refused(Refusal::NotStored);
         }
     };
+    let mut spooled = Spooled {
+        path,
+        sha256,
+        guard,
+    };
     if !store {
-        return Filled::Unstored(std::sync::Arc::new(Spooled {
-            path,
-            sha256,
-            _guard: guard,
-        }));
+        return Filled::Unstored(std::sync::Arc::new(spooled));
     }
     let lock = state.publish_lock(key);
     let _held = lock.lock().await;
     if state.storage.stat(key).await.is_some() {
         return Filled::Stored;
     }
-    match state.storage.put_from_path(key, &path, Some(&sha256)).await {
+    match state
+        .storage
+        .put_from_path(key, &spooled.path, Some(&spooled.sha256))
+        .await
+    {
         Ok(()) => {
-            guard.disarm();
+            spooled.guard.disarm();
             state.repo_index.invalidate(registry);
             Filled::Stored
         }
         Err(e) => {
-            tracing::error!(registry, key, error = %e, "Failed to store upstream package");
-            Filled::Refused(Refusal::NotStored)
+            tracing::error!(registry, key, error = %e, "Failed to store upstream package, serving the downloaded file");
+            Filled::Unstored(std::sync::Arc::new(spooled))
         }
     }
 }

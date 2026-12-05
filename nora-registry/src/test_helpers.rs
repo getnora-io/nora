@@ -1251,6 +1251,9 @@ impl crate::storage::StorageBackend for OutageBackend {
     ) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
+        if self.outage.write_fails(key) {
+            return Err(network_error());
+        }
         self.inner.put_from_path(key, src, sha256).await
     }
 

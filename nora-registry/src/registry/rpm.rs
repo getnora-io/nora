@@ -2333,8 +2333,8 @@ mod package_proxy_tests {
     use crate::digest_quarantine::QuarantineMode;
     use crate::test_helpers::{
         body_bytes, chunked_upstream, create_test_context_with_config,
-        create_test_context_with_storage_and_config, op_counting_storage, send, OpCounts,
-        TestContext,
+        create_test_context_with_storage_and_config, op_counting_storage, outage_storage, send,
+        OpCounts, TestContext,
     };
     use axum::http::{header, Method, StatusCode};
     use std::sync::Arc;
@@ -2436,6 +2436,26 @@ mod package_proxy_tests {
             assert_eq!(resp.status(), StatusCode::OK);
             assert_eq!(&body_bytes(resp).await[..], BODY);
         }
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_package_the_store_refuses_is_served_whole_from_the_download_to_each_request() {
+        let up = upstream(1).await;
+        let (storage, outage) = outage_storage();
+        outage.fail_writes_of(KEY);
+        let ctx = create_test_context_with_storage_and_config(
+            storage,
+            proxying(up.uri(), |cfg| cfg.server.proxy_coalesce = true),
+        );
+
+        let requests = (0..8).map(|_| send(&ctx.app, Method::GET, URI, ""));
+        for resp in futures::future::join_all(requests).await {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], BODY);
+        }
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
         up.verify().await;
     }
 
