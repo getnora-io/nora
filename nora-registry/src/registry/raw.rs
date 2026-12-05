@@ -51,35 +51,73 @@ async fn reindex(State(state): State<AppState>) -> Response {
     StatusCode::OK.into_response()
 }
 
-/// The curation decision for the raw file at `path` (storage key `key`): `Some(refusal)` when
-/// curation refuses it, `None` when it may be served. The one place the decision is made —
-/// `download` (GET) and `check_exists` (HEAD) both ask here, so HEAD can never tell more about a
-/// file than GET is allowed to serve (#1368).
+/// What [`raw_gate`] learned about the stored file while deciding.
+enum RawSnapshot {
+    /// The decision needed no release date: storage was not asked.
+    NotRead,
+    /// The decision read the file's date, and `stat` found nothing — absent, or the call failed.
+    /// The file is not opened in this request: the decision was made without its date.
+    Missing,
+    /// The decision read this metadata; a HEAD describes the file by it.
+    Meta(crate::storage::FileMeta),
+}
+
+/// The curation decision for the raw file at `path` (storage key `key`), made once for GET
+/// (`download`) and HEAD (`check_exists`), so HEAD never tells more about a file than GET would
+/// serve (#1368). `Err(refusal)` when curation refuses it.
+///
+/// One version of the curation config decides, and storage is asked at most once: not at all
+/// when the decision needs no release date (a refusal by name reads nothing), else one `stat`,
+/// whose metadata is the file's description for HEAD.
 ///
 /// Raw files are treated as name=path, no version, publish date = the stored mtime (raw is
 /// always hosted). #733: raw is hosted-only (no upstream), so an internal-namespace file is
 /// operator-owned — curation is skipped and the local copy served; a missing one 404s naturally
 /// (nothing is ever proxied).
-async fn curation_refusal(
+async fn raw_gate(
     state: &AppState,
     headers: &axum::http::HeaderMap,
     path: &str,
     key: &str,
-) -> Option<Response> {
-    let engine = &state.curation().curation_engine;
-    if crate::curation::is_internal_namespace(engine, crate::curation::RegistryType::Raw, path) {
-        return None;
+) -> Result<RawSnapshot, Response> {
+    use crate::curation::{RegistryType, RequestVersion};
+    let rc = state.curation_snapshot();
+    let engine = &rc.curation_engine;
+    if crate::curation::is_internal_namespace(engine, RegistryType::Raw, path) {
+        return Ok(RawSnapshot::NotRead);
     }
-    let publish_date = crate::curation::extract_mtime_as_publish_date(&state.storage, key).await;
-    crate::curation::check_download(
+    let needs_date = crate::curation::download_needs_release_date(
         engine,
-        state.bypass_token().as_deref(),
+        rc.bypass(),
         headers,
-        crate::curation::RegistryType::Raw,
+        RegistryType::Raw,
         path,
-        crate::curation::RequestVersion::Unspecified,
+        RequestVersion::Unspecified,
+    );
+    let snapshot = if needs_date {
+        match state.storage.stat(key).await {
+            Some(meta) => RawSnapshot::Meta(meta),
+            None => RawSnapshot::Missing,
+        }
+    } else {
+        RawSnapshot::NotRead
+    };
+    let publish_date = match &snapshot {
+        RawSnapshot::Meta(meta) => Some(crate::curation::publish_date_of(meta)),
+        RawSnapshot::NotRead | RawSnapshot::Missing => None,
+    };
+    match crate::curation::check_download(
+        engine,
+        rc.bypass(),
+        headers,
+        RegistryType::Raw,
+        path,
+        RequestVersion::Unspecified,
         publish_date,
-    )
+    ) {
+        Some(refusal) => Err(refusal),
+        None => Ok(snapshot),
+    }
 }
 
 async fn download(
@@ -96,8 +134,11 @@ async fn download(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    if let Some(refusal) = curation_refusal(&state, &headers, &path, &key).await {
-        return refusal;
+    match raw_gate(&state, &headers, &path, &key).await {
+        Err(refusal) => return refusal,
+        // Decided without the file's date because none could be read: not opened now (#1368).
+        Ok(RawSnapshot::Missing) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(RawSnapshot::NotRead | RawSnapshot::Meta(_)) => {}
     }
 
     // Streamed serve with STREAMING integrity verification. The buffered
@@ -627,11 +668,15 @@ async fn check_exists(
     }
     // Same decision as GET, before the file is described (#1368): a refused HEAD is GET's
     // refusal - axum drops the body of a HEAD response and keeps its headers - and says nothing
-    // about the file's size, pin or mtime.
-    if let Some(refusal) = curation_refusal(&state, &headers, &path, &key).await {
-        return refusal;
-    }
-    match state.storage.stat(&key).await {
+    // about the file's size, pin or mtime. The file is described by the one `stat` the decision
+    // read, or by one `stat` now when it read none.
+    let meta = match raw_gate(&state, &headers, &path, &key).await {
+        Err(refusal) => return refusal,
+        Ok(RawSnapshot::Missing) => None,
+        Ok(RawSnapshot::Meta(meta)) => Some(meta),
+        Ok(RawSnapshot::NotRead) => state.storage.stat(&key).await,
+    };
+    match meta {
         Some(meta) => {
             let mut builder = axum::http::Response::builder()
                 .status(StatusCode::OK)

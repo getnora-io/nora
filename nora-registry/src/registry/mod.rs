@@ -27,6 +27,8 @@ pub(crate) mod terraform;
 
 // Cross-registry regression suite for namespace isolation on metadata paths (#732).
 #[cfg(test)]
+mod head_decision_tests;
+#[cfg(test)]
 mod ns_isolation_metadata_tests;
 
 pub use ansible::routes as ansible_routes;
@@ -1058,6 +1060,123 @@ pub(crate) fn rpm_upstream_path_ok(path: &str) -> bool {
     path_bytes_within(path, b"-_+~:^")
 }
 
+/// The digest quarantine of a proxied rpm/deb repository: its own override, else the global one.
+pub(crate) fn repo_quarantine_policy(
+    state: &AppState,
+    registry: &'static str,
+) -> (crate::digest_quarantine::QuarantineMode, i64) {
+    let scoped = match registry {
+        "rpm" => &state.config.curation.rpm,
+        _ => &state.config.curation.deb,
+    };
+    let global = &state.config.curation;
+    crate::digest_quarantine::resolve_global(
+        scoped.quarantine.as_ref().or(global.quarantine.as_ref()),
+        scoped
+            .quarantine_ttl
+            .as_deref()
+            .or(global.quarantine_ttl.as_deref()),
+    )
+}
+
+/// The quarantine gate on a package of a proxied rpm/deb repository with the SHA-256 `sha256`.
+/// Records the first-seen of a package new to this mirror, as the gate always does.
+fn repo_held(
+    state: &AppState,
+    registry: &'static str,
+    sha256: &str,
+    policy: &(crate::digest_quarantine::QuarantineMode, i64),
+    upstream: &str,
+) -> Option<Response> {
+    crate::digest_quarantine::proxy_gate_sha256(
+        &state.digest_store,
+        registry,
+        sha256,
+        &policy.0,
+        policy.1,
+        upstream,
+        None,
+    )
+}
+
+/// The quarantine decision on a package served from the cache of a proxied rpm/deb repository:
+/// GET takes it before serving, HEAD before describing (#1368). With the quarantine off the copy
+/// passes as it is; else the gate is asked on the pin the store returned, or, with no pin, on the
+/// SHA-256 of the stored bytes, read through and the copy then opened again. `Err` is the answer.
+async fn repo_stored_gate(
+    state: &AppState,
+    registry: &'static str,
+    key: &str,
+    (len, pin, reader): StoredReader,
+    policy: &(crate::digest_quarantine::QuarantineMode, i64),
+    upstream: &str,
+) -> Result<StoredReader, Response> {
+    if matches!(policy.0, crate::digest_quarantine::QuarantineMode::Off) {
+        return Ok((len, pin, reader));
+    }
+    if let Some(pin) = pin {
+        return match repo_held(state, registry, &pin, policy, upstream) {
+            Some(held) => Err(held),
+            None => Ok((len, Some(pin), reader)),
+        };
+    }
+    let failed = |e: &dyn std::fmt::Display| {
+        tracing::error!(registry, key = %key, error = %e, "Failed to read stored upstream package");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    };
+    let sha256 = sha256_of_reader(reader).await.map_err(|e| failed(&e))?;
+    if let Some(held) = repo_held(state, registry, &sha256, policy, upstream) {
+        return Err(held);
+    }
+    state.storage.get_reader(key).await.map_err(|e| failed(&e))
+}
+
+/// HEAD of an immutable package of a proxied rpm/deb repository while its quarantine is active:
+/// the cache-hit open GET does, then the same quarantine decision (#1368). A copy GET would not
+/// serve from the cache as it is — absent, or not the bytes of its pin, which GET finds as it
+/// streams and cuts the body — is 404: GET would ask the upstream, a HEAD does not. A copy without
+/// a pin that cannot be read through is 500 for both, from the shared gate. The copy is read
+/// through to check it; nothing of it is held in memory.
+pub(crate) async fn repo_proxy_head(
+    state: &AppState,
+    registry: &'static str,
+    key: &str,
+    policy: &(crate::digest_quarantine::QuarantineMode, i64),
+    content_type: &'static str,
+) -> Response {
+    let Ok(stored) = state.storage.get_reader(key).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (len, pin, reader) =
+        match repo_stored_gate(state, registry, key, stored, policy, "cache").await {
+            Ok(stored) => stored,
+            Err(response) => return response,
+        };
+    // Without a pin the gate hashed the copy itself; with one, the bytes are checked against it
+    // here, as GET's stream checks them.
+    if let Some(pin) = pin {
+        match sha256_of_reader(reader).await {
+            Ok(sha256) if sha256 == pin => {}
+            Ok(_) => {
+                tracing::warn!(registry, key = %key, "Cached upstream package does not match its pin");
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            Err(e) => {
+                tracing::error!(registry, key = %key, error = %e, "Failed to read stored upstream package");
+                return StatusCode::NOT_FOUND.into_response();
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CONTENT_TYPE, content_type.to_string()),
+        ],
+    )
+        .into_response()
+}
+
 pub(crate) struct RepoProxyFile<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) registry: &'static str,
@@ -1227,70 +1346,34 @@ impl RepoProxyFile<'_> {
     }
 
     fn quarantine(&self) -> (crate::digest_quarantine::QuarantineMode, i64) {
-        let scoped = match self.registry {
-            "rpm" => &self.state.config.curation.rpm,
-            _ => &self.state.config.curation.deb,
-        };
-        let global = &self.state.config.curation;
-        crate::digest_quarantine::resolve_global(
-            scoped.quarantine.as_ref().or(global.quarantine.as_ref()),
-            scoped
-                .quarantine_ttl
-                .as_deref()
-                .or(global.quarantine_ttl.as_deref()),
-        )
+        repo_quarantine_policy(self.state, self.registry)
     }
 
     fn held(&self, sha256: &str, upstream: &str) -> Option<Response> {
-        let (mode, secs) = self.quarantine();
-        crate::digest_quarantine::proxy_gate_sha256(
-            &self.state.digest_store,
+        repo_held(
+            self.state,
             self.registry,
             sha256,
-            &mode,
-            secs,
+            &self.quarantine(),
             upstream,
-            None,
         )
     }
 
-    async fn serve_stored(&self, (len, pin, reader): StoredReader, upstream: &str) -> Response {
-        let off = matches!(
-            self.quarantine().0,
-            crate::digest_quarantine::QuarantineMode::Off
-        );
-        let stored = match pin {
-            pin if off => (len, pin, reader),
-            Some(pin) => match self.held(&pin, upstream) {
-                Some(held) => return held,
-                None => (len, Some(pin), reader),
-            },
-            None => match self.hash_then_reopen(reader, upstream).await {
-                Ok(stored) => stored,
-                Err(response) => return response,
-            },
-        };
-        self.package_response(stored)
-    }
-
-    async fn hash_then_reopen(
-        &self,
-        reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
-        upstream: &str,
-    ) -> Result<StoredReader, Response> {
-        let failed = |e: &dyn std::fmt::Display| {
-            tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to read stored upstream package");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        };
-        let sha256 = sha256_of_reader(reader).await.map_err(|e| failed(&e))?;
-        if let Some(held) = self.held(&sha256, upstream) {
-            return Err(held);
+    async fn serve_stored(&self, stored: StoredReader, upstream: &str) -> Response {
+        let policy = self.quarantine();
+        match repo_stored_gate(
+            self.state,
+            self.registry,
+            &self.key,
+            stored,
+            &policy,
+            upstream,
+        )
+        .await
+        {
+            Ok(stored) => self.package_response(stored),
+            Err(response) => response,
         }
-        self.state
-            .storage
-            .get_reader(&self.key)
-            .await
-            .map_err(|e| failed(&e))
     }
 
     async fn serve_spooled(&self, spooled: &Spooled) -> Response {

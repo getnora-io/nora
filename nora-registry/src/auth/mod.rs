@@ -3845,6 +3845,9 @@ Jd74nq6dNCjpWG4drIsyhqX+
                 crate::registry_type::RegistryType::Raw => {
                     registry_routes = registry_routes.merge(crate::registry::raw_routes());
                 }
+                crate::registry_type::RegistryType::Docker => {
+                    registry_routes = registry_routes.merge(crate::registry::docker_routes());
+                }
                 _ => {}
             }
         }
@@ -3911,6 +3914,95 @@ Jd74nq6dNCjpWG4drIsyhqX+
             StatusCode::OK,
             "Write with main-branch OIDC token should succeed"
         );
+    }
+
+    /// A writer whose OIDC rule scope is `ci-transport/**` reads outside its scope as any reader
+    /// does, and HEAD reaches the outcome GET reaches (#1368): an allowed raw file and Docker
+    /// blob, inside and outside the scope, are served; a refused one is refused by both with the
+    /// same rule and reason.
+    #[tokio::test]
+    async fn test_oidc_scoped_writer_head_decides_as_get() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/jwks.json"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(TEST_JWKS_JSON, "application/json"),
+            )
+            .mount(&mock_server)
+            .await;
+        let ctx = create_oidc_test_context(&mock_server.uri());
+        let rules = tempfile::TempDir::new().unwrap();
+        let blocklist = rules.path().join("blocklist.json");
+        std::fs::write(
+            &blocklist,
+            r#"{"version": 1, "rules": [
+                {"registry": "docker", "name": "prod/evil", "version": "*", "reason": "blocked image"},
+                {"registry": "raw", "name": "prod/secret*", "version": "*", "reason": "blocked path"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut cfg = (*ctx.state.config).clone();
+        cfg.curation.mode = crate::config::CurationMode::Enforce;
+        cfg.curation.blocklist_path = Some(blocklist.to_str().unwrap().to_string());
+        ctx.state
+            .reloadable
+            .store(Arc::new(crate::ReloadableConfig {
+                curation_engine: crate::build_curation_engine(&cfg).unwrap(),
+                bypass_token: None,
+                loaded_at: 0,
+            }));
+        let blob = b"layer read by a scoped writer";
+        let digest = {
+            use sha2::Digest as _;
+            format!("sha256:{}", hex::encode(sha2::Sha256::digest(blob)))
+        };
+        for name in ["ci-transport/img", "prod/app", "prod/evil"] {
+            ctx.state
+                .storage
+                .put(&format!("docker/{name}/blobs/{digest}"), blob)
+                .await
+                .unwrap();
+        }
+        for key in [
+            "raw/ci-transport/a.bin",
+            "raw/prod/open.bin",
+            "raw/prod/secret.bin",
+        ] {
+            ctx.state.storage.put(key, b"raw bytes").await.unwrap();
+        }
+        let now = now_secs();
+        let token = make_jwt(
+            &mock_server.uri(),
+            "repo:myorg/app:pull_request",
+            "nora",
+            now,
+            now + 600,
+        );
+        let bearer = format!("Bearer {token}");
+        for (url, refused) in [
+            ("/raw/ci-transport/a.bin".to_string(), false),
+            ("/raw/prod/open.bin".to_string(), false),
+            ("/raw/prod/secret.bin".to_string(), true),
+            (format!("/v2/ci-transport/img/blobs/{digest}"), false),
+            (format!("/v2/prod/app/blobs/{digest}"), false),
+            (format!("/v2/prod/evil/blobs/{digest}"), true),
+        ] {
+            let auth = vec![("authorization", bearer.as_str())];
+            let get = send_with_headers(&ctx.app, Method::GET, &url, auth.clone(), "").await;
+            let head = send_with_headers(&ctx.app, Method::HEAD, &url, auth, "").await;
+            let named = |r: &axum::response::Response| {
+                ["x-nora-rule", "x-nora-reason"]
+                    .map(|h| r.headers().get(h).map(|v| v.to_str().unwrap().to_string()))
+            };
+            assert_eq!(head.status(), get.status(), "{url}");
+            assert_eq!(named(&head), named(&get), "{url}");
+            if refused {
+                assert_eq!(get.status(), StatusCode::FORBIDDEN, "{url}");
+                assert!(named(&get)[1].is_some(), "{url}: the reason is named");
+            } else {
+                assert_eq!(get.status(), StatusCode::OK, "{url}");
+            }
+        }
     }
 
     #[tokio::test]
