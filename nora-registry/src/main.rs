@@ -431,7 +431,7 @@ pub struct AppState {
     pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::SpoolShare>,
     /// Raw pull-through fills in flight: parallel first requests for one file share one
     /// upstream download (#1065).
-    pub(crate) raw_fills: proxy_coalesce::InflightMap<()>,
+    pub(crate) raw_fills: proxy_coalesce::InflightMap<Result<(), crate::registry::raw::Refusal>>,
     /// Docker manifest misses in flight: concurrent requests for a tag no upstream has share one
     /// round of upstream requests (#1192). In-memory and rebuildable.
     pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
