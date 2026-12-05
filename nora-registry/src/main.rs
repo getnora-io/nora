@@ -323,6 +323,74 @@ fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
     line
 }
 
+/// What a retention pass left alone because its age was unknown: the count, even when it is
+/// nothing, and per rule a few of the versions by name.
+fn print_retention_skipped(result: &retention::RetentionResult) {
+    for line in retention_skipped_lines(result) {
+        println!("{line}");
+    }
+}
+
+/// The line the retention scheduler logs when a pass ends, and whether the pass was complete:
+/// incomplete when it left a registry alone because a listing failed (P1) or a version because
+/// its age was unknown, both named.
+fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
+    let totals = format!(
+        "{:.1}s — {} versions, {} keys, {} bytes freed",
+        result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
+    );
+    if result.skipped.is_empty() {
+        return (true, format!("Retention scheduler: complete in {totals}"));
+    }
+    let skipped: Vec<String> = result
+        .skipped
+        .iter()
+        .filter_map(|s| match s {
+            retention::Skipped::Registry(registry, why) => {
+                Some(format!("{} ({why})", registry.as_str()))
+            }
+            retention::Skipped::Version(_) => None,
+        })
+        .chain(match result.skipped_versions().count() {
+            0 => None,
+            n => Some(format!("{n} versions (age unknown, kept by this pass)")),
+        })
+        .collect();
+    (
+        false,
+        format!(
+            "Retention scheduler: incomplete in {totals} — skipped: {}",
+            skipped.join("; ")
+        ),
+    )
+}
+
+/// The lines `retention-plan` and `retention-apply` print about what the run left alone: the
+/// registries a listing of which failed (P1), and the versions of unknown age, kept by this
+/// pass. Both counts are printed even when they are nothing.
+fn retention_skipped_lines(result: &retention::RetentionResult) -> Vec<String> {
+    let registries = result
+        .skipped
+        .iter()
+        .filter(|s| matches!(s, retention::Skipped::Registry(..)))
+        .count();
+    let versions = result.skipped_versions().count();
+    let mut lines = vec![
+        format!(
+            "  Registries skipped: {registries} (a listing failed; nothing of them deleted from \
+             the failure on)"
+        ),
+        format!("  Versions skipped:   {versions} (age unknown, kept by this pass)"),
+    ];
+    lines.extend(
+        result
+            .skipped_report(retention::SKIPPED_EXAMPLES)
+            .into_iter()
+            .map(|line| format!("    {line}")),
+    );
+    lines
+}
+
 /// One retention pass of the scheduler; a pass that deleted keys marks every repository
 /// index stale, as `gc_pass` does. A pass that found versions to delete leaves one audit
 /// entry: `retention-apply` when it deleted them, `retention-dry-run` when `dry_run` only
@@ -2441,8 +2509,9 @@ async fn run(
                 println!("\nRun `nora retention-apply` to execute.");
             }
             print_retention_skipped(&result);
-            print_retention_coverage(&storage, &config.retention.rules).await;
-            // A registry whose listing failed was not checked: the run is not clean.
+            print_retention_coverage(&config);
+            // A registry whose listing failed was not checked, or a version whose age is unknown was
+            // kept: the run is not clean.
             if !result.skipped.is_empty() {
                 return Err(Exit(1));
             }
@@ -2479,8 +2548,9 @@ async fn run(
                     println!("\nNothing to delete.");
                 }
                 print_retention_skipped(&result);
-                print_retention_coverage(&storage, &config.retention.rules).await;
-                // A registry whose listing failed was not checked: the run is not clean.
+                print_retention_coverage(&config);
+                // A registry whose listing failed was not checked, or a version whose age is unknown was
+                // kept: the run is not clean.
                 if !result.skipped.is_empty() {
                     return Err(Exit(1));
                 }
@@ -2523,8 +2593,9 @@ async fn run(
                     audit.shutdown().await;
                 }
                 print_retention_skipped(&result);
-                print_retention_coverage(&storage, &config.retention.rules).await;
-                // A registry whose listing failed was not checked: the run is not clean.
+                print_retention_coverage(&config);
+                // A registry whose listing failed was not checked, or a version whose age is unknown was
+                // kept: the run is not clean.
                 if !result.skipped.is_empty() {
                     return Err(Exit(1));
                 }
@@ -3866,25 +3937,11 @@ async fn run_server(
                         &audit,
                     )
                     .await;
-                    if result.skipped.is_empty() {
-                        info!(
-                            "Retention scheduler: complete in {:.1}s — {} versions, {} keys, {} bytes freed",
-                            result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
-                        );
+                    let (complete, line) = retention_done_line(&result);
+                    if complete {
+                        info!("{line}");
                     } else {
-                        let skipped: Vec<String> = result
-                            .skipped
-                            .iter()
-                            .map(|(registry, why)| format!("{} ({why})", registry.as_str()))
-                            .collect();
-                        warn!(
-                            "Retention scheduler: incomplete in {:.1}s — {} versions, {} keys, {} bytes freed — skipped: {}",
-                            result.duration_secs,
-                            result.planned,
-                            result.deleted_keys,
-                            result.bytes_freed,
-                            skipped.join("; ")
-                        );
+                        warn!("{line}");
                     }
                 }
                 .boxed()
@@ -5697,49 +5754,37 @@ mod live_server_warning_tests {
     }
 }
 
-/// Print note about registries that have data but no retention rules configured.
-/// Registries retention planned nothing for because a listing they need failed (P1).
-fn print_retention_skipped(result: &retention::RetentionResult) {
-    for (registry, why) in &result.skipped {
-        println!("  Skipped:            {} — {why}", registry.as_str());
-    }
-}
-
-async fn print_retention_coverage(storage: &Storage, rules: &[config::RetentionRule]) {
-    if let Some(note) = retention_coverage_note(storage, rules).await {
+/// Print the note about enabled registries no retention rule covers.
+fn print_retention_coverage(config: &Config) {
+    if let Some(note) =
+        retention_coverage_note(&config.enabled_registries(), &config.retention.rules)
+    {
         println!("\n{note}");
     }
 }
 
-/// The registries with files and no retention rule, with their file counts. A registry whose
-/// listing failed is named as not counted, not left out as if it held nothing (P1).
-async fn retention_coverage_note(
-    storage: &Storage,
+/// The enabled registries no retention rule names, from the config alone: the note reads nothing
+/// from the store, so a registry without a rule is not listed for it (nor delays or fails the
+/// command) — retention lists only the registries a rule can cover.
+fn retention_coverage_note(
+    enabled: &HashSet<RegistryType>,
     rules: &[config::RetentionRule],
 ) -> Option<String> {
     let covered: HashSet<&str> = rules.iter().map(|r| r.registry.as_str()).collect();
     if covered.contains("*") {
         return None;
     }
-    let all_registries = RegistryType::all()
+    let uncovered: Vec<&str> = RegistryType::all()
         .iter()
+        .filter(|r| enabled.contains(r) && !covered.contains(r.as_str()))
         .map(|r| r.as_str())
-        .collect::<Vec<_>>();
-    let mut uncovered = Vec::new();
-    for name in &all_registries {
-        if !covered.contains(name) {
-            match storage.list(&format!("{}/", name)).await {
-                Ok(keys) if keys.is_empty() => {}
-                Ok(keys) => uncovered.push(format!("{} ({} files)", name, keys.len())),
-                Err(e) => {
-                    tracing::warn!(registry = %name, error = %e.operator_detail(), "retention coverage: listing failed");
-                    uncovered.push(format!("{name} (not counted: listing failed)"));
-                }
-            }
-        }
-    }
-    (!uncovered.is_empty())
-        .then(|| format!("Note: No retention rules for: {}", uncovered.join(", ")))
+        .collect();
+    (!uncovered.is_empty()).then(|| {
+        format!(
+            "Note: No retention rules for these enabled registries: {}",
+            uncovered.join(", ")
+        )
+    })
 }
 
 /// A task the process cannot run without (the audit writer) ends it at once, with 70, and with
@@ -6559,34 +6604,121 @@ mod cleanup_pass_tests {
         }
     }
 
-    /// The coverage note names a registry whose listing failed as not counted, rather than
-    /// leave it out as if it held no files (P1).
-    #[tokio::test]
-    async fn the_retention_coverage_note_says_not_counted_for_a_failed_listing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
-        storage
-            .put("pypi/proj/proj-1.0.tar.gz", b"x")
-            .await
-            .unwrap();
-        storage.put("raw/a.txt", b"a").await.unwrap();
-        let maven_only = vec![config::RetentionRule {
-            registry: RegistryType::Maven.as_str().into(),
+    /// A registry skipped by a late recheck, after a version of it was deleted: the summary does
+    /// not say nothing of it was planned or deleted, only that nothing more was from the failure.
+    #[test]
+    fn a_registry_skipped_after_a_deletion_is_not_reported_untouched() {
+        let result = retention::RetentionResult {
+            planned: 1,
+            deleted_keys: 2,
+            bytes_freed: 10,
+            duration_secs: 0.1,
+            plans: Vec::new(),
+            skipped: vec![retention::Skipped::Registry(
+                registry_type::RegistryType::Maven,
+                retention::ListingFailed {
+                    prefix: "maven/g/a/2.0/".to_string(),
+                    detail: "the store directory maven/g/a/2.0 could not be read".to_string(),
+                },
+            )],
+        };
+        let lines = retention_skipped_lines(&result).join("\n");
+        assert!(!lines.contains("nothing of them planned"), "{lines}");
+        assert!(lines.contains("from the failure on"), "{lines}");
+    }
+
+    /// The retention scheduler's line and the CLI's lines name both kinds of skip: a registry a
+    /// listing of which failed, with why, and the versions of unknown age, by rule. A clean pass
+    /// says complete, and the CLI prints both counts at zero.
+    #[test]
+    fn retention_lines_name_both_kinds_of_skip() {
+        let mut result = retention::RetentionResult {
+            planned: 2,
+            deleted_keys: 3,
+            bytes_freed: 40,
+            duration_secs: 0.5,
+            plans: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let (complete, clean) = retention_done_line(&result);
+        assert!(complete, "{clean}");
+        assert!(
+            clean.starts_with("Retention scheduler: complete in"),
+            "{clean}"
+        );
+        assert!(!clean.contains("skipped"), "{clean}");
+        let lines = retention_skipped_lines(&result);
+        assert!(
+            lines.iter().any(|l| l.contains("Registries skipped: 0")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Versions skipped:   0")),
+            "{lines:?}"
+        );
+
+        result.skipped = vec![
+            retention::Skipped::Registry(
+                registry_type::RegistryType::Go,
+                retention::ListingFailed {
+                    prefix: "go/".to_string(),
+                    detail: "the store directory go/m could not be read".to_string(),
+                },
+            ),
+            retention::Skipped::Version(retention::SkippedVersion {
+                group: "docker:app".to_string(),
+                version: "v1".to_string(),
+                rule: "docker".to_string(),
+            }),
+        ];
+        let (complete, line) = retention_done_line(&result);
+        assert!(!complete, "{line}");
+        assert!(
+            line.starts_with("Retention scheduler: incomplete in"),
+            "{line}"
+        );
+        assert!(line.contains("go (listing go/ failed"), "{line}");
+        assert!(line.contains("1 versions (age unknown"), "{line}");
+        let lines = retention_skipped_lines(&result).join("\n");
+        for says in [
+            "Registries skipped: 1",
+            "Versions skipped:   1",
+            "registry `go`",
+            "listing go/ failed",
+            "rule `docker`",
+            "docker:app v1",
+        ] {
+            assert!(lines.contains(says), "lacks {says:?}:\n{lines}");
+        }
+    }
+
+    /// The coverage note names the enabled registries no rule names, from the config: none
+    /// that is disabled, none a rule names, and nothing when a `*` rule covers them all.
+    #[test]
+    fn the_retention_coverage_note_names_enabled_registries_without_a_rule() {
+        let rule = |registry: &str| config::RetentionRule {
+            registry: registry.into(),
             name_glob: None,
             keep_last: Some(1),
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
-        }];
-        probe.fail_listings_of("pypi/").await;
-        let note = retention_coverage_note(&storage, &maven_only)
-            .await
-            .unwrap();
+        };
+        let enabled: HashSet<RegistryType> =
+            [RegistryType::Maven, RegistryType::PyPI, RegistryType::Raw]
+                .into_iter()
+                .collect();
+        let note = retention_coverage_note(&enabled, &[rule("maven")]).unwrap();
+        assert!(note.contains("pypi") && note.contains("raw"), "{note}");
         assert!(
-            note.contains("pypi (not counted: listing failed)"),
+            !note.contains("maven") && !note.contains("docker"),
             "{note}"
         );
-        assert!(note.contains("raw (1 files)"), "{note}");
+        assert!(retention_coverage_note(&enabled, &[rule("*")]).is_none());
+        assert!(
+            retention_coverage_note(&enabled, &[rule("maven"), rule("pypi"), rule("raw")])
+                .is_none()
+        );
     }
 
     fn artifacts_gauge(rt: RegistryType) -> i64 {

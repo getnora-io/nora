@@ -217,6 +217,13 @@ pub trait StorageBackend: Send + Sync {
     async fn delete(&self, key: &str) -> Result<()>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
     async fn stat(&self, key: &str) -> Option<FileMeta>;
+    /// The size/mtime of exactly the object a listing names `key`, never of another physical
+    /// object a read would fall back to (an object store's pre-#534 `_at_` copy). `None` when
+    /// the store says it is absent or does not answer: for a caller that acts on an age, both
+    /// mean the age is unknown. Backends without such a fallback answer as [`stat`](Self::stat).
+    async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        self.stat(key).await
+    }
     /// List keys under `prefix` together with their size/mtime.
     ///
     /// Returns the metadata the listing already carries instead of forcing a
@@ -707,6 +714,20 @@ impl Storage {
         // `status` distinguishes a found object from an absent one: the backend
         // collapses "not there" and "call failed" into `None`, so labelling a miss
         // as `error` would poison error-rate alerting with ordinary 404s.
+        STORAGE_OPERATIONS
+            .with_label_values(&["stat", if meta.is_some() { "ok" } else { "miss" }])
+            .inc();
+        meta
+    }
+
+    /// The size/mtime of exactly the listed object `key`, see [`StorageBackend::stat_exact`].
+    /// A modification time of 0 is no time: S3's client puts the Unix epoch in place of a
+    /// `Last-Modified` the answer lacks, so such an answer is `None`, as an unanswered one.
+    pub async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        if validate_storage_key(key).is_err() {
+            return None;
+        }
+        let meta = self.inner.stat_exact(key).await.filter(|m| m.modified > 0);
         STORAGE_OPERATIONS
             .with_label_values(&["stat", if meta.is_some() { "ok" } else { "miss" }])
             .inc();
@@ -1915,6 +1936,7 @@ mod tests {
         "put_from_path",
         "repin",
         "stat",
+        "stat_exact",
     ];
 
     /// Every key- or prefix-taking wrapper method refuses an empty segment on both backends
@@ -1955,6 +1977,7 @@ mod tests {
                     ),
                     ("copy", copy_to && copy_from),
                     ("stat", s.stat(key).await.is_none()),
+                    ("stat_exact", s.stat_exact(key).await.is_none()),
                     ("pin", s.pin(key).await.is_none()),
                 ];
                 for (method, ok) in checks {

@@ -709,6 +709,21 @@ impl StorageBackend for ObjectStorage {
         })
     }
 
+    async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        // A listed key is the object under its current encoding: a pre-#534 `_at_` copy lists
+        // under its own name (`decode_object_key` leaves `_at_` alone), so a failed HEAD here
+        // says nothing about it, and reading the copy's age instead would date another object.
+        let meta = self
+            .store
+            .head(&Path::from(encode_object_key(key)))
+            .await
+            .ok()?;
+        Some(FileMeta {
+            size: meta.size,
+            modified: meta.last_modified.timestamp().try_into().unwrap_or(0u64),
+        })
+    }
+
     async fn health_check(&self) -> bool {
         // Cached outcome of the last background refresh (#869) — probes must never hit the
         // store. False until the boot refresh succeeds, so readiness still gates a
