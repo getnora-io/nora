@@ -51,6 +51,9 @@ async fn raw_unpin(
     Query(UnpinQuery { path }): Query<UnpinQuery>,
 ) -> Response {
     use crate::registry::raw;
+    if !state.config.raw.enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if crate::validation::validate_storage_key(&raw::storage_key(&path)).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -661,6 +664,25 @@ mod tests {
             .stat(&crate::registry::raw::pin_record_key("up/tool.zip"))
             .await
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn unpin_with_raw_disabled_is_404() {
+        let ctx = crate::test_helpers::create_test_context_with_auth_and_config(&[], |cfg| {
+            cfg.raw.enabled = false;
+            cfg.raw.proxies.insert(
+                "up".into(),
+                crate::config::RepoProxyEntry::Simple("https://upstream.invalid".into()),
+            );
+        });
+        let admin = mint(&ctx, Role::Admin);
+        let record = crate::registry::raw::pin_record_key("up/tool.zip");
+        ctx.state.storage.put(&record, b"ab12").await.unwrap();
+        assert_eq!(
+            post_bearer(&ctx, UNPIN_URI, &admin).await,
+            StatusCode::NOT_FOUND
+        );
+        assert!(ctx.state.storage.stat(&record).await.is_some());
     }
 
     #[tokio::test]

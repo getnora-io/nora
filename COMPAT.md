@@ -226,7 +226,8 @@ second `GET` is the same file from storage.
   sha-256 differs (after a `DELETE`, the upstream replaced the file) is answered 502 with both
   hashes and the clear step, logged as an error, and not stored. `DELETE` leaves the record.
   `POST /api/v1/admin/raw/unpin?path=<prefix>/<path>` (admin token) removes the record only: 204,
-  404 when there is none or the path is not under a prefix, 400 for an invalid path. Backup and
+  404 when there is none, the path is not under a prefix or `raw.enabled = false`, 400 for an
+  invalid path. Backup and
   migrate carry the records.
 - The curation blocklist applies before the upstream is asked. A path in an internal namespace is
   served from storage only and never asked of the upstream.
