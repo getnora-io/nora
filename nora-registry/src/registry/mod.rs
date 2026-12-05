@@ -22,6 +22,7 @@ mod pypi;
 pub(crate) mod range;
 pub(crate) mod raw;
 pub(crate) mod rpm;
+mod spool;
 pub(crate) mod terraform;
 
 // Cross-registry regression suite for namespace isolation on metadata paths (#732).
