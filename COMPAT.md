@@ -189,6 +189,26 @@ github = "https://github.com"
 its sha-256 pin, and served as a stored file is (ETag, `If-None-Match`, `Range`, streamed pin
 check). A path below the base URL's own path keeps that path; no query string is sent.
 
+Measured with curl 7.88.1 and GNU Wget 1.21.3 against a fixture upstream on local storage (an
+HTTP server that logs each request with its `Range` and conditional headers, and redirects a
+release path to a second host name), `raw.max_file_size` 1 MiB. With both clients:
+
+- First `GET`: one upstream `GET`, no `Range` or conditional header; the client gets 200 and the
+  upstream bytes. Second `GET`: 200 from storage, no upstream request.
+- `HEAD` of a stored file: 200 with `Content-Length` and the sha-256 `ETag`, no upstream request.
+- Resumed download (`curl -C -`, `wget -c`, 20000 bytes on disk) of a stored file: 206, the
+  completed file is identical to the upstream file, no upstream request. Of a file not stored yet:
+  one upstream `GET` without `Range` for the whole file, then 206 to the client.
+- A 2 MiB file: one upstream `GET`, 413 to the client, nothing stored.
+- A file the upstream answers 404: one upstream `GET`, 404 to the client, nothing stored.
+- A release path that redirects: one `GET` to the first host, one to the second host name; the
+  client gets 200 and the file, no `Location`.
+
+With curl 7.88.1 and `github = "https://github.com"`, a GitHub release asset
+(`/raw/github/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz.sha256`,
+which GitHub redirects to its asset host): 200 with the 114-byte file and its sha-256 `ETag`; the
+second `GET` is the same file from storage.
+
 - A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
   with `.`, and not `-`. Any other key stops the start.
 - A stored file is immutable: it is never fetched again unless it is deleted, and never
