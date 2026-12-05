@@ -201,8 +201,9 @@ async fn download(
 }
 
 /// [`fill`], shared by parallel first requests for `key` while `server.proxy_coalesce` is on: one
-/// downloads and the others wait for it. A refusal answers only the request that met it; a request
-/// whose leader failed fills on its own.
+/// downloads and the others wait for it. Each waiting request gets the answer of that download, a
+/// refusal included, and asks no upstream itself; a request whose leader was cancelled, or that
+/// waited past its budget, fills on its own.
 async fn shared_fill(
     state: &AppState,
     key: &str,
@@ -210,22 +211,65 @@ async fn shared_fill(
     entry: &RepoProxyEntry,
     rest: &str,
 ) -> Result<(), Response> {
-    if !state.config.server.proxy_coalesce {
-        return fill(state, key, path, entry, rest).await;
+    let filled = if state.config.server.proxy_coalesce {
+        let budget = crate::proxy_coalesce::follower_budget(state.config.raw.proxy_timeout);
+        let shared = state
+            .raw_fills
+            .coalesced(key, "raw", budget, || async {
+                Some(fill(state, key, path, entry, rest).await)
+            })
+            .await;
+        match shared {
+            Some(filled) => filled,
+            None => fill(state, key, path, entry, rest).await,
+        }
+    } else {
+        fill(state, key, path, entry, rest).await
+    };
+    filled.map_err(|refusal| refusal.response(path))
+}
+
+/// Why [`fill`] stored nothing: shared with the requests that waited for the download, each of
+/// which builds its own response.
+#[derive(Clone)]
+pub(crate) enum Refusal {
+    BadUrl,
+    TooLarge { limit: u64 },
+    Upstream(UpstreamMiss),
+    TempFile,
+    HashDiffers { recorded: String, upstream: String },
+    NameTaken,
+    Store,
+    Record,
+}
+
+impl Refusal {
+    fn response(&self, path: &str) -> Response {
+        match self {
+            Refusal::BadUrl => StatusCode::BAD_REQUEST.into_response(),
+            Refusal::TooLarge { limit } => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("Upstream file is larger than raw.max_file_size ({limit} bytes)"),
+            )
+                .into_response(),
+            Refusal::Upstream(miss) => miss.response("raw", path),
+            Refusal::HashDiffers { recorded, upstream } => (
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "The upstream file {path} differs from the recorded sha-256 {recorded} (upstream: {upstream}); nothing was stored. An administrator clears the record with POST /api/v1/admin/raw/unpin?path={path}"
+                ),
+            )
+                .into_response(),
+            Refusal::NameTaken => (
+                StatusCode::CONFLICT,
+                format!("Other files already use the name {path}"),
+            )
+                .into_response(),
+            Refusal::TempFile | Refusal::Store | Refusal::Record => {
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
     }
-    let mut refusal = None;
-    let refused = &mut refusal;
-    let budget = crate::proxy_coalesce::follower_budget(state.config.raw.proxy_timeout);
-    state
-        .raw_fills
-        .coalesced(key, "raw", budget, move || async move {
-            fill(state, key, path, entry, rest)
-                .await
-                .map_err(|response| *refused = Some(response))
-                .ok()
-        })
-        .await;
-    refusal.map_or(Ok(()), Err)
 }
 
 /// Store the upstream file of `rest` at `key`, unless another request stored it first. Nothing
@@ -237,10 +281,8 @@ async fn fill(
     path: &str,
     entry: &RepoProxyEntry,
     rest: &str,
-) -> Result<(), Response> {
-    let Some(url) = upstream_url(entry.url(), rest) else {
-        return Err(StatusCode::BAD_REQUEST.into_response());
-    };
+) -> Result<(), Refusal> {
+    let url = upstream_url(entry.url(), rest).ok_or(Refusal::BadUrl)?;
     let limit = state.config.raw.max_file_size;
     let temp_path =
         stream_temp_dir(&state.config.storage.path).join(uuid::Uuid::new_v4().to_string());
@@ -261,21 +303,17 @@ async fn fill(
         Ok(Written::Stored) => {}
         Ok(Written::TooLarge) => {
             tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
-            return Err((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("Upstream file is larger than raw.max_file_size ({limit} bytes)"),
-            )
-                .into_response());
+            return Err(Refusal::TooLarge { limit });
         }
         Ok(Written::Io(e)) => {
             tracing::error!(error = %e, "Failed to write raw upstream temp file");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            return Err(Refusal::TempFile);
         }
-        Err(e) => return Err(UpstreamMiss::of(&e).response("raw", path)),
+        Err(e) => return Err(Refusal::Upstream(UpstreamMiss::of(&e))),
     }
     let sha256 = sha256_of_file(&temp_path).await.map_err(|e| {
         tracing::error!(error = %e, "Failed to hash raw upstream temp file");
-        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        Refusal::TempFile
     })?;
 
     let lock = state.publish_lock(key);
@@ -294,14 +332,10 @@ async fn fill(
             state.repo_index.invalidate("raw");
             Ok(())
         }
-        Err(e) if name_taken(&e) => Err((
-            StatusCode::CONFLICT,
-            format!("Other files already use the name {path}"),
-        )
-            .into_response()),
+        Err(e) if name_taken(&e) => Err(Refusal::NameTaken),
         Err(e) => {
             tracing::error!(error = %e, key = %key, "Failed to store raw upstream file");
-            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            Err(Refusal::Store)
         }
     }
 }
@@ -312,34 +346,29 @@ async fn hold_to_recorded_sha256(
     state: &AppState,
     path: &str,
     sha256: &str,
-) -> Result<(), Response> {
+) -> Result<(), Refusal> {
     let record = pin_record_key(path);
     match state.storage.get(&record).await {
         Ok(recorded) if recorded == sha256.as_bytes() => Ok(()),
         Ok(recorded) => {
-            let recorded = String::from_utf8_lossy(&recorded);
+            let recorded = String::from_utf8_lossy(&recorded).into_owned();
             tracing::error!(path = %path, recorded = %recorded, upstream = %sha256, "upstream raw file differs from the recorded sha-256, not stored");
-            Err((
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "The upstream file {path} differs from the recorded sha-256 {recorded} (upstream: {sha256}); nothing was stored. An administrator clears the record with POST /api/v1/admin/raw/unpin?path={path}"
-                ),
-            )
-                .into_response())
+            Err(Refusal::HashDiffers {
+                recorded,
+                upstream: sha256.to_string(),
+            })
         }
-        Err(crate::storage::StorageError::NotFound) => {
-            state
-                .storage
-                .put(&record, sha256.as_bytes())
-                .await
-                .map_err(|e| {
-                    tracing::error!(error = %e, key = %record, "Failed to record the sha-256 of a raw upstream file");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                })
-        }
+        Err(crate::storage::StorageError::NotFound) => state
+            .storage
+            .put(&record, sha256.as_bytes())
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, key = %record, "Failed to record the sha-256 of a raw upstream file");
+                Refusal::Record
+            }),
         Err(e) => {
             tracing::error!(error = %e, key = %record, "Failed to read the recorded sha-256 of a raw upstream file");
-            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            Err(Refusal::Record)
         }
     }
 }
@@ -2785,6 +2814,67 @@ mod proxy_tests {
             assert_eq!(resp.status(), StatusCode::OK);
             assert_eq!(&body_bytes(resp).await[..], b"slowbytes");
         }
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    /// Eight parallel first requests for `up/slow.zip`, whose upstream serves `body` once, slowly:
+    /// the status and text each one gets.
+    async fn parallel_answers(
+        body: &'static [u8],
+        configure: impl FnOnce(&mut crate::config::Config),
+    ) -> (TestContext, Vec<(StatusCode, Vec<u8>)>) {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow.zip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body.to_vec())
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |cfg| {
+            cfg.server.proxy_coalesce = true;
+            configure(cfg);
+        });
+        ctx.state
+            .storage
+            .put(&super::pin_record_key("up/slow.zip"), b"recorded")
+            .await
+            .unwrap();
+        let responses = futures::future::join_all(
+            (0..8).map(|_| send(&ctx.app, Method::GET, "/raw/up/slow.zip", "")),
+        )
+        .await;
+        let mut answers = Vec::new();
+        for resp in responses {
+            answers.push((resp.status(), body_bytes(resp).await.to_vec()));
+        }
+        (ctx, answers)
+    }
+
+    #[tokio::test]
+    async fn parallel_first_requests_for_a_file_above_the_limit_share_one_refusal() {
+        let (ctx, answers) = parallel_answers(b"slowbytes", |cfg| cfg.raw.max_file_size = 4).await;
+        for (status, text) in &answers {
+            assert_eq!(*status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(text, &answers[0].1);
+        }
+        assert!(ctx.state.storage.stat("raw/up/slow.zip").await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn parallel_first_requests_for_a_file_whose_hash_differs_share_one_refusal() {
+        let (ctx, answers) = parallel_answers(b"slowbytes", |_| {}).await;
+        for (status, text) in &answers {
+            assert_eq!(*status, StatusCode::BAD_GATEWAY);
+            assert_eq!(text, &answers[0].1);
+        }
+        let text = String::from_utf8(answers[0].1.clone()).unwrap();
+        assert!(text.contains("recorded"), "{text}");
+        assert!(ctx.state.storage.stat("raw/up/slow.zip").await.is_none());
         assert_eq!(temp_files(&ctx), 0);
     }
 
