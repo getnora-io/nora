@@ -308,11 +308,11 @@ async fn retention_pass(
     publish_locks: &PublishLocks,
     repo_index: &RepoIndex,
     signer: Option<&signing::RepoSigner>,
-    rules: &[config::RetentionRule],
-    dry_run: bool,
+    run: retention::RetentionRun<'_>,
     audit: &AuditLog,
 ) -> retention::RetentionResult {
-    let result = retention::run_retention(storage, publish_locks, signer, rules, dry_run).await;
+    let dry_run = run.dry_run;
+    let result = retention::run_retention(storage, publish_locks, signer, run).await;
     if !dry_run && result.deleted_keys > 0 {
         repo_index.invalidate_all();
     }
@@ -429,6 +429,9 @@ pub struct AppState {
     pub(crate) proxy_coalesce: proxy_coalesce::InflightMap<Bytes>,
     /// Docker blob fills in flight, shared by every request for the blob (#1003).
     pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::SpoolShare>,
+    /// Raw pull-through fills in flight: parallel first requests for one file share one
+    /// upstream download (#1065).
+    pub(crate) raw_fills: proxy_coalesce::InflightMap<Result<(), crate::registry::raw::Refusal>>,
     /// Docker manifest misses in flight: concurrent requests for a tag no upstream has share one
     /// round of upstream requests (#1192). In-memory and rebuildable.
     pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
@@ -2383,8 +2386,11 @@ async fn run(
                 &storage,
                 &cli_publish_locks,
                 None,
-                &config.retention.rules,
-                true,
+                retention::RetentionRun {
+                    rules: &config.retention.rules,
+                    dry_run: true,
+                    raw_proxies: &config.raw.proxies,
+                },
             )
             .await;
             println!("Retention Plan (dry-run):");
@@ -2413,8 +2419,11 @@ async fn run(
                     &storage,
                     &cli_publish_locks,
                     None,
-                    &config.retention.rules,
-                    true,
+                    retention::RetentionRun {
+                        rules: &config.retention.rules,
+                        dry_run: true,
+                        raw_proxies: &config.raw.proxies,
+                    },
                 )
                 .await;
                 println!("Retention Plan:");
@@ -2452,8 +2461,11 @@ async fn run(
                     &storage,
                     &cli_publish_locks,
                     signer.as_deref(),
-                    &config.retention.rules,
-                    false,
+                    retention::RetentionRun {
+                        rules: &config.retention.rules,
+                        dry_run: false,
+                        raw_proxies: &config.raw.proxies,
+                    },
                 )
                 .await;
                 println!("Retention Applied:");
@@ -3726,6 +3738,7 @@ async fn run_server(
         circuit_breaker: Arc::new(circuit_breaker::CircuitBreakerRegistry::new(cb_config)),
         proxy_coalesce: proxy_coalesce::InflightMap::new(),
         blob_flights: proxy_coalesce::InflightMap::new(),
+        raw_fills: proxy_coalesce::InflightMap::new(),
         manifest_flights: proxy_coalesce::InflightMap::new(),
         manifest_misses: Arc::new(registry::docker::MissCache::default()),
         digest_store,
@@ -3772,6 +3785,7 @@ async fn run_server(
         let publish_locks = state.publish_locks.clone();
         let signer = state.signer.clone();
         let rules = state.config.retention.rules.clone();
+        let raw_proxies = state.config.raw.proxies.clone();
         let dry_run = state.config.retention.dry_run;
         let audit = state.audit.clone();
         let repo_index = state.repo_index.clone();
@@ -3783,6 +3797,7 @@ async fn run_server(
                 let publish_locks = publish_locks.clone();
                 let signer = signer.clone();
                 let rules = rules.clone();
+                let raw_proxies = raw_proxies.clone();
                 let audit = audit.clone();
                 let repo_index = repo_index.clone();
                 async move {
@@ -3795,8 +3810,11 @@ async fn run_server(
                         &publish_locks,
                         &repo_index,
                         signer.as_deref(),
-                        &rules,
-                        dry_run,
+                        retention::RetentionRun {
+                            rules: &rules,
+                            dry_run,
+                            raw_proxies: &raw_proxies,
+                        },
                         &audit,
                     )
                     .await;
@@ -6245,7 +6263,19 @@ mod cleanup_pass_tests {
             audit::AuditMode::Off,
             supervise::recorded_exit(),
         );
-        let result = retention_pass(&storage, &locks(), &index, None, &rules, false, &audit).await;
+        let result = retention_pass(
+            &storage,
+            &locks(),
+            &index,
+            None,
+            retention::RetentionRun {
+                rules: &rules,
+                dry_run: false,
+                raw_proxies: &std::collections::BTreeMap::new(),
+            },
+            &audit,
+        )
+        .await;
         assert_eq!(result.planned, 2);
         let after = counted(&index, &storage, "go").await;
         assert_eq!(
@@ -6292,8 +6322,11 @@ mod cleanup_pass_tests {
             &locks(),
             &RepoIndex::new(),
             None,
-            rules,
-            dry_run,
+            retention::RetentionRun {
+                rules,
+                dry_run,
+                raw_proxies: &std::collections::BTreeMap::new(),
+            },
             &audit,
         )
         .await;

@@ -45,7 +45,7 @@ fn registry_of(key: &str) -> &str {
 
 /// Breaker keys whose `nora_circuit_breaker_state` series is exported at
 /// startup (#441): one per configured upstream for the formats keyed per
-/// upstream (Docker, PyPI, npm, Maven, Composer), the format name for every other format, and for
+/// upstream (Docker, PyPI, npm, Maven, Composer, Raw), the format name for every other format, and for
 /// NuGet also its search and autocomplete hosts. A format
 /// keyed per upstream gets no format-named series — it would sit at 0 (closed)
 /// forever while the real state moves on the per-upstream series.
@@ -87,6 +87,13 @@ pub(crate) fn initial_gauge_keys(config: &crate::config::Config) -> Vec<String> 
                     .upstreams()
                     .iter()
                     .map(|up| upstream_key(rt.as_str(), up.url())),
+            ),
+            RegistryType::Raw => keys.extend(
+                config
+                    .raw
+                    .proxies
+                    .values()
+                    .map(|entry| upstream_key(rt.as_str(), entry.url())),
             ),
             // The package source under the format's key, search and autocomplete under the
             // keys of their own hosts.
@@ -1213,8 +1220,8 @@ mod tests {
         assert!(cb.health_snapshot("py").is_none(), "format matched whole");
     }
 
-    /// Startup series: per configured upstream for Docker, PyPI, npm, Maven and Composer, the format
-    /// name for the rest — never a format-named series that cannot move.
+    /// Startup series: per configured upstream for Docker, PyPI, npm, Maven, Composer and Raw, the
+    /// format name for the rest — never a format-named series that cannot move.
     #[test]
     fn initial_gauge_keys_follow_the_breaker_keys() {
         let mut config = crate::config::Config::default();
@@ -1231,7 +1238,12 @@ mod tests {
             prefix: None,
             namespaces: Vec::new(),
         }];
+        config.raw.proxies.insert(
+            "hashicorp".into(),
+            crate::config::RepoProxyEntry::Simple("https://releases.hashicorp.com/".into()),
+        );
         let keys = initial_gauge_keys(&config);
+        assert!(keys.contains(&"raw:https://releases.hashicorp.com".to_string()));
         assert!(keys.contains(&"pypi:https://pypi.org/simple".to_string()));
         assert!(keys.contains(&"docker:https://registry-1.docker.io".to_string()));
         assert!(keys.contains(&"npm:https://registry.npmjs.org".to_string()));
@@ -1255,7 +1267,8 @@ mod tests {
                 || k == "docker"
                 || k == "npm"
                 || k == "maven"
-                || k == "composer"),
+                || k == "composer"
+                || k == "raw"),
             "{keys:?}"
         );
     }

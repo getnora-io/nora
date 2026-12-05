@@ -56,8 +56,9 @@ pub async fn migrate(
         .map_err(|e| format!("failed to list source: {e}"))?;
     // npm cache provenance (#1055) and first-seen times sit under internal prefixes that
     // list() hides; without them the destination refetches every owned-scope object from
-    // its owner, and every npm release age starts over.
-    for prefix in crate::registry::npm::INTERNAL_PREFIXES {
+    // its owner, every npm release age starts over, and a raw proxied path takes whatever
+    // its upstream serves next.
+    for prefix in crate::registry::INTERNAL_PREFIXES {
         keys.extend(
             from.list_internal(prefix)
                 .await
