@@ -237,8 +237,9 @@ second `GET` is the same file from storage.
 - A global `curation.min_release_age` is refused at startup while `[raw.proxies]` is set, even with
   a quarantine: an upstream file has no publish date NORA reads.
 - Parallel first requests for one file share one upstream download while `server.proxy_coalesce`
-  is on (the default); the others wait for it and are served the stored file. A request whose
-  download failed answers with its own failure, and one that waited on it downloads on its own.
+  is on (the default); the others wait for it and are served the stored file. When that download
+  is refused (413, 502, a differing sha-256, …), each request that waited gets the same status and
+  text and asks no upstream itself; one that waited past its budget downloads on its own.
   With `server.proxy_coalesce = false` each request downloads, and the first stored copy is kept.
 
 ## RubyGems

@@ -255,7 +255,7 @@ fn upstream_auth_header(
 /// with `Retry-After` (#1198). An upstream that rate-limited NORA may have the artifact and can
 /// be asked again soon: that decides the miss over every other answer, as a 429 with the
 /// shortest `Retry-After` among them, since clients retry a 429 and not a 5xx (#1191).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct UpstreamMiss {
     not_found: bool,
     failed: bool,
