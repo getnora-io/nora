@@ -303,19 +303,16 @@ fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
 /// index stale, as `gc_pass` does. A pass that found versions to delete leaves one audit
 /// entry: `retention-apply` when it deleted them, `retention-dry-run` when `dry_run` only
 /// planned it, so the trail never records a deletion that did not happen.
-#[allow(clippy::too_many_arguments)]
 async fn retention_pass(
     storage: &Storage,
     publish_locks: &PublishLocks,
     repo_index: &RepoIndex,
     signer: Option<&signing::RepoSigner>,
-    rules: &[config::RetentionRule],
-    dry_run: bool,
-    raw_proxies: &std::collections::BTreeMap<String, config::RepoProxyEntry>,
+    run: retention::RetentionRun<'_>,
     audit: &AuditLog,
 ) -> retention::RetentionResult {
-    let result =
-        retention::run_retention(storage, publish_locks, signer, rules, dry_run, raw_proxies).await;
+    let dry_run = run.dry_run;
+    let result = retention::run_retention(storage, publish_locks, signer, run).await;
     if !dry_run && result.deleted_keys > 0 {
         repo_index.invalidate_all();
     }
@@ -2389,9 +2386,11 @@ async fn run(
                 &storage,
                 &cli_publish_locks,
                 None,
-                &config.retention.rules,
-                true,
-                &config.raw.proxies,
+                retention::RetentionRun {
+                    rules: &config.retention.rules,
+                    dry_run: true,
+                    raw_proxies: &config.raw.proxies,
+                },
             )
             .await;
             println!("Retention Plan (dry-run):");
@@ -2420,9 +2419,11 @@ async fn run(
                     &storage,
                     &cli_publish_locks,
                     None,
-                    &config.retention.rules,
-                    true,
-                    &config.raw.proxies,
+                    retention::RetentionRun {
+                        rules: &config.retention.rules,
+                        dry_run: true,
+                        raw_proxies: &config.raw.proxies,
+                    },
                 )
                 .await;
                 println!("Retention Plan:");
@@ -2460,9 +2461,11 @@ async fn run(
                     &storage,
                     &cli_publish_locks,
                     signer.as_deref(),
-                    &config.retention.rules,
-                    false,
-                    &config.raw.proxies,
+                    retention::RetentionRun {
+                        rules: &config.retention.rules,
+                        dry_run: false,
+                        raw_proxies: &config.raw.proxies,
+                    },
                 )
                 .await;
                 println!("Retention Applied:");
@@ -3807,9 +3810,11 @@ async fn run_server(
                         &publish_locks,
                         &repo_index,
                         signer.as_deref(),
-                        &rules,
-                        dry_run,
-                        &raw_proxies,
+                        retention::RetentionRun {
+                            rules: &rules,
+                            dry_run,
+                            raw_proxies: &raw_proxies,
+                        },
                         &audit,
                     )
                     .await;
@@ -6263,9 +6268,11 @@ mod cleanup_pass_tests {
             &locks(),
             &index,
             None,
-            &rules,
-            false,
-            &Default::default(),
+            retention::RetentionRun {
+                rules: &rules,
+                dry_run: false,
+                raw_proxies: &std::collections::BTreeMap::new(),
+            },
             &audit,
         )
         .await;
@@ -6315,9 +6322,11 @@ mod cleanup_pass_tests {
             &locks(),
             &RepoIndex::new(),
             None,
-            rules,
-            dry_run,
-            &Default::default(),
+            retention::RetentionRun {
+                rules,
+                dry_run,
+                raw_proxies: &std::collections::BTreeMap::new(),
+            },
             &audit,
         )
         .await;

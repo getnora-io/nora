@@ -873,6 +873,25 @@ pub struct RetentionResult {
     pub plans: Vec<(String, Vec<DeletionPlan>)>,
 }
 
+/// What one retention run applies: the rules, whether it only plans, and the `[raw.proxies]`
+/// prefixes whose files it leaves.
+#[derive(Clone, Copy)]
+pub struct RetentionRun<'a> {
+    pub rules: &'a [RetentionRule],
+    pub dry_run: bool,
+    pub raw_proxies: &'a BTreeMap<String, RepoProxyEntry>,
+}
+
+#[cfg(test)]
+fn hosted(rules: &[RetentionRule], dry_run: bool) -> RetentionRun<'_> {
+    const NO_PROXIES: &BTreeMap<String, RepoProxyEntry> = &BTreeMap::new();
+    RetentionRun {
+        rules,
+        dry_run,
+        raw_proxies: NO_PROXIES,
+    }
+}
+
 /// Run retention across all registries.
 ///
 /// `publish_locks` serializes deletions with concurrent publish operations
@@ -882,9 +901,11 @@ pub async fn run_retention(
     storage: &Storage,
     publish_locks: &PublishLocks,
     signer: Option<&crate::signing::RepoSigner>,
-    rules: &[RetentionRule],
-    dry_run: bool,
-    raw_proxies: &BTreeMap<String, RepoProxyEntry>,
+    RetentionRun {
+        rules,
+        dry_run,
+        raw_proxies,
+    }: RetentionRun<'_>,
 ) -> RetentionResult {
     let start = Instant::now();
     let now = SystemTime::now()
@@ -2172,15 +2193,8 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = super::run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            true,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            super::run_retention(&storage, &test_publish_locks(), None, hosted(&rules, true)).await;
         assert_eq!(
             result.planned, 1,
             "exactly 1 tag should be planned for deletion"
@@ -2219,15 +2233,8 @@ mod tests {
             include_tags: Vec::new(),
             exclude_tags: vec![],
         }];
-        let result = super::run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            true,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            super::run_retention(&storage, &test_publish_locks(), None, hosted(&rules, true)).await;
         assert_eq!(
             result.planned, 1,
             "one real tag planned; the .stats.json sidecar is not a tag"
@@ -2274,15 +2281,8 @@ mod tests {
             include_tags: Vec::new(),
             exclude_tags: vec![],
         }];
-        let result = super::run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            true,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            super::run_retention(&storage, &test_publish_locks(), None, hosted(&rules, true)).await;
         assert_eq!(result.planned, 1, "1 of 4 tags deleted with keep_last=3");
     }
 
@@ -2316,15 +2316,8 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            false,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            run_retention(&storage, &test_publish_locks(), None, hosted(&rules, false)).await;
         assert_eq!(result.planned, 2); // 1.0 and 2.0 deleted, 3.0 kept
         assert!(storage
             .get("maven/com/example/lib/3.0/lib-3.0.jar")
@@ -2376,15 +2369,8 @@ mod tests {
             include_tags: Vec::new(),
             exclude_tags: vec![],
         }];
-        let result = run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            false,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            run_retention(&storage, &test_publish_locks(), None, hosted(&rules, false)).await;
         for key in service {
             assert!(storage.get(key).await.is_ok(), "{key} pruned");
         }
@@ -2414,15 +2400,8 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            true,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            run_retention(&storage, &test_publish_locks(), None, hosted(&rules, true)).await;
         assert_eq!(result.planned, 1);
         assert_eq!(result.deleted_keys, 0); // dry run
                                             // Both still exist
@@ -2450,15 +2429,8 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            false,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            run_retention(&storage, &test_publish_locks(), None, hosted(&rules, false)).await;
         assert_eq!(result.planned, 0);
     }
 
@@ -2485,15 +2457,8 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            false,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            run_retention(&storage, &test_publish_locks(), None, hosted(&rules, false)).await;
         assert!(result.planned >= 1); // at least 1.0 deleted
     }
 
@@ -2533,15 +2498,8 @@ mod tests {
             exclude_tags: vec![],
         }];
 
-        let result = run_retention(
-            &storage,
-            &test_publish_locks(),
-            None,
-            &rules,
-            false,
-            &Default::default(),
-        )
-        .await;
+        let result =
+            run_retention(&storage, &test_publish_locks(), None, hosted(&rules, false)).await;
         assert_eq!(result.planned, 2); // v1.0.0 and v2.0.0 deleted
         assert_eq!(result.deleted_keys, 6); // 3 files per version * 2
                                             // v3.0.0 kept (newest by name tiebreaker)
@@ -2640,9 +2598,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 2, "two of three versions dominated");
@@ -2718,9 +2674,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            true,
-            &Default::default(),
+            hosted(&rules, true),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -2735,9 +2689,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -2767,9 +2719,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
 
@@ -2874,9 +2824,7 @@ mod format_retention_tests {
             storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 2, "keep_last=2 of four files");
@@ -2972,9 +2920,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 2, "keep_last=2 of four versions");
@@ -3034,9 +2980,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
 
@@ -3086,9 +3030,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
 
@@ -3208,9 +3150,7 @@ mod format_retention_tests {
             storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -3242,9 +3182,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 1, "keep_last=1 of two cached tarballs");
@@ -3299,9 +3237,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -3349,9 +3285,7 @@ mod format_retention_tests {
             storage,
             &ctx.state.publish_locks,
             None,
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
 
@@ -3402,9 +3336,7 @@ mod format_retention_tests {
             storage,
             &ctx.state.publish_locks,
             None,
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
 
@@ -3513,9 +3445,7 @@ mod format_retention_tests {
             storage,
             &ctx.state.publish_locks,
             None,
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(
@@ -3549,9 +3479,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(
@@ -3599,9 +3527,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(
@@ -3637,9 +3563,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             ctx.state.signer.as_deref(),
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 1, "only jammy exceeds keep_last");
@@ -3727,9 +3651,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &wildcard,
-            false,
-            &Default::default(),
+            hosted(&wildcard, false),
         )
         .await;
         assert_eq!(result.planned, 0);
@@ -3741,9 +3663,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 2);
@@ -3794,9 +3714,11 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &rules,
-            false,
-            &raw_proxies,
+            RetentionRun {
+                rules: &rules,
+                dry_run: false,
+                raw_proxies: &raw_proxies,
+            },
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -3821,7 +3743,7 @@ mod format_retention_tests {
             ctx.state.storage.put(k, b"data").await.unwrap();
         }
 
-        let groups = collect_raw_versions(&ctx.state.storage, &Default::default()).await;
+        let groups = collect_raw_versions(&ctx.state.storage, &BTreeMap::new()).await;
         let stream = groups.iter().find(|(g, _)| g == "raw:stream").unwrap();
         assert_eq!(stream.1.len(), 2, "two prefix versions");
         assert!(
@@ -3834,9 +3756,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &rules,
-            false,
-            &Default::default(),
+            hosted(&rules, false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -3890,9 +3810,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[rule],
-            false,
-            &Default::default(),
+            hosted(&[rule], false),
         )
         .await;
         assert_eq!(result.planned, PRERELEASES.len(), "{:?}", result.plans);
@@ -4002,9 +3920,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[maven_rule("*-rc*")],
-            false,
-            &Default::default(),
+            hosted(&[maven_rule("*-rc*")], false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4068,9 +3984,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[maven_rule("*-SNAPSHOT")],
-            false,
-            &Default::default(),
+            hosted(&[maven_rule("*-SNAPSHOT")], false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4158,9 +4072,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[maven_rule("*-rc*")],
-            false,
-            &Default::default(),
+            hosted(&[maven_rule("*-rc*")], false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4196,9 +4108,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[maven_rule("*-rc*")],
-            false,
-            &Default::default(),
+            hosted(&[maven_rule("*-rc*")], false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4235,9 +4145,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[keep_one],
-            false,
-            &Default::default(),
+            hosted(&[keep_one], false),
         )
         .await;
         assert_eq!(result.planned, 2, "one version of each artifact");
@@ -4274,9 +4182,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[rule],
-            false,
-            &Default::default(),
+            hosted(&[rule], false),
         )
         .await;
         assert_eq!(result.planned, 1, "version `tools` of com.example:lib");
@@ -4316,9 +4222,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[rule],
-            false,
-            &Default::default(),
+            hosted(&[rule], false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4373,9 +4277,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[maven_rule("*-SNAPSHOT")],
-            false,
-            &Default::default(),
+            hosted(&[maven_rule("*-SNAPSHOT")], false),
         )
         .await;
         assert_eq!(result.planned, 1, "only the SNAPSHOT of com.example:lib");
@@ -4628,9 +4530,7 @@ mod format_retention_tests {
             storage,
             &ctx.state.publish_locks,
             None,
-            &[maven_rule("*-SNAPSHOT")],
-            false,
-            &Default::default(),
+            hosted(&[maven_rule("*-SNAPSHOT")], false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4670,9 +4570,7 @@ mod format_retention_tests {
             storage,
             &ctx.state.publish_locks,
             None,
-            &[maven_rule("1.0")],
-            false,
-            &Default::default(),
+            hosted(&[maven_rule("1.0")], false),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -4710,9 +4608,7 @@ mod format_retention_tests {
             &ctx.state.storage,
             &ctx.state.publish_locks,
             None,
-            &[maven_rule("*-rc*")],
-            true,
-            &Default::default(),
+            hosted(&[maven_rule("*-rc*")], true),
         )
         .await;
         assert_eq!(result.planned, 1);
@@ -5068,15 +4964,7 @@ mod upload_racing_retention {
                 ctx.state.signer.clone(),
             );
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             // Retention read the old sidecar: its plan takes the package, whatever runs next.
             planned_from.answered().await;
@@ -5261,15 +5149,7 @@ mod upload_racing_retention {
             );
             let rules = vec![snapshots];
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             // Retention deletes the jar first, then waits for the `.md5` lock.
             while ctx.state.storage.stat(&package).await.is_some() && !retention.is_finished() {
@@ -5360,15 +5240,7 @@ mod upload_racing_retention {
             );
             let rules = vec![snapshots];
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             // Both versions' files were read (stat of each `.sha512`): the plan is made.
             planned_from.answered().await;
@@ -5478,15 +5350,7 @@ mod upload_racing_retention {
             );
             let rules = vec![snapshots];
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             // Both versions' files were read (stat of each `.sha512`): the plan is made.
             planned_from.answered().await;
@@ -5570,15 +5434,7 @@ mod upload_racing_retention {
             );
             let rules = vec![snapshots];
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             // Retention deletes the jar first, then waits for the `.md5` lock.
             while ctx.state.storage.stat(&package).await.is_some() && !retention.is_finished() {
@@ -5683,9 +5539,10 @@ mod upload_racing_retention {
                 &ctx.state.storage,
                 &ctx.state.publish_locks,
                 ctx.state.signer.as_deref(),
-                &[rule("rpm", Some(1), None), rule("deb", Some(1), None)],
-                false,
-                &Default::default(),
+                hosted(
+                    &[rule("rpm", Some(1), None), rule("deb", Some(1), None)],
+                    false,
+                ),
             ),
         )
         .await
@@ -5776,15 +5633,7 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
                 ctx.state.signer.clone(),
             );
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             // Retention deletes the file first, then waits for the record's lock.
             while ctx.state.storage.stat(&file_key).await.is_some() && !retention.is_finished() {
@@ -5878,15 +5727,7 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             );
             let rules = vec![rule("pypi", Some(0), None)];
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             // The file's age was read (its stat): the plan is made.
             planned_from.answered().await;
@@ -5967,15 +5808,7 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             );
             let rules = vec![rule("pypi", Some(0), None)];
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             planned_from.answered().await;
             held.release();
@@ -6041,15 +5874,7 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             );
             let rules = vec![rule("raw", Some(1), None)];
             let retention = tokio::spawn(async move {
-                run_retention(
-                    &storage,
-                    &locks,
-                    signer.as_deref(),
-                    &rules,
-                    false,
-                    &Default::default(),
-                )
-                .await
+                run_retention(&storage, &locks, signer.as_deref(), hosted(&rules, false)).await
             });
             // Unserialized, retention deletes the key within milliseconds; serialized, it waits
             // for the key's lock, and this wait is spent.
