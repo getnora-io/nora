@@ -28,6 +28,13 @@ pub(crate) mod terraform;
 #[cfg(test)]
 mod ns_isolation_metadata_tests;
 
+/// The internal state carried by backup and migrate along with what `list()` shows.
+pub(crate) const INTERNAL_PREFIXES: &[&str] = &[
+    npm::ORIGINS_PREFIX,
+    npm::FIRST_SEEN_PREFIX,
+    raw::PIN_RECORD_PREFIX,
+];
+
 pub use ansible::routes as ansible_routes;
 pub(crate) use cargo_registry::canonical_crate_name;
 pub use cargo_registry::rebuild_crate_name_records as rebuild_cargo_name_records;

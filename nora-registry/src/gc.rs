@@ -4410,7 +4410,7 @@ mod incomplete_listing {
         let (storage, probe) =
             crate::test_helpers::mutation_probe(dir.path().join("data").to_str().unwrap());
         storage.put("raw/a.txt", b"a").await.unwrap();
-        let internal = crate::registry::npm::INTERNAL_PREFIXES[0];
+        let internal = crate::registry::INTERNAL_PREFIXES[0];
         probe.fail_listings_of(internal).await;
 
         let out = dir.path().join("backup.tar.gz");

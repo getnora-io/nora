@@ -35,6 +35,41 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/reindex", post(reindex))
         .route("/api/v1/admin/tokens", post(admin_create_token))
+        .route("/api/v1/admin/raw/unpin", post(raw_unpin))
+}
+
+#[derive(Deserialize)]
+struct UnpinQuery {
+    path: String,
+}
+
+/// Remove the sha-256 recorded at the first download of a raw proxied path, so the next
+/// download stores what the upstream serves then. A stored copy stays.
+async fn raw_unpin(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Query(UnpinQuery { path }): Query<UnpinQuery>,
+) -> Response {
+    use crate::registry::raw;
+    if crate::validation::validate_storage_key(&raw::storage_key(&path)).is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if raw::proxied(&state, &path).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.storage.delete(&raw::pin_record_key(&path)).await {
+        Ok(()) => {
+            state
+                .audit
+                .log(AuditEntry::new("unpin", &user.0, &path, "raw", ""));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(crate::storage::StorageError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, path = %path, "Failed to remove the recorded sha-256 of a raw proxied path");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -535,5 +570,110 @@ mod tests {
             .await,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    // ── raw proxy: clearing the recorded sha-256 (POST /api/v1/admin/raw/unpin) ──
+
+    async fn proxied_with_auth(body: &'static [u8]) -> (TestContext, wiremock::MockServer) {
+        let upstream = wiremock::MockServer::start().await;
+        serve_upstream(&upstream, body).await;
+        let url = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_and_config(&[], move |cfg| {
+            cfg.raw
+                .proxies
+                .insert("up".into(), crate::config::RepoProxyEntry::Simple(url));
+        });
+        (ctx, upstream)
+    }
+
+    async fn serve_upstream(upstream: &wiremock::MockServer, body: &'static [u8]) {
+        upstream.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .mount(upstream)
+            .await;
+    }
+
+    async fn with_bearer(
+        ctx: &TestContext,
+        method: Method,
+        uri: &str,
+        token: &str,
+    ) -> axum::http::Response<axum::body::Body> {
+        let auth = format!("Bearer {token}");
+        send_with_headers(&ctx.app, method, uri, vec![("Authorization", &auth)], "").await
+    }
+
+    fn sha256(body: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(body))
+    }
+
+    const UNPIN_URI: &str = "/api/v1/admin/raw/unpin?path=up/tool.zip";
+
+    #[tokio::test]
+    async fn after_unpin_other_upstream_bytes_are_stored_and_recorded() {
+        let (ctx, upstream) = proxied_with_auth(b"old").await;
+        let admin = mint(&ctx, Role::Admin);
+        let record = crate::registry::raw::pin_record_key("up/tool.zip");
+
+        let get = with_bearer(&ctx, Method::GET, "/raw/up/tool.zip", &admin).await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(
+            post_bearer(&ctx, UNPIN_URI, &admin).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_some());
+        assert_eq!(
+            post_bearer(&ctx, UNPIN_URI, &admin).await,
+            StatusCode::NOT_FOUND
+        );
+
+        serve_upstream(&upstream, b"new").await;
+        let delete = with_bearer(&ctx, Method::DELETE, "/raw/up/tool.zip", &admin).await;
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+        let get = with_bearer(&ctx, Method::GET, "/raw/up/tool.zip", &admin).await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(&crate::test_helpers::body_bytes(get).await[..], b"new");
+        assert_eq!(
+            &ctx.state.storage.get(&record).await.unwrap()[..],
+            sha256(b"new").as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn unpin_without_an_admin_token_is_refused_and_keeps_the_record() {
+        let (ctx, _upstream) = proxied_with_auth(b"old").await;
+        let admin = mint(&ctx, Role::Admin);
+        let write = mint(&ctx, Role::Write);
+        let get = with_bearer(&ctx, Method::GET, "/raw/up/tool.zip", &admin).await;
+        assert_eq!(get.status(), StatusCode::OK);
+
+        assert_eq!(
+            post_bearer(&ctx, UNPIN_URI, &write).await,
+            StatusCode::FORBIDDEN
+        );
+        let anonymous = send(&ctx.app, Method::POST, UNPIN_URI, "").await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert!(ctx
+            .state
+            .storage
+            .stat(&crate::registry::raw::pin_record_key("up/tool.zip"))
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn unpin_outside_a_proxied_prefix_is_404_and_a_bad_path_is_400() {
+        let (ctx, _upstream) = proxied_with_auth(b"old").await;
+        let admin = mint(&ctx, Role::Admin);
+        for (path, status) in [
+            ("mine/tool.zip", StatusCode::NOT_FOUND),
+            ("up/never.zip", StatusCode::NOT_FOUND),
+            ("up/../tool.zip", StatusCode::BAD_REQUEST),
+        ] {
+            let uri = format!("/api/v1/admin/raw/unpin?path={path}");
+            assert_eq!(post_bearer(&ctx, &uri, &admin).await, status, "{path}");
+        }
     }
 }
