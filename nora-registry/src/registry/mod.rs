@@ -1067,6 +1067,7 @@ pub(crate) struct Spooled {
 
 struct Download {
     response: reqwest::Response,
+    spool: spool::SpoolFile,
     sender: tokio::sync::oneshot::Sender<Filled>,
     store: bool,
 }
@@ -1329,8 +1330,8 @@ impl RepoProxyFile<'_> {
                 )
             }
         };
-        filled.await.map_err(|_| {
-            tracing::error!(registry = self.registry, key = %self.key, "upstream package download ended with no result");
+        filled.await.map_err(|e| {
+            tracing::error!(registry = self.registry, key = %self.key, error = %e, "upstream package download ended with no result");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         })
     }
@@ -1348,13 +1349,56 @@ impl RepoProxyFile<'_> {
         if response.content_length().is_some_and(|len| len > limit) {
             return Err(upstream_too_large(self.registry, &self.url, limit));
         }
+        let spool =
+            match spool::SpoolFile::create(&stream_temp_dir(&self.state.config.storage.path)).await
+            {
+                Ok(spool) => spool,
+                Err(e) => return Err(self.pass_through(response, limit, &e)),
+            };
         let (sender, filled) = tokio::sync::oneshot::channel();
         let download = Download {
             response,
+            spool,
             sender,
             store: !crate::skip_cache_write(&self.key),
         };
         Ok((futures::FutureExt::shared(filled), download))
+    }
+
+    fn pass_through(&self, response: reqwest::Response, limit: u64, e: &ProxyError) -> Response {
+        if !matches!(
+            self.quarantine().0,
+            crate::digest_quarantine::QuarantineMode::Off
+        ) {
+            tracing::error!(registry = self.registry, key = %self.key, error = ?e, "Failed to create upstream package temp file");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        tracing::error!(registry = self.registry, key = %self.key, error = ?e, "Failed to create upstream package temp file, serving the package from the upstream, not stored");
+        self.record(RepoPull::ProxyFetch);
+        let length = response.content_length();
+        let mut sent: u64 = 0;
+        let body = Body::from_stream(response.bytes_stream().map(move |chunk| {
+            let chunk = chunk.map_err(std::io::Error::other)?;
+            sent = sent.saturating_add(chunk.len() as u64);
+            if sent > limit {
+                return Err(std::io::Error::other("upstream body passes max_file_size"));
+            }
+            Ok(chunk)
+        }));
+        let mut response = (
+            [(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static(self.content_type),
+            )],
+            body,
+        )
+            .into_response();
+        if let Some(length) = length {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, header::HeaderValue::from(length));
+        }
+        response
     }
 
     fn spawn_fill(
@@ -1368,10 +1412,12 @@ impl RepoProxyFile<'_> {
         self.state.cache_writes.spawn(registry, async move {
             let Download {
                 response,
+                spool,
                 sender,
                 store,
             } = download;
-            let filled = fill_package(&state, (registry, &key), (response, limit), store).await;
+            let filled =
+                fill_package(&state, (registry, &key), (response, spool, limit), store).await;
             drop(lease);
             let _ = sender.send(filled);
         });
@@ -1381,16 +1427,9 @@ impl RepoProxyFile<'_> {
 async fn fill_package(
     state: &AppState,
     (registry, key): (&'static str, &str),
-    (response, limit): (reqwest::Response, u64),
+    (response, spool, limit): (reqwest::Response, spool::SpoolFile, u64),
     store: bool,
 ) -> Filled {
-    let spool = match spool::SpoolFile::create(&stream_temp_dir(&state.config.storage.path)).await {
-        Ok(spool) => spool,
-        Err(e) => {
-            tracing::error!(registry, key, error = ?e, "Failed to create upstream package temp file");
-            return Filled::Refused(Refusal::NotStored);
-        }
-    };
     let spool::SpoolFile { path, file, guard } = spool;
     let sha256 = match spool::write_spool(response, file, limit).await {
         Ok(sha256) => sha256,
