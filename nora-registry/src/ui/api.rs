@@ -586,7 +586,11 @@ pub fn maven_dir_listing(index: &[RepoInfo], path: &str) -> (Vec<RepoInfo>, bool
 /// The files of one Maven directory with their sizes, from one listing that carries them.
 pub async fn get_maven_detail(storage: &Storage, path: &str) -> MavenDetail {
     let prefix = format!("maven/{}/", path);
-    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
+    let listed = storage.list_with_meta(&prefix).await;
+    let entries = listed.unwrap_or_else(|e| {
+        tracing::warn!(prefix = %prefix, error = %e.operator_detail(), "ui: maven directory not listed");
+        Vec::new()
+    });
 
     let artifacts = entries
         .into_iter()
@@ -621,7 +625,7 @@ impl Listed {
         let listed = match storage.list_with_meta_as_read(prefix).await {
             Ok(listed) => listed,
             Err(e) => {
-                tracing::warn!(prefix, error = %e, "listing failed; the page reads each file's metadata instead");
+                tracing::warn!(prefix, error = %e.operator_detail(), "listing failed; the page reads each file's metadata instead");
                 return None;
             }
         };
@@ -2585,5 +2589,44 @@ mod userinfo_tests {
         ] {
             assert_eq!(shown_address(form), None, "{form}");
         }
+    }
+}
+
+#[cfg(test)]
+mod maven_detail_over_an_unreadable_directory {
+    //! A Maven page whose directory cannot be read in full logs the directory for the operator
+    //! and shows no path (P1).
+    use crate::test_helpers::{body_bytes, create_test_context_with_storage, send, LogCapture};
+    use axum::http::Method;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn the_unreadable_directory_is_in_the_log_not_in_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new_local(dir.path().to_str().unwrap());
+        storage
+            .put("maven/com/example/lib/1.0/lib-1.0.jar", b"jar")
+            .await
+            .unwrap();
+        let sub = dir.path().join("maven/com/example/lib/1.0/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ctx = create_test_context_with_storage(storage);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&sub).is_err();
+        let (capture, guard) = LogCapture::start();
+        let page = send(&ctx.app, Method::GET, "/ui/maven/com/example/lib/1.0", "").await;
+        let body = String::from_utf8_lossy(&body_bytes(page).await).into_owned();
+        drop(guard);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        assert!(!body.contains("1.0/sub"), "no path in the page");
+        // The page's own line names the directory (the index rebuild logs it too, apart).
+        let log = capture.text();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("ui: maven directory not listed")
+                    && line.contains("maven/com/example/lib/1.0/sub")),
+            "path in the page's log line: {log}"
+        );
     }
 }

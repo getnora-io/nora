@@ -404,7 +404,7 @@ mod tests {
             matches!(get, Some(StorageError::Unavailable(Unanswered::Timeout(_)))),
             "{get:?}"
         );
-        for err in [reader, range, list] {
+        for err in [reader, range] {
             assert!(
                 matches!(
                     err,
@@ -412,6 +412,15 @@ mod tests {
                 ),
                 "{err:?}"
             );
+        }
+        // A listing the store left unanswered is incomplete, with why (P1).
+        match &list {
+            Some(StorageError::ListIncomplete {
+                kind: std::io::ErrorKind::TimedOut,
+                cause: Some(cause),
+                ..
+            }) if cause.contains(&Unanswered::EarlierInThisRequest.to_string()) => {}
+            other => panic!("{other:?}"),
         }
         assert!(stat.is_none());
     }

@@ -88,6 +88,60 @@ pub enum StorageError {
     /// refused because it has not answered since it last failed to (#1182).
     #[error("Storage unavailable: {0}")]
     Unavailable(#[from] answer::Unanswered),
+
+    /// A listing could not read part of what it walks — a directory, a directory entry or an
+    /// entry's metadata — so what it would return is not every key under the prefix. A listing
+    /// never answers in part (P1). The message names no path, so an HTTP body built from it
+    /// shows none; [`StorageError::operator_detail`] names the directory for logs and the CLI.
+    #[error("Storage listing incomplete: a directory in the store could not be read ({kind})")]
+    ListIncomplete {
+        /// The directory or entry, relative to the store root (`.` for the root itself); for an
+        /// object store, the prefix listed.
+        dir: String,
+        kind: std::io::ErrorKind,
+        /// What an object store answered when its listing stopped before the last page; `None`
+        /// for a local store, whose directories `dir` names.
+        cause: Option<String>,
+    },
+
+    /// The store itself is not there to be read in full: its directory does not exist, is a
+    /// dangling link, is not a directory, or cannot be examined. An operation that stands for
+    /// "everything stored" (backup, migrate) refuses on it rather than take it for an empty
+    /// store (P1). The message names no path; [`StorageError::operator_detail`] does.
+    #[error("Storage not found: the store directory is missing or not a directory ({kind})")]
+    StoreAbsent {
+        /// The store's path as configured.
+        path: String,
+        kind: std::io::ErrorKind,
+    },
+}
+
+impl StorageError {
+    /// The error as the operator reads it in a log or on the command line: for a listing that
+    /// could not read part of the store, the directory and what to do about it. Not for an
+    /// HTTP body, which names no path.
+    pub fn operator_detail(&self) -> String {
+        match self {
+            StorageError::ListIncomplete {
+                dir,
+                cause: Some(cause),
+                ..
+            } => format!(
+                "the listing of {dir} on the object store stopped before its last page \
+                 ({cause}); nothing of that listing is used"
+            ),
+            StorageError::ListIncomplete { dir, kind, .. } => format!(
+                "the store directory {dir} could not be read ({kind}); the whole store must be \
+                 readable by the user the service runs as. If it is lost+found or another \
+                 directory of the volume itself, move the store into a subdirectory of the volume"
+            ),
+            StorageError::StoreAbsent { path, kind } => format!(
+                "the store {path} is missing or not a directory ({kind}); check storage.path and \
+                 that its volume is mounted"
+            ),
+            other => other.to_string(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -190,6 +244,14 @@ pub trait StorageBackend: Send + Sync {
         })
     }
     async fn health_check(&self) -> bool;
+    /// Whether the store itself is there to be read in full, for an operation that stands for
+    /// "everything stored" — a backup that replaces the last archive, a migration that fills a
+    /// destination. The local backend requires its directory to exist and be a directory (a
+    /// missing one, a dangling link, a file are refusals, not an empty store, P1); backends
+    /// whose listing already fails on a missing store (an object store's bucket) answer Ok.
+    async fn require_present(&self) -> Result<()> {
+        Ok(())
+    }
     /// Total size of all stored artifacts in bytes
     async fn total_size(&self) -> u64;
     fn backend_name(&self) -> &'static str;
@@ -672,6 +734,11 @@ impl Storage {
 
     pub fn backend_name(&self) -> &'static str {
         self.inner.backend_name()
+    }
+
+    /// The store is there to be read in full, see [`StorageBackend::require_present`].
+    pub async fn require_present(&self) -> Result<()> {
+        self.inner.require_present().await
     }
 
     /// The recorded SHA-256 pin for a storage key, or `None` when the object

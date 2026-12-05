@@ -127,9 +127,70 @@ pub struct GcResult {
     pub docker_mark_failed: bool,
     /// Proxy-cache eviction result (#866).
     pub proxy_cache_eviction: ProxyCacheEviction,
+    /// What became of each phase of the pass, in the order they ran (P1).
+    pub phases: Vec<PhaseOutcome>,
+    /// Report-only prefixes whose listing failed: their file count is not known, not zero.
+    pub uncounted: Vec<String>,
+}
+
+/// Why a GC phase took nothing out of the store this pass (P1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhaseSkip {
+    /// A listing the phase needs failed: what it would remove is not known. `detail` names
+    /// the directory, for the operator (logs and CLI only).
+    Listing { prefix: String, detail: String },
+    /// The Docker manifest graph could not be read in full: a manifest failed to read or parse.
+    IncompleteGraph { key: String },
+    /// Turned off by configuration.
+    Disabled,
+}
+
+impl std::fmt::Display for PhaseSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PhaseSkip::Listing { prefix, detail } => {
+                write!(f, "listing {prefix} failed: {detail}")
+            }
+            PhaseSkip::IncompleteGraph { key } => {
+                write!(f, "manifest graph incomplete ({key} could not be read)")
+            }
+            PhaseSkip::Disabled => write!(f, "disabled"),
+        }
+    }
+}
+
+/// One phase of a GC pass: its name and, if it took nothing out, why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseOutcome {
+    pub phase: &'static str,
+    pub skipped: Option<PhaseSkip>,
+}
+
+/// A listing a phase needs failed: logged with the directory, and the phase is skipped.
+fn listing_skip(prefix: &str, e: &crate::storage::StorageError) -> PhaseSkip {
+    let detail = e.operator_detail();
+    tracing::error!(prefix, error = %detail, "GC: listing failed; the phase removes nothing");
+    PhaseSkip::Listing {
+        prefix: prefix.to_string(),
+        detail,
+    }
 }
 
 impl GcResult {
+    /// Phases skipped because their input could not be read in full — a pass that did not
+    /// check what it was meant to (CLI exit 1, scheduler "incomplete").
+    pub fn failed_phases(&self) -> impl Iterator<Item = (&'static str, &PhaseSkip)> {
+        self.phases.iter().filter_map(|p| match &p.skipped {
+            Some(PhaseSkip::Disabled) | None => None,
+            Some(skip) => Some((p.phase, skip)),
+        })
+    }
+
+    /// Whether any phase was skipped for an input it could not read.
+    pub fn incomplete(&self) -> bool {
+        self.failed_phases().next().is_some()
+    }
+
     /// Whether the pass took anything out of the store: orphans, metadata phantoms or
     /// proxy-cache files. In a dry run the counters are what would go, so the caller asks
     /// only of a pass that applied.
@@ -171,31 +232,48 @@ pub async fn run_gc(
     let mut all_orphans: Vec<String> = Vec::new();
     let mut total_candidates = 0usize;
 
-    // Docker orphan detection (existing logic)
-    let docker_result = detect_docker_orphans(storage).await;
-    total_candidates += docker_result.total;
-    let docker_mark_failed = docker_result.failed;
-    all_orphans.extend(docker_result.orphans);
+    // Each detector is a phase with its own listings: one whose input could not be read in
+    // full contributes no candidate, and the others go on (P1).
+    let mut phases: Vec<PhaseOutcome> = Vec::new();
+    let mut take = |phase: &'static str, result: DetectionResult| {
+        total_candidates += result.total;
+        all_orphans.extend(result.orphans);
+        phases.push(PhaseOutcome {
+            phase,
+            skipped: result.skip,
+        });
+    };
 
-    // Checksum orphan detection (Maven, npm, PyPI)
-    let checksum_result = detect_checksum_orphans(storage).await;
-    total_candidates += checksum_result.total;
-    all_orphans.extend(checksum_result.orphans);
+    // Docker orphan detection
+    let docker_result = detect_docker_orphans(storage).await;
+    let docker_mark_failed = docker_result.skip.is_some();
+    take(
+        "docker",
+        DetectionResult {
+            total: docker_result.total,
+            orphans: docker_result.orphans,
+            skip: docker_result.skip,
+        },
+    );
+
+    // Checksum orphan detection: a sidecar and its artifact share a registry prefix, so each
+    // prefix is a phase of its own.
+    for (phase, prefix) in [
+        ("checksum-maven", "maven/"),
+        ("checksum-npm", "npm/"),
+        ("checksum-pypi", "pypi/"),
+    ] {
+        take(phase, detect_checksum_orphans(storage, prefix).await);
+    }
 
     // npm cache provenance sidecars (internal prefix, hidden from list())
-    let origin_result = detect_origin_orphans(storage).await;
-    total_candidates += origin_result.total;
-    all_orphans.extend(origin_result.orphans);
+    take("npm-origin", detect_origin_orphans(storage).await);
 
     // Go incomplete version detection
-    let go_result = detect_go_incomplete_versions(storage).await;
-    total_candidates += go_result.total;
-    all_orphans.extend(go_result.orphans);
+    take("go", detect_go_incomplete_versions(storage).await);
 
     // Cargo index/crate cross-check
-    let cargo_result = detect_cargo_orphans(storage).await;
-    total_candidates += cargo_result.total;
-    all_orphans.extend(cargo_result.orphans);
+    take("cargo", detect_cargo_orphans(storage).await);
 
     info!(
         "Found {} orphans out of {} candidates",
@@ -281,8 +359,9 @@ pub async fn run_gc(
 
     // Metadata phantom cleanup (npm/PyPI) — acquires per-key publish_lock
     // to prevent lost-update race with concurrent publish (#529).
-    let metadata_phantoms_removed =
+    let (metadata_phantoms_removed, phantom_phases) =
         detect_and_clean_metadata_phantoms(storage, publish_locks, dry_run, npm_is_proxy).await;
+    phases.extend(phantom_phases);
     if metadata_phantoms_removed > 0 {
         if !dry_run {
             GC_METADATA_PHANTOMS.inc_by(metadata_phantoms_removed as u64);
@@ -298,12 +377,17 @@ pub async fn run_gc(
     // files that have no sidecar and are not indexes.
     let proxy_cache_eviction =
         evict_proxy_cache(storage, publish_locks, proxy_cache_max_bytes, dry_run).await;
+    phases.push(PhaseOutcome {
+        phase: "proxy-cache",
+        skipped: proxy_cache_eviction.skipped.clone(),
+    });
 
     // Detect registries with data but no GC coverage
     // Raw has no version model and no reference graph — nothing to GC by design
     // Terraform/Pub/Ansible/NuGet store only cached metadata — no orphan graph,
     // but we track them so the GC report shows data exists outside coverage
     let mut uncovered = Vec::new();
+    let mut uncounted = Vec::new();
     for prefix in [
         "raw/",
         "terraform/",
@@ -317,10 +401,14 @@ pub async fn run_gc(
         "cpan/",
         "composer/",
     ] {
-        let keys = storage.list(prefix).await.unwrap_or_else(|e| {
-            tracing::error!("GC: storage.list({}) failed: {}", prefix, e);
-            Vec::new()
-        });
+        let keys = match storage.list(prefix).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::error!(prefix, error = %e.operator_detail(), "GC: listing failed; files not counted");
+                uncounted.push(prefix.to_string());
+                continue;
+            }
+        };
         let count = keys.len();
         if count > 0 {
             let name = prefix.trim_end_matches('/').to_string();
@@ -350,6 +438,8 @@ pub async fn run_gc(
         stat_failures,
         docker_mark_failed,
         proxy_cache_eviction,
+        phases,
+        uncounted,
     }
 }
 
@@ -360,12 +450,25 @@ pub async fn run_gc(
 struct DetectionResult {
     total: usize,
     orphans: Vec<String>,
+    /// Set when the phase's input could not be read in full: then `orphans` is empty.
+    skip: Option<PhaseSkip>,
+}
+
+impl DetectionResult {
+    fn skipped(skip: PhaseSkip) -> Self {
+        Self {
+            total: 0,
+            orphans: Vec::new(),
+            skip: Some(skip),
+        }
+    }
 }
 
 struct DockerDetectionResult {
     total: usize,
     orphans: Vec<String>,
-    failed: bool,
+    /// Set when the manifest graph could not be read in full: then `orphans` is empty.
+    skip: Option<PhaseSkip>,
 }
 
 /// Extract config.digest + layers[].digest into `referenced`, and
@@ -419,7 +522,14 @@ fn is_digest_ref(ref_name: &str) -> bool {
 async fn detect_docker_orphans(storage: &Storage) -> DockerDetectionResult {
     let keys = match storage.list("docker/").await {
         Ok(keys) => keys,
-        Err(_) => return docker_mark_failure(0, "cannot list Docker objects"),
+        Err(e) => {
+            GC_DOCKER_MARK_FAILURES.inc();
+            return DockerDetectionResult {
+                total: 0,
+                orphans: Vec::new(),
+                skip: Some(listing_skip("docker/", &e)),
+            };
+        }
     };
 
     let mut blobs: Vec<String> = Vec::new();
@@ -595,7 +705,7 @@ async fn detect_docker_orphans(storage: &Storage) -> DockerDetectionResult {
     DockerDetectionResult {
         total,
         orphans,
-        failed: false,
+        skip: None,
     }
 }
 
@@ -608,7 +718,9 @@ fn docker_mark_failure(total: usize, key: &str) -> DockerDetectionResult {
     DockerDetectionResult {
         total,
         orphans: Vec::new(),
-        failed: true,
+        skip: Some(PhaseSkip::IncompleteGraph {
+            key: key.to_string(),
+        }),
     }
 }
 
@@ -655,13 +767,11 @@ fn primary_key_for_sidecar(key: &str) -> Option<&str> {
 /// an internal prefix that `list()` hides, so they are walked separately.
 async fn detect_origin_orphans(storage: &Storage) -> DetectionResult {
     use crate::registry::npm::{origin_key, origin_primary};
-    let sidecars = storage
-        .list_internal(&origin_key("npm/"))
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!("GC: listing npm provenance sidecars failed: {}", e);
-            Vec::new()
-        });
+    let prefix = origin_key("npm/");
+    let sidecars = match storage.list_internal(&prefix).await {
+        Ok(sidecars) => sidecars,
+        Err(e) => return DetectionResult::skipped(listing_skip(&prefix, &e)),
+    };
     let total = sidecars.len();
     let mut orphans = Vec::new();
     for sidecar in sidecars {
@@ -671,24 +781,23 @@ async fn detect_origin_orphans(storage: &Storage) -> DetectionResult {
             }
         }
     }
-    DetectionResult { total, orphans }
+    DetectionResult {
+        total,
+        orphans,
+        skip: None,
+    }
 }
 
-async fn detect_checksum_orphans(storage: &Storage) -> DetectionResult {
-    let mut checksums: Vec<String> = Vec::new();
-
-    // Scan Maven, npm, PyPI prefixes for checksum sidecar files
-    for prefix in &["maven/", "npm/", "pypi/"] {
-        let keys = storage.list(prefix).await.unwrap_or_else(|e| {
-            tracing::error!("GC: storage.list({}) failed: {}", prefix, e);
-            Vec::new()
-        });
-        for key in keys {
-            if is_orphanable_sidecar(&key) {
-                checksums.push(key);
-            }
-        }
-    }
+/// Checksum and `.meta` sidecars under `prefix` (Maven, npm or PyPI) whose artifact is gone.
+async fn detect_checksum_orphans(storage: &Storage, prefix: &str) -> DetectionResult {
+    let keys = match storage.list(prefix).await {
+        Ok(keys) => keys,
+        Err(e) => return DetectionResult::skipped(listing_skip(prefix, &e)),
+    };
+    let checksums: Vec<String> = keys
+        .into_iter()
+        .filter(|key| is_orphanable_sidecar(key))
+        .collect();
 
     let total = checksums.len();
     let mut orphans = Vec::new();
@@ -702,7 +811,11 @@ async fn detect_checksum_orphans(storage: &Storage) -> DetectionResult {
         }
     }
 
-    DetectionResult { total, orphans }
+    DetectionResult {
+        total,
+        orphans,
+        skip: None,
+    }
 }
 
 // ============================================================================
@@ -712,10 +825,10 @@ async fn detect_checksum_orphans(storage: &Storage) -> DetectionResult {
 /// Go modules store 3 files per version: .info, .mod, .zip
 /// If any file is missing, the remaining files are orphaned (partial upload or failed delete).
 async fn detect_go_incomplete_versions(storage: &Storage) -> DetectionResult {
-    let keys = storage.list("go/").await.unwrap_or_else(|e| {
-        tracing::error!("GC: storage.list(go/) failed: {}", e);
-        Vec::new()
-    });
+    let keys = match storage.list("go/").await {
+        Ok(keys) => keys,
+        Err(e) => return DetectionResult::skipped(listing_skip("go/", &e)),
+    };
     let mut versions: HashMap<String, Vec<String>> = HashMap::new();
 
     for key in &keys {
@@ -749,7 +862,11 @@ async fn detect_go_incomplete_versions(storage: &Storage) -> DetectionResult {
         }
     }
 
-    DetectionResult { total, orphans }
+    DetectionResult {
+        total,
+        orphans,
+        skip: None,
+    }
 }
 
 // ============================================================================
@@ -759,10 +876,10 @@ async fn detect_go_incomplete_versions(storage: &Storage) -> DetectionResult {
 /// Cargo stores .crate files and index entries separately.
 /// Orphan = index entry without .crate file, or .crate without index entry.
 async fn detect_cargo_orphans(storage: &Storage) -> DetectionResult {
-    let keys = storage.list("cargo/").await.unwrap_or_else(|e| {
-        tracing::error!("GC: storage.list(cargo/) failed: {}", e);
-        Vec::new()
-    });
+    let keys = match storage.list("cargo/").await {
+        Ok(keys) => keys,
+        Err(e) => return DetectionResult::skipped(listing_skip("cargo/", &e)),
+    };
     let mut crate_files: HashSet<String> = HashSet::new(); // names with a .crate
     let mut crate_keys: Vec<String> = Vec::new();
     // Names any index key speaks for: the index, NORA's upstream copy, the assembled index, an
@@ -889,7 +1006,11 @@ async fn detect_cargo_orphans(storage: &Storage) -> DetectionResult {
         }
     }
 
-    DetectionResult { total, orphans }
+    DetectionResult {
+        total,
+        orphans,
+        skip: None,
+    }
 }
 
 /// A crate name as the registry accepts it: letters, digits, `-` and `_`. A key whose last segment
@@ -917,20 +1038,35 @@ async fn detect_and_clean_metadata_phantoms(
     publish_locks: &PublishLocks,
     dry_run: bool,
     npm_is_proxy: bool,
-) -> usize {
+) -> (usize, Vec<PhaseOutcome>) {
     let mut total_removed = 0usize;
+    let mut phases = Vec::new();
 
     // npm metadata cleanup — skip when npm is configured as a proxy (#925).
     // Proxy metadata is upstream-authoritative: absence of a local tarball is
     // expected (on-demand caching), not an orphan signal.
     if npm_is_proxy {
         info!("GC: skipping npm phantom cleanup (proxy mode — tarballs are cached on demand)");
-    }
-    if !npm_is_proxy {
-        let npm_keys = storage.list("npm/").await.unwrap_or_else(|e| {
-            tracing::error!("GC: storage.list(npm/) failed: {}", e);
-            Vec::new()
+        phases.push(PhaseOutcome {
+            phase: "npm-phantom",
+            skipped: Some(PhaseSkip::Disabled),
         });
+    }
+    let npm_keys = if npm_is_proxy {
+        None
+    } else {
+        match storage.list("npm/").await {
+            Ok(keys) => Some(keys),
+            Err(e) => {
+                phases.push(PhaseOutcome {
+                    phase: "npm-phantom",
+                    skipped: Some(listing_skip("npm/", &e)),
+                });
+                None
+            }
+        }
+    };
+    if let Some(npm_keys) = npm_keys {
         let mut npm_meta_keys: Vec<String> = Vec::new();
         let mut npm_tarball_keys: HashSet<String> = HashSet::new();
 
@@ -950,13 +1086,23 @@ async fn detect_and_clean_metadata_phantoms(
                 total_removed += removed;
             }
         }
+        phases.push(PhaseOutcome {
+            phase: "npm-phantom",
+            skipped: None,
+        });
     }
 
     // PyPI metadata cleanup
-    let pypi_keys = storage.list("pypi/").await.unwrap_or_else(|e| {
-        tracing::error!("GC: storage.list(pypi/) failed: {}", e);
-        Vec::new()
-    });
+    let pypi_keys = match storage.list("pypi/").await {
+        Ok(keys) => keys,
+        Err(e) => {
+            phases.push(PhaseOutcome {
+                phase: "pypi-phantom",
+                skipped: Some(listing_skip("pypi/", &e)),
+            });
+            return (total_removed, phases);
+        }
+    };
     let mut pypi_meta_keys: Vec<String> = Vec::new();
     let mut pypi_file_keys: HashSet<String> = HashSet::new();
 
@@ -979,8 +1125,12 @@ async fn detect_and_clean_metadata_phantoms(
             total_removed += removed;
         }
     }
+    phases.push(PhaseOutcome {
+        phase: "pypi-phantom",
+        skipped: None,
+    });
 
-    total_removed
+    (total_removed, phases)
 }
 
 /// Clean phantom versions from a single npm metadata.json.
@@ -1161,6 +1311,10 @@ pub struct ProxyCacheEviction {
     pub evicted_files: usize,
     /// Bytes freed by eviction.
     pub bytes_freed: u64,
+    /// Why nothing was evicted, when the phase did not run: off (`max_bytes = 0`), or one of
+    /// its listings failed — the least-recently-used order over rpm/, deb/ and hf/ is one order,
+    /// and with part of it unknown nothing is evicted (P1).
+    pub skipped: Option<PhaseSkip>,
 }
 
 /// Index files that must never be evicted — they are regenerated indexes,
@@ -1203,7 +1357,10 @@ async fn evict_proxy_cache(
     dry_run: bool,
 ) -> ProxyCacheEviction {
     if max_bytes == 0 {
-        return ProxyCacheEviction::default();
+        return ProxyCacheEviction {
+            skipped: Some(PhaseSkip::Disabled),
+            ..ProxyCacheEviction::default()
+        };
     }
 
     let mut proxy_files: Vec<(String, u64, u64)> = Vec::new(); // (key, size, mtime)
@@ -1213,8 +1370,10 @@ async fn evict_proxy_cache(
         let entries = match storage.list_with_meta(prefix).await {
             Ok(e) => e,
             Err(e) => {
-                tracing::error!("GC proxy-cache: list_with_meta({prefix}) failed: {e}");
-                continue;
+                return ProxyCacheEviction {
+                    skipped: Some(listing_skip(prefix, &e)),
+                    ..ProxyCacheEviction::default()
+                };
             }
         };
 
@@ -1260,6 +1419,7 @@ async fn evict_proxy_cache(
             total_bytes,
             evicted_files: 0,
             bytes_freed: 0,
+            skipped: None,
         };
     }
 
@@ -1305,6 +1465,7 @@ async fn evict_proxy_cache(
         total_bytes,
         evicted_files: evicted,
         bytes_freed,
+        skipped: None,
     }
 }
 
@@ -1337,6 +1498,8 @@ mod tests {
             stat_failures: 0,
             docker_mark_failed: false,
             proxy_cache_eviction: ProxyCacheEviction::default(),
+            phases: vec![],
+            uncounted: vec![],
         };
         assert_eq!(result.total_candidates, 0);
         assert!(result.orphan_keys.is_empty());
@@ -3724,5 +3887,720 @@ mod docker_gc_reachability {
                 "docker/library/nginx/blobs/sha256:layer".to_string(),
             ],
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod incomplete_listing {
+    //! A listing that could not read part of the store is not a complete listing (P1).
+    //! When the manifests of a repository cannot be read but its blobs can, the blobs of a
+    //! live image must not be judged unreferenced: GC keeps every Docker object and says
+    //! the manifest graph is incomplete, as it does when a manifest itself cannot be read.
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    fn locks() -> PublishLocks {
+        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+    }
+
+    /// Gives a directory its mode back when dropped, so the temporary store can be removed
+    /// even when an assertion fails while the directory is closed.
+    struct Closed {
+        dir: PathBuf,
+        mode: u32,
+    }
+
+    impl Closed {
+        /// Take every permission from `dir`; panic unless reading it then really fails
+        /// (it does not for root, which reads any directory whatever its mode).
+        fn close(dir: &Path) -> Self {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let closed = Self {
+                dir: dir.to_path_buf(),
+                mode,
+            };
+            assert!(
+                std::fs::read_dir(dir).is_err(),
+                "precondition: {} is still readable at mode 000 — the test runs as root \
+                 and proves nothing; run it as an ordinary user",
+                dir.display()
+            );
+            closed
+        }
+    }
+
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    /// A tagged image in `docker/app`: its manifest under the tag and under its digest,
+    /// its config and its layer. Returns the blob keys.
+    async fn live_image(storage: &Storage) -> Vec<String> {
+        let config = b"config-bytes";
+        let layer = b"layer-bytes";
+        let (config_d, layer_d) = (digest(config), digest(layer));
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_d, "size": config.len()},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": layer_d, "size": layer.len()}],
+        })
+        .to_string()
+        .into_bytes();
+        let manifest_d = digest(&manifest);
+        for (key, bytes) in [
+            ("docker/app/manifests/v1.json".to_string(), &manifest[..]),
+            (
+                format!("docker/app/manifests/{manifest_d}.json"),
+                &manifest[..],
+            ),
+            (format!("docker/app/blobs/{config_d}"), &config[..]),
+            (format!("docker/app/blobs/{layer_d}"), &layer[..]),
+        ] {
+            storage.put(&key, bytes).await.unwrap();
+        }
+        let blobs = vec![
+            format!("docker/app/blobs/{config_d}"),
+            format!("docker/app/blobs/{layer_d}"),
+        ];
+        // Before the fault, GC sees the image whole and keeps its blobs.
+        let before = run_gc(storage, &locks(), true, 0, false, 0).await;
+        assert!(!before.docker_mark_failed);
+        for blob in &blobs {
+            assert!(
+                !before.orphan_keys.contains(blob),
+                "control: {blob} orphaned"
+            );
+        }
+        blobs
+    }
+
+    fn assert_kept(result: &GcResult, blobs: &[String]) {
+        for blob in blobs {
+            assert!(
+                !result.orphan_keys.contains(blob),
+                "{blob} of a live image judged an orphan; orphans: {:?}",
+                result.orphan_keys
+            );
+        }
+        assert!(
+            result.docker_mark_failed,
+            "GC must report that the manifest graph is incomplete"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_manifests_dir_dry_run_marks_no_live_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        let blobs = live_image(&storage).await;
+
+        let _closed = Closed::close(&root.join("docker/app/manifests"));
+        let result = run_gc(&storage, &locks(), true, 0, false, 0).await;
+        assert_kept(&result, &blobs);
+    }
+
+    #[tokio::test]
+    async fn unreadable_manifests_dir_apply_deletes_no_live_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        let blobs = live_image(&storage).await;
+
+        let closed = Closed::close(&root.join("docker/app/manifests"));
+        let result = run_gc(&storage, &locks(), false, 0, false, 0).await;
+        drop(closed);
+        for blob in &blobs {
+            assert!(
+                root.join(blob).is_file(),
+                "{blob} of a live image was deleted; deleted {} objects",
+                result.deleted
+            );
+        }
+        assert_eq!(result.deleted, 0);
+        assert_kept(&result, &blobs);
+    }
+
+    /// The same fault without file permissions, so it holds under root too: the manifests
+    /// directory is replaced by a symlink loop, which neither reads as a directory nor as
+    /// missing (ELOOP) — its contents cannot be told.
+    #[tokio::test]
+    async fn manifests_dir_that_cannot_be_resolved_marks_no_live_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        let blobs = live_image(&storage).await;
+
+        let manifests = root.join("docker/app/manifests");
+        std::fs::rename(&manifests, dir.path().join("moved-out")).unwrap();
+        std::os::unix::fs::symlink(&manifests, &manifests).unwrap();
+        let err = std::fs::read_dir(&manifests).unwrap_err();
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "precondition: the loop must not read as missing"
+        );
+
+        let result = run_gc(&storage, &locks(), false, 0, false, 0).await;
+        for blob in &blobs {
+            assert!(
+                root.join(blob).is_file(),
+                "{blob} of a live image was deleted"
+            );
+        }
+        assert_kept(&result, &blobs);
+    }
+
+    /// The same class beyond Docker: whatever GC keeps because a key in another directory
+    /// names it is unprotected when that directory cannot be read.
+    ///
+    /// Cargo: a `.crate` is kept while an index key names its crate; the index sits under
+    /// `cargo/index/`, the crate under `cargo/<name>/`.
+    #[tokio::test]
+    async fn unreadable_cargo_index_deletes_no_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        let krate = "cargo/serde/1.0.0/serde-1.0.0.crate";
+        storage.put(krate, b"crate").await.unwrap();
+        storage
+            .put("cargo/index/se/rd/serde", b"index-data")
+            .await
+            .unwrap();
+        let before = run_gc(&storage, &locks(), true, 0, false, 0).await;
+        assert!(
+            before.orphan_keys.is_empty(),
+            "control: {:?}",
+            before.orphan_keys
+        );
+
+        let closed = Closed::close(&root.join("cargo/index"));
+        let result = run_gc(&storage, &locks(), false, 0, false, 0).await;
+        drop(closed);
+        assert!(
+            root.join(krate).is_file(),
+            "the .crate of an indexed crate was deleted; orphans: {:?}",
+            result.orphan_keys
+        );
+    }
+
+    /// npm (hosted): a version in `metadata.json` is a phantom when no tarball is listed;
+    /// the tarballs sit in `npm/<pkg>/tarballs/`, the metadata one level up.
+    #[tokio::test]
+    async fn unreadable_npm_tarballs_removes_no_published_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        let meta = serde_json::json!({
+            "versions": {"1.0.0": {"name": "lodash"}},
+            "time": {"1.0.0": "2024-01-15T10:30:00Z"}
+        });
+        storage
+            .put(
+                "npm/lodash/metadata.json",
+                &serde_json::to_vec(&meta).unwrap(),
+            )
+            .await
+            .unwrap();
+        storage
+            .put("npm/lodash/tarballs/lodash-1.0.0.tgz", b"tarball")
+            .await
+            .unwrap();
+        let before = run_gc(&storage, &locks(), true, 0, false, 0).await;
+        assert_eq!(before.metadata_phantoms_removed, 0, "control");
+
+        let closed = Closed::close(&root.join("npm/lodash/tarballs"));
+        let result = run_gc(&storage, &locks(), false, 0, false, 0).await;
+        drop(closed);
+        let data = storage.get("npm/lodash/metadata.json").await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert!(
+            json["versions"]["1.0.0"].is_object(),
+            "a published version was dropped from metadata ({} phantoms removed)",
+            result.metadata_phantoms_removed
+        );
+    }
+
+    /// Proxy-cache eviction (rpm/deb): a file is hosted, and never evicted, while its
+    /// sidecar is listed under `<repo>/.nora-meta/`.
+    #[tokio::test]
+    async fn unreadable_rpm_sidecars_evicts_no_hosted_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        let hosted = "rpm/myrepo/Packages/hosted-1.0.rpm";
+        storage.put(hosted, &[0u8; 200]).await.unwrap();
+        storage
+            .put("rpm/myrepo/.nora-meta/Packages/hosted-1.0.rpm.json", b"{}")
+            .await
+            .unwrap();
+        let before = run_gc(&storage, &locks(), true, 0, false, 100).await;
+        assert_eq!(before.proxy_cache_eviction.evicted_files, 0, "control");
+
+        let closed = Closed::close(&root.join("rpm/myrepo/.nora-meta"));
+        let result = run_gc(&storage, &locks(), false, 0, false, 100).await;
+        drop(closed);
+        assert!(
+            root.join(hosted).is_file(),
+            "a hosted package was evicted as proxy cache ({} evicted)",
+            result.proxy_cache_eviction.evicted_files
+        );
+    }
+
+    /// Backup: an archive that silently lacks a directory it could not read is reported as
+    /// a complete backup, and the loss shows only at restore.
+    #[tokio::test]
+    async fn unreadable_dir_fails_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        let blobs = live_image(&storage).await;
+        let out = dir.path().join("backup.tar.gz");
+
+        let closed = Closed::close(&root.join("docker/app/manifests"));
+        let result = crate::backup::create_backup(&storage, &out).await;
+        drop(closed);
+        assert!(
+            result.is_err(),
+            "a backup missing an unreadable directory reported success: {} artifacts ({} blobs stored)",
+            result.map(|s| s.artifact_count).unwrap_or_default(),
+            blobs.len()
+        );
+    }
+
+    /// A store that cannot be read in full is not backed up: the archive from before stays as
+    /// it was, and the error names the directory and what to do (the operator reads it).
+    #[tokio::test]
+    async fn unreadable_lost_found_fails_backup_and_keeps_the_old_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        storage.put("raw/a.txt", b"a").await.unwrap();
+        let out = dir.path().join("backup.tar.gz");
+        std::fs::write(&out, b"the archive from before").unwrap();
+        std::fs::create_dir(root.join("lost+found")).unwrap();
+
+        let closed = Closed::close(&root.join("lost+found"));
+        let result = crate::backup::create_backup(&storage, &out).await;
+        drop(closed);
+        let err = result.expect_err("a backup of a store it cannot read in full");
+        assert!(err.contains("lost+found"), "{err}");
+        assert!(err.contains("subdirectory"), "{err}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"the archive from before");
+    }
+
+    /// Nor is it migrated: the error names the directory.
+    #[tokio::test]
+    async fn unreadable_lost_found_fails_migrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let from = Storage::new_local(root.to_str().unwrap());
+        from.put("raw/a.txt", b"a").await.unwrap();
+        let to = Storage::new_local(dir.path().join("to").to_str().unwrap());
+        std::fs::create_dir(root.join("lost+found")).unwrap();
+
+        let closed = Closed::close(&root.join("lost+found"));
+        let result = crate::migrate::migrate(
+            &from,
+            &to,
+            crate::migrate::MigrateOptions { dry_run: false },
+        )
+        .await;
+        drop(closed);
+        let err = result.expect_err("a migration of a store it cannot read in full");
+        assert!(err.contains("lost+found"), "{err}");
+        assert!(to.stat("raw/a.txt").await.is_none(), "nothing is copied");
+    }
+
+    /// Proxy-cache eviction is one least-recently-used order over rpm/, deb/ and hf/: with one
+    /// of them unlisted the order is unknown, and nothing is evicted.
+    #[tokio::test]
+    async fn eviction_with_one_prefix_unlisted_evicts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        storage
+            .put("rpm/repo/Packages/a-1.0.rpm", &[0u8; 200])
+            .await
+            .unwrap();
+        storage
+            .put("deb/repo/pool/main/b_1.0_amd64.deb", &[0u8; 200])
+            .await
+            .unwrap();
+        probe.forget_mutations().await;
+
+        probe.fail_listings_of("hf/").await;
+        run_gc(&storage, &locks(), false, 0, false, 100).await;
+        assert!(
+            probe.mutations().await.is_empty(),
+            "hf/ was not listed, yet: {:?}",
+            probe.mutations().await
+        );
+
+        probe.heal().await;
+        let healed = run_gc(&storage, &locks(), false, 0, false, 100).await;
+        assert!(
+            healed.proxy_cache_eviction.evicted_files > 0,
+            "after hf/ heals"
+        );
+    }
+
+    fn skip_of<'a>(result: &'a GcResult, phase: &str) -> Option<&'a PhaseSkip> {
+        result
+            .phases
+            .iter()
+            .find(|p| p.phase == phase)
+            .unwrap_or_else(|| panic!("no phase {phase}: {:?}", result.phases))
+            .skipped
+            .as_ref()
+    }
+
+    /// checksum-npm and npm-phantom each list `npm/` themselves: a failure of one call skips
+    /// only its own phase, the other runs (the fault is injected by call number).
+    #[tokio::test]
+    async fn phases_sharing_a_prefix_fail_on_their_own_listing() {
+        for (nth, failed, ran) in [
+            (1, "checksum-npm", "npm-phantom"),
+            (2, "npm-phantom", "checksum-npm"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (storage, probe) =
+                crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+            probe.fail_nth_listing_of("npm/", nth).await;
+            let result = run_gc(&storage, &locks(), true, 0, false, 0).await;
+            assert!(
+                matches!(skip_of(&result, failed), Some(PhaseSkip::Listing { prefix, .. }) if prefix == "npm/"),
+                "{failed}: {:?}",
+                result.phases
+            );
+            assert_eq!(skip_of(&result, ran), None, "{ran} runs");
+            assert!(result.incomplete());
+        }
+    }
+
+    /// A pass with one phase unreadable still does what the others can, and says it is not
+    /// clean: the Docker orphan goes, Cargo is untouched and reported skipped.
+    #[tokio::test]
+    async fn a_mixed_pass_applies_the_readable_phases_and_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        storage
+            .put("docker/app/blobs/sha256:orphan", b"orphan")
+            .await
+            .unwrap();
+        storage
+            .put("cargo/index/se/rd/serde", b"index-data")
+            .await
+            .unwrap();
+        probe.forget_mutations().await;
+        probe.fail_listings_of("cargo/").await;
+
+        let result = run_gc(&storage, &locks(), false, 0, false, 0).await;
+        assert_eq!(
+            probe.mutations().await,
+            vec![("delete", "docker/app/blobs/sha256:orphan".to_string())]
+        );
+        assert!(matches!(
+            skip_of(&result, "cargo"),
+            Some(PhaseSkip::Listing { .. })
+        ));
+        assert_eq!(skip_of(&result, "docker"), None);
+        assert!(result.incomplete());
+        let failed: Vec<_> = result.failed_phases().map(|(p, _)| p).collect();
+        assert_eq!(failed, vec!["cargo"]);
+
+        // Healed, the next pass collects the Cargo orphan.
+        probe.heal().await;
+        let healed = run_gc(&storage, &locks(), false, 0, false, 0).await;
+        assert!(!healed.incomplete(), "{:?}", healed.phases);
+        assert!(storage.stat("cargo/index/se/rd/serde").await.is_none());
+    }
+
+    /// A healthy pass is complete; phases turned off by configuration are reported, not failed.
+    #[tokio::test]
+    async fn a_healthy_pass_is_complete_and_off_phases_are_not_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().to_str().unwrap());
+        let result = run_gc(&storage, &locks(), true, 0, true, 0).await;
+        assert!(!result.incomplete(), "{:?}", result.phases);
+        assert_eq!(skip_of(&result, "proxy-cache"), Some(&PhaseSkip::Disabled));
+        assert_eq!(skip_of(&result, "npm-phantom"), Some(&PhaseSkip::Disabled));
+        assert!(result.uncounted.is_empty());
+    }
+
+    /// A report-only listing that fails is "not counted", not zero, and does not fail the pass.
+    #[tokio::test]
+    async fn an_unlisted_report_prefix_is_not_counted_rather_than_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        storage.put("raw/a.txt", b"a").await.unwrap();
+        probe.fail_listings_of("raw/").await;
+        let result = run_gc(&storage, &locks(), true, 0, false, 0).await;
+        assert_eq!(result.uncounted, vec!["raw/".to_string()]);
+        assert!(result.uncovered.iter().all(|(name, _)| name != "raw"));
+        assert!(!result.incomplete());
+    }
+
+    /// A manifest that cannot be read is an incomplete graph, apart from a failed listing.
+    #[tokio::test]
+    async fn an_unreadable_manifest_is_an_incomplete_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let storage = Storage::new_local(root.to_str().unwrap());
+        let key = "docker/app/manifests/v1.json";
+        storage.put(key, b"{}").await.unwrap();
+        std::fs::write(root.join(key), b"changed without its pin").unwrap();
+        let result = run_gc(&storage, &locks(), true, 0, false, 0).await;
+        assert_eq!(
+            skip_of(&result, "docker"),
+            Some(&PhaseSkip::IncompleteGraph {
+                key: key.to_string()
+            })
+        );
+        assert!(result.docker_mark_failed);
+        assert!(result.incomplete());
+    }
+
+    /// A store path that is a file is not an empty store: backup and migrate refuse, naming the
+    /// store, and the archive from before stays as it was.
+    #[tokio::test]
+    async fn a_store_path_that_is_a_file_fails_backup_and_migrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("store");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let storage = Storage::new_local(file.to_str().unwrap());
+        let out = dir.path().join("backup.tar.gz");
+        std::fs::write(&out, b"the archive from before").unwrap();
+        let err = crate::backup::create_backup(&storage, &out)
+            .await
+            .expect_err("a backup of a store path that is a file");
+        // Refused before any listing: the store itself is not a directory.
+        assert!(err.contains(file.to_str().unwrap()), "{err}");
+        assert!(err.contains("not a directory"), "{err}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"the archive from before");
+        let to = Storage::new_local(dir.path().join("to").to_str().unwrap());
+        let err = crate::migrate::migrate(
+            &storage,
+            &to,
+            crate::migrate::MigrateOptions { dry_run: false },
+        )
+        .await
+        .expect_err("a migration from a store path that is a file");
+        // Refused before any listing: the store itself is not a directory.
+        assert!(err.contains(file.to_str().unwrap()), "{err}");
+        assert!(err.contains("not a directory"), "{err}");
+    }
+
+    /// Backup and migrate also read the internal prefixes after the whole-store listing: that
+    /// listing failing alone stops them too — the archive from before stays, nothing is copied.
+    #[tokio::test]
+    async fn a_failed_internal_listing_fails_backup_and_migrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) =
+            crate::test_helpers::mutation_probe(dir.path().join("data").to_str().unwrap());
+        storage.put("raw/a.txt", b"a").await.unwrap();
+        let internal = crate::registry::npm::INTERNAL_PREFIXES[0];
+        probe.fail_listings_of(internal).await;
+
+        let out = dir.path().join("backup.tar.gz");
+        std::fs::write(&out, b"the archive from before").unwrap();
+        crate::backup::create_backup(&storage, &out)
+            .await
+            .expect_err("a backup whose internal listing failed");
+        assert_eq!(std::fs::read(&out).unwrap(), b"the archive from before");
+
+        let to = Storage::new_local(dir.path().join("to").to_str().unwrap());
+        crate::migrate::migrate(
+            &storage,
+            &to,
+            crate::migrate::MigrateOptions { dry_run: false },
+        )
+        .await
+        .expect_err("a migration whose internal listing failed");
+        // Nothing is copied: the destination directory was never even made.
+        assert!(!dir.path().join("to").exists(), "nothing is copied");
+    }
+
+    /// An object store whose listing fails on its second page: backup and migrate refuse
+    /// rather than act on the first page (P1, S3 parity).
+    #[tokio::test]
+    async fn an_object_store_listing_failing_on_its_second_page_fails_backup_and_migrate() {
+        const FIRST_PAGE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>page2</NextContinuationToken><Contents><Key>raw/a.txt</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size></Contents></ListBucketResult>"#;
+        const DENIED: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>denied</Message></Error>"#;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param(
+                "continuation-token",
+                "page2",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(403).set_body_raw(DENIED, "application/xml"),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(FIRST_PAGE, "application/xml"),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let storage = Storage::from_backend(Arc::new(crate::storage::ObjectStorage::new(
+            &server.uri(),
+            "b",
+            "us-east-1",
+            Some("access"),
+            Some("secret"),
+            false,
+            &[],
+        )));
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("backup.tar.gz");
+        std::fs::write(&out, b"the archive from before").unwrap();
+        crate::backup::create_backup(&storage, &out)
+            .await
+            .expect_err("a backup whose listing failed on its second page");
+        assert_eq!(std::fs::read(&out).unwrap(), b"the archive from before");
+
+        let to = Storage::new_local(dir.path().join("to").to_str().unwrap());
+        crate::migrate::migrate(
+            &storage,
+            &to,
+            crate::migrate::MigrateOptions { dry_run: false },
+        )
+        .await
+        .expect_err("a migration whose listing failed on its second page");
+        // Nothing is copied: the destination directory was never even made.
+        assert!(!dir.path().join("to").exists(), "nothing is copied");
+        // The second page was asked for: the failure is on it, not on the first.
+        let asked = server.received_requests().await.unwrap();
+        assert!(
+            asked.iter().any(|r| r
+                .url
+                .query()
+                .unwrap_or("")
+                .contains("continuation-token=page2")),
+            "{asked:?}"
+        );
+    }
+
+    /// Backup and migrate stand for the whole store: a store directory that is missing, a
+    /// dangling link or a file is a refusal before anything is written — the archive from
+    /// before stays, the destination stays empty — not an empty store (P1).
+    #[tokio::test]
+    async fn backup_and_migrate_refuse_a_store_that_is_not_there() {
+        for case in ["missing", "dangling link", "dangling link/", "file"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("store");
+            match case {
+                "missing" => {}
+                "dangling link" | "dangling link/" => {
+                    std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap()
+                }
+                _ => std::fs::write(&store, b"not a directory").unwrap(),
+            }
+            let spelled = if case.ends_with('/') {
+                format!("{}/", store.display())
+            } else {
+                store.display().to_string()
+            };
+            let storage = Storage::new_local(&spelled);
+            let out = dir.path().join("backup.tar.gz");
+            std::fs::write(&out, b"the archive from before").unwrap();
+            let err = crate::backup::create_backup(&storage, &out)
+                .await
+                .expect_err(case);
+            assert!(err.contains(store.to_str().unwrap()), "{case}: {err}");
+            assert_eq!(
+                std::fs::read(&out).unwrap(),
+                b"the archive from before",
+                "{case}"
+            );
+            assert!(
+                !dir.path().join("backup.tar.gz.tmp").exists(),
+                "{case}: no temporary archive"
+            );
+
+            let to = Storage::new_local(dir.path().join("to").to_str().unwrap());
+            let err = crate::migrate::migrate(
+                &storage,
+                &to,
+                crate::migrate::MigrateOptions { dry_run: false },
+            )
+            .await
+            .expect_err(case);
+            assert!(err.contains(store.to_str().unwrap()), "{case}: {err}");
+            assert!(!dir.path().join("to").exists(), "{case}: nothing written");
+        }
+    }
+
+    /// GC over a store whose root is a dangling link: every phase is skipped as unlisted, the
+    /// pass is incomplete, and nothing is removed.
+    #[tokio::test]
+    async fn gc_over_a_dangling_store_link_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap();
+        // Spelled with a trailing slash, the same store.
+        let storage = Storage::new_local(&format!("{}/", store.display()));
+        let result = run_gc(&storage, &locks(), false, 0, false, 0).await;
+        assert!(result.incomplete(), "{:?}", result.phases);
+        assert!(matches!(
+            result
+                .phases
+                .iter()
+                .find(|p| p.phase == "docker")
+                .unwrap()
+                .skipped,
+            Some(PhaseSkip::Listing { .. })
+        ));
+        assert_eq!(result.deleted, 0);
+    }
+
+    /// GC and backup over a store root that is not there, however the path is spelled: GC is
+    /// incomplete and removes nothing; backup refuses and leaves the archive from before (P1).
+    #[tokio::test]
+    async fn gc_and_backup_over_a_store_root_that_is_not_there() {
+        for what in ["missing", "dangling link", "file"] {
+            for spelling in ["store", "store/", "store/.", "store/./"] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = dir.path().join("store");
+                match what {
+                    "missing" => {}
+                    "dangling link" => {
+                        std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap()
+                    }
+                    _ => std::fs::write(&store, b"not a directory").unwrap(),
+                }
+                let case = format!("{what} spelled {spelling}");
+                let storage = Storage::new_local(dir.path().join(spelling).to_str().unwrap());
+                let result = run_gc(&storage, &locks(), false, 0, false, 0).await;
+                assert!(result.incomplete(), "{case}: {:?}", result.phases);
+                assert_eq!(result.deleted, 0, "{case}");
+                let out = dir.path().join("backup.tar.gz");
+                std::fs::write(&out, b"the archive from before").unwrap();
+                crate::backup::create_backup(&storage, &out)
+                    .await
+                    .expect_err(&case);
+                assert_eq!(
+                    std::fs::read(&out).unwrap(),
+                    b"the archive from before",
+                    "{case}"
+                );
+            }
+        }
     }
 }

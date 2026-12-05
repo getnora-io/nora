@@ -106,7 +106,7 @@ pub async fn migrate_docker_keys(
     let all_keys = storage
         .list("docker/")
         .await
-        .map_err(|e| format!("Failed to list docker keys: {}", e))?;
+        .map_err(|e| format!("Failed to list docker keys: {}", e.operator_detail()))?;
 
     if all_keys.is_empty() {
         println!("No docker keys found in storage.");
@@ -527,6 +527,43 @@ mod tests {
 
     /// A push record that cannot be read stops the migration before anything moves: guessing
     /// "not pushed" would move or delete a pushed image.
+    #[tokio::test]
+    async fn a_docker_tree_it_cannot_read_in_full_stops_the_migration() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::new_local(dir.path().to_str().unwrap());
+        storage
+            .put("docker/library/nginx/manifests/latest.json", b"flat cache")
+            .await
+            .unwrap();
+        storage
+            .put("docker/library/nginx/blobs/sha256:aa", b"layer")
+            .await
+            .unwrap();
+        let manifests = dir.path().join("docker/library/nginx/manifests");
+        std::fs::set_permissions(&manifests, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&manifests).is_err();
+        let result = migrate_docker_keys(
+            &storage,
+            &names(&["docker.io"]),
+            MigrateDockerKeysOptions { dry_run: false },
+        )
+        .await;
+        std::fs::set_permissions(&manifests, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        let err = result.expect_err("a migration of a docker tree it cannot read in full");
+        assert!(err.contains("docker/library/nginx/manifests"), "{err}");
+        // Nothing moved: the legacy keys are where they were, nothing namespaced was written.
+        assert!(storage
+            .get("docker/library/nginx/blobs/sha256:aa")
+            .await
+            .is_ok());
+        assert!(storage
+            .stat("docker/docker.io/library/nginx/blobs/sha256:aa")
+            .await
+            .is_none());
+    }
+
     #[tokio::test]
     async fn an_unreadable_push_record_stops_the_migration() {
         let dir = TempDir::new().unwrap();

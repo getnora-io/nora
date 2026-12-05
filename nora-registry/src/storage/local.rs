@@ -139,27 +139,115 @@ fn open_staging(_root: &Path) -> std::io::Result<Staging> {
     ))
 }
 
-/// The directory a listing names must be readable: a listing that silently skipped it would
-/// answer "nothing here" for files that are there (a published npm package would read as
-/// unpublished). A directory deeper down that cannot be read is still skipped, as before.
-fn readable_listing_root(root: &Path) -> std::result::Result<(), StorageError> {
-    match std::fs::read_dir(root) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(StorageError::Io(e)),
+/// A listing that could not read `path` (under `base`): it fails, naming the directory to the
+/// operator but not in its message (P1).
+fn listing_incomplete(path: &Path, base: &Path, e: &std::io::Error) -> StorageError {
+    let rel = path
+        .strip_prefix(base)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    StorageError::ListIncomplete {
+        dir: if rel.is_empty() { ".".to_string() } else { rel },
+        kind: e.kind(),
+        cause: None,
     }
 }
 
-/// Whether a listing's directory is there to walk. Missing, or under a stored file, is nothing
-/// to list; a directory whose presence cannot be told — an ancestor that cannot be passed
-/// through (`EACCES`), an I/O error — is an error, where `Path::exists` would call it missing
-/// and the listing would answer "nothing here" for keys that may be stored.
-fn listing_root_present(root: &Path) -> std::result::Result<bool, StorageError> {
-    match std::fs::metadata(root) {
-        Ok(_) => readable_listing_root(root).map(|()| true),
-        Err(e) if is_missing(&e) => Ok(false),
-        Err(e) => Err(StorageError::Io(e)),
+/// Walk the store at `base` for the keys that start with `prefix` ([`walk_listing`] from the
+/// directory the prefix names). The store must be there: a store directory that is missing,
+/// unresolvable (a dangling link, however the path is spelled) or not a directory fails every
+/// listing rather than read as an empty store (P1). The server creates its store directory at
+/// start, so a missing one is a fault here, not a fresh install. A missing directory under the
+/// store is nothing to list, as before.
+fn walk_store(
+    base: &Path,
+    prefix: &str,
+    found: &mut dyn FnMut(String, &std::fs::Metadata),
+) -> std::result::Result<(), StorageError> {
+    match std::fs::metadata(base) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(StorageError::ListIncomplete {
+                dir: ".".to_string(),
+                kind: std::io::ErrorKind::NotADirectory,
+                cause: None,
+            })
+        }
+        Err(e) => return Err(listing_incomplete(base, base, &e)),
     }
+    match list_root(base, prefix) {
+        Some(root) => walk_listing(&root, base, prefix, found),
+        None => Ok(()),
+    }
+}
+
+/// Walk `dir` (`base` or a directory under it) for the stored keys that start with `prefix`,
+/// handing each to `found` with its metadata. The walk is the check: a directory it enters
+/// that cannot be read, an entry that cannot be read, and the metadata of an entry it returns or
+/// descends into that cannot be read all fail the listing rather than leave out what may be
+/// stored there (P1). Only what is not there is nothing: a missing directory, a path through a
+/// stored file, an entry gone between being read and examined.
+///
+/// What the prefix rules out by name is passed before any I/O and never examined: an entry that
+/// can neither be a key under `prefix` nor a directory holding one (a neighbour of a partial
+/// prefix's last segment). So is what is not a key: the staging directory at the root, the pin
+/// file and the signing key — whose directory (`.signing/`, not a file named `.signing`) is not
+/// entered, so a listing never reads the secret's directory.
+fn walk_listing(
+    dir: &Path,
+    base: &Path,
+    prefix: &str,
+    found: &mut dyn FnMut(String, &std::fs::Metadata),
+) -> std::result::Result<(), StorageError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A missing directory under the store is nothing to list. The store itself is not: it
+        // was checked before the walk, and may be gone since (a link replaced by its operator).
+        Err(e) if is_missing(&e) => {
+            if dir != base && std::fs::metadata(base).is_ok_and(|m| m.is_dir()) {
+                return Ok(());
+            }
+            return Err(listing_incomplete(base, base, &e));
+        }
+        Err(e) => return Err(listing_incomplete(dir, base, &e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| listing_incomplete(dir, base, &e))?;
+        let path = entry.path();
+        if is_staging_dir(&path, base) {
+            continue;
+        }
+        let Ok(rel_path) = path.strip_prefix(base) else {
+            continue;
+        };
+        let key = rel_path.to_string_lossy().replace('\\', "/");
+        if key == PIN_FILE || super::is_reserved_signing_key(&key) {
+            continue;
+        }
+        let is_key = prefix.is_empty() || key.starts_with(prefix);
+        let holds_keys = is_key || prefix.starts_with(&format!("{key}/"));
+        if !holds_keys {
+            continue;
+        }
+        // Symlink-following, as `stat` is.
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if is_missing(&e) => continue,
+            Err(e) => return Err(listing_incomplete(&path, base, &e)),
+        };
+        if metadata.is_file() {
+            if is_key {
+                found(key, &metadata);
+            }
+        } else if metadata.is_dir() {
+            // The signing key's own directory is not entered; a file of that name is a key.
+            if super::is_reserved_signing_key(&format!("{key}/")) {
+                continue;
+            }
+            walk_listing(&path, base, prefix, found)?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove the staging directories of dead instances: those whose lock can be taken,
@@ -314,6 +402,11 @@ fn list_root(base: &Path, prefix: &str) -> Option<PathBuf> {
         return Some(base.to_path_buf());
     }
     if dir.split('/').next() == Some(crate::validation::STAGING_DIR) {
+        return None;
+    }
+    // The signing key's directory and what is under it hold no listed key and are not read
+    // (P1); a file named `.signing` is listed from the root.
+    if super::is_reserved_signing_key(&format!("{dir}/")) {
         return None;
     }
     Some(base.join(dir))
@@ -626,7 +719,15 @@ fn dir_size(path: &Path, is_root: bool) -> u64 {
 
 impl LocalStorage {
     pub fn new(path: &str) -> Self {
-        let base_path = PathBuf::from(path);
+        // One spelling of the store root for every check of it: without trailing separators,
+        // `store/` naming a dangling link would read as missing (stat and lstat both follow a
+        // trailing slash) where `store` reads as the link it is (P1).
+        let trimmed = path.trim_end_matches('/');
+        let base_path = PathBuf::from(if trimmed.is_empty() && !path.is_empty() {
+            "/"
+        } else {
+            trimmed
+        });
         let pins = Arc::new(HashPinStore::new(base_path.join(PIN_FILE)));
         Self {
             base_path,
@@ -819,26 +920,16 @@ impl LocalStorage {
         self.base_path.join(key)
     }
 
-    /// Recursively list all files under a directory (sync helper)
-    fn list_files_sync(dir: &PathBuf, base: &PathBuf, prefix: &str, results: &mut Vec<String>) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Ok(rel_path) = path.strip_prefix(base) {
-                        let key = rel_path.to_string_lossy().replace('\\', "/");
-                        if key != PIN_FILE
-                            && !super::is_reserved_signing_key(&key)
-                            && (key.starts_with(prefix) || prefix.is_empty())
-                        {
-                            results.push(key);
-                        }
-                    }
-                } else if path.is_dir() && !is_staging_dir(&path, base) {
-                    Self::list_files_sync(&path, base, prefix, results);
-                }
-            }
-        }
+    /// Every key under `dir` that starts with `prefix`, or an error if any of it could not be
+    /// read ([`walk_listing`]): the full walk the listing tests compare a prefix's listing with.
+    #[cfg(test)]
+    fn list_files_sync(
+        dir: &Path,
+        base: &Path,
+        prefix: &str,
+        results: &mut Vec<String>,
+    ) -> std::result::Result<(), StorageError> {
+        walk_listing(dir, base, prefix, &mut |key, _| results.push(key))
     }
 
     /// Like [`Self::list_files_sync`] but also captures size/mtime from each
@@ -846,44 +937,25 @@ impl LocalStorage {
     /// `stat()` per key (#738). Uses `std::fs::metadata` (symlink-following) to
     /// match the semantics of [`StorageBackend::stat`].
     fn list_files_with_meta_sync(
-        dir: &PathBuf,
-        base: &PathBuf,
+        base: &Path,
         prefix: &str,
         results: &mut Vec<(String, FileMeta)>,
-    ) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(metadata) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                if metadata.is_file() {
-                    if let Ok(rel_path) = path.strip_prefix(base) {
-                        let key = rel_path.to_string_lossy().replace('\\', "/");
-                        if key != PIN_FILE
-                            && !super::is_reserved_signing_key(&key)
-                            && (key.starts_with(prefix) || prefix.is_empty())
-                        {
-                            let modified = metadata
-                                .modified()
-                                .ok()
-                                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            results.push((
-                                key,
-                                FileMeta {
-                                    size: metadata.len(),
-                                    modified,
-                                },
-                            ));
-                        }
-                    }
-                } else if metadata.is_dir() && !is_staging_dir(&path, base) {
-                    Self::list_files_with_meta_sync(&path, base, prefix, results);
-                }
-            }
-        }
+    ) -> std::result::Result<(), StorageError> {
+        walk_store(base, prefix, &mut |key, metadata| {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            results.push((
+                key,
+                FileMeta {
+                    size: metadata.len(),
+                    modified,
+                },
+            ));
+        })
     }
 }
 
@@ -991,12 +1063,7 @@ impl StorageBackend for LocalStorage {
         // Use blocking task for filesystem traversal
         tokio::task::spawn_blocking(move || {
             let mut results = Vec::new();
-            if let Some(root) = list_root(&base, &prefix) {
-                if !listing_root_present(&root)? {
-                    return Ok(results);
-                }
-                Self::list_files_sync(&root, &base, &prefix, &mut results);
-            }
+            walk_store(&base, &prefix, &mut |key, _| results.push(key))?;
             results.sort();
             Ok(results)
         })
@@ -1010,12 +1077,7 @@ impl StorageBackend for LocalStorage {
 
         tokio::task::spawn_blocking(move || {
             let mut results = Vec::new();
-            if let Some(root) = list_root(&base, &prefix) {
-                if !listing_root_present(&root)? {
-                    return Ok(results);
-                }
-                Self::list_files_with_meta_sync(&root, &base, &prefix, &mut results);
-            }
+            Self::list_files_with_meta_sync(&base, &prefix, &mut results)?;
             results.sort_by(|a, b| a.0.cmp(&b.0));
             Ok(results)
         })
@@ -1081,6 +1143,18 @@ impl StorageBackend for LocalStorage {
         // loop stops.
         self.last_refresh_unix
             .store(crate::cache_ttl::now_unix(), Ordering::Relaxed);
+    }
+
+    async fn require_present(&self) -> Result<()> {
+        let absent = |kind| StorageError::StoreAbsent {
+            path: self.base_path.display().to_string(),
+            kind,
+        };
+        match tokio::fs::metadata(&self.base_path).await {
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => Err(absent(std::io::ErrorKind::NotADirectory)),
+            Err(e) => Err(absent(e.kind())),
+        }
     }
 
     async fn refresh_total_size(&self) {
@@ -1310,12 +1384,7 @@ mod tests {
         std::fs::write(dir.path().join(super::PIN_FILE), b"{}").unwrap();
         let full = |prefix: &str| {
             let mut out = Vec::new();
-            LocalStorage::list_files_sync(
-                &dir.path().to_path_buf(),
-                &dir.path().to_path_buf(),
-                prefix,
-                &mut out,
-            );
+            LocalStorage::list_files_sync(dir.path(), dir.path(), prefix, &mut out).unwrap();
             out.sort();
             out
         };
@@ -1542,8 +1611,10 @@ mod tests {
         );
     }
 
-    /// A listing whose own directory cannot be read is an error, not "nothing here"; a directory
-    /// deeper down that cannot be read is still skipped. (Root reads anything: then it is moot.)
+    /// A listing whose own directory cannot be read is an error, not "nothing here"; so is a
+    /// listing with a directory deeper down that cannot be read: a partial answer reads as a
+    /// complete one, and GC and backup act on it (P1). Root reads anything, so the test refuses
+    /// to run as root rather than pass without checking.
     #[tokio::test]
     async fn an_unreadable_listing_directory_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
@@ -1561,15 +1632,32 @@ mod tests {
         let own = storage.list("npm/pkg/versions/").await;
         let meta = storage.list_with_meta("npm/pkg/versions/").await;
         let wider = storage.list("npm/pkg/").await;
+        let wider_meta = storage.list_with_meta("npm/pkg/").await;
         std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if unreadable {
-            assert!(own.is_err(), "{own:?}");
-            assert!(meta.is_err());
-            assert_eq!(
-                wider.unwrap(),
-                vec!["npm/pkg/tarballs/pkg-1.0.0.tgz".to_string()]
-            );
-        }
+        assert!(
+            unreadable,
+            "precondition: a directory at mode 000 is still readable — the test runs as root"
+        );
+        assert_incomplete(
+            &own,
+            "npm/pkg/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &meta,
+            "npm/pkg/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &wider,
+            "npm/pkg/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &wider_meta,
+            "npm/pkg/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
         assert!(storage
             .list("npm/absent/versions/")
             .await
@@ -1602,12 +1690,20 @@ mod tests {
             .list_with_meta("composer/hosted/acme/lib/versions/")
             .await;
         std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if blocked {
-            assert!(own.is_err(), "{own:?}");
-            assert!(meta.is_err(), "{meta:?}");
-        } else {
-            eprintln!("skipped: this user passes through a directory without permissions");
-        }
+        assert!(
+            blocked,
+            "precondition: a directory at mode 000 can be passed through — the test runs as root"
+        );
+        assert_incomplete(
+            &own,
+            "composer/hosted/acme/lib/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &meta,
+            "composer/hosted/acme/lib/versions",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
         assert!(storage
             .list("composer/hosted/none/versions/")
             .await
@@ -3124,12 +3220,7 @@ mod tests {
         }
         for (prefix, key) in rows {
             let mut full = Vec::new();
-            LocalStorage::list_files_sync(
-                &dir.path().to_path_buf(),
-                &dir.path().to_path_buf(),
-                prefix,
-                &mut full,
-            );
+            LocalStorage::list_files_sync(dir.path(), dir.path(), prefix, &mut full).unwrap();
             assert_eq!(full, vec![key.to_string()], "oracle {prefix:?}");
             assert_eq!(storage.list(prefix).await.unwrap(), full, "list {prefix:?}");
             let meta: Vec<String> = storage
@@ -3141,5 +3232,323 @@ mod tests {
                 .collect();
             assert_eq!(meta, full, "list_with_meta {prefix:?}");
         }
+    }
+
+    /// The walk itself is what must succeed, from its own directory down: a listing directory
+    /// that can be read but whose entries cannot be examined (mode r--) is an error, though a
+    /// look at the directory alone would pass (P1).
+    #[tokio::test]
+    async fn a_listing_directory_whose_entries_cannot_be_examined_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, "npm/pkg/versions/1.0.0.json", b"{}")
+            .await
+            .unwrap();
+        let versions = dir.path().join("npm/pkg/versions");
+        std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let entry_blocked = std::fs::metadata(versions.join("1.0.0.json")).is_err();
+        let own = storage.list("npm/pkg/versions/").await;
+        let meta = storage.list_with_meta("npm/pkg/versions/").await;
+        let wider = storage.list("npm/").await;
+        std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            entry_blocked,
+            "precondition: entries of a directory at mode r-- can be examined — the test runs as root"
+        );
+        assert_incomplete(
+            &own,
+            "npm/pkg/versions/1.0.0.json",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &meta,
+            "npm/pkg/versions/1.0.0.json",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &wider,
+            "npm/pkg/versions/1.0.0.json",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+    }
+
+    /// An entry that cannot be resolved (a symlink loop) below the listing directory is an
+    /// error, not a missing key; it needs no permissions, so it holds as root too.
+    #[tokio::test]
+    async fn an_entry_that_cannot_be_resolved_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, "docker/app/blobs/sha256:a", b"a")
+            .await
+            .unwrap();
+        let loop_dir = dir.path().join("docker/app/manifests");
+        std::os::unix::fs::symlink(&loop_dir, &loop_dir).unwrap();
+        assert!(
+            std::fs::metadata(&loop_dir).is_err(),
+            "precondition: a loop"
+        );
+        assert_incomplete(&storage.list("docker/").await, "docker/app/manifests", None);
+        assert_incomplete(
+            &storage.list_with_meta("docker/").await,
+            "docker/app/manifests",
+            None,
+        );
+        // A dangling link is not a key and fails nothing: what it named is not there.
+        std::fs::remove_file(&loop_dir).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &loop_dir).unwrap();
+        assert_eq!(
+            storage.list("docker/").await.unwrap(),
+            vec!["docker/app/blobs/sha256:a".to_string()]
+        );
+    }
+
+    /// `lost+found` is a directory like any other: read when it can be, an error when it cannot.
+    /// Nothing is left out of a listing by its name.
+    #[tokio::test]
+    async fn lost_found_is_listed_when_readable_and_fails_a_listing_when_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, "raw/a.txt", b"a").await.unwrap();
+        put(&storage, "lost+found/x", b"x").await.unwrap();
+        assert_eq!(
+            storage.list("").await.unwrap(),
+            vec!["lost+found/x".to_string(), "raw/a.txt".to_string()]
+        );
+        let lost = dir.path().join("lost+found");
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&lost).is_err();
+        let all = storage.list("").await;
+        let all_meta = storage.list_with_meta("").await;
+        let raw = storage.list("raw/").await;
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        assert_incomplete(
+            &all,
+            "lost+found",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        assert_incomplete(
+            &all_meta,
+            "lost+found",
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+        // A listing that never enters it is not affected.
+        assert_eq!(raw.unwrap(), vec!["raw/a.txt".to_string()]);
+    }
+
+    /// The signing key's directory is not entered: a listing of the whole store neither reads
+    /// the secret's directory nor fails on it, and never shows the key.
+    #[tokio::test]
+    async fn a_listing_does_not_enter_the_signing_key_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, "raw/a.txt", b"a").await.unwrap();
+        let signing = dir.path().join(".signing");
+        std::fs::create_dir(&signing).unwrap();
+        std::fs::write(signing.join("key"), b"secret").unwrap();
+        std::fs::set_permissions(&signing, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let all = storage.list("").await;
+        let all_meta = storage.list_with_meta("").await;
+        std::fs::set_permissions(&signing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(all.unwrap(), vec!["raw/a.txt".to_string()]);
+        let keys: Vec<String> = all_meta.unwrap().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec!["raw/a.txt".to_string()]);
+    }
+
+    /// A listing that failed for what it could not read: `ListIncomplete` naming `dir` (relative
+    /// to the store root) and, when given, the kind of error — not any error.
+    #[track_caller]
+    fn assert_incomplete<T: std::fmt::Debug>(
+        listed: &Result<T>,
+        dir: &str,
+        kind: Option<std::io::ErrorKind>,
+    ) {
+        match listed {
+            Err(StorageError::ListIncomplete {
+                dir: d, kind: k, ..
+            }) if d == dir && kind.is_none_or(|kind| *k == kind) => {}
+            other => panic!("expected ListIncomplete at {dir} ({kind:?}), got {other:?}"),
+        }
+    }
+
+    /// A store path that is a file is not an empty store: every listing fails, naming the store
+    /// itself. A directory missing under the store is still nothing to list.
+    #[tokio::test]
+    async fn a_store_path_that_is_a_file_fails_every_listing() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("store");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let storage = LocalStorage::new(file.to_str().unwrap());
+        let nd = Some(std::io::ErrorKind::NotADirectory);
+        assert_incomplete(&storage.list("").await, ".", nd);
+        assert_incomplete(&storage.list_with_meta("").await, ".", nd);
+        assert_incomplete(&storage.list("docker/").await, ".", nd);
+        // Not there at all: not an empty store either (P1).
+        let missing = LocalStorage::new(dir.path().join("not-yet").to_str().unwrap());
+        assert_incomplete(
+            &missing.list("").await,
+            ".",
+            Some(std::io::ErrorKind::NotFound),
+        );
+        let ok = LocalStorage::new(dir.path().join("ok").to_str().unwrap());
+        put(&ok, "raw/f.txt", b"x").await.unwrap();
+        assert!(ok.list("npm/absent/").await.unwrap().is_empty());
+        assert!(ok.list("raw/f.txt/x/").await.unwrap().is_empty());
+    }
+
+    /// Only the directory `.signing/` is the signing key's: a file named `.signing` is a key like
+    /// any other and is listed.
+    #[tokio::test]
+    async fn a_file_named_like_the_signing_directory_is_listed() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(&storage, ".signing", b"an artifact").await.unwrap();
+        assert_eq!(
+            storage.list("").await.unwrap(),
+            vec![".signing".to_string()]
+        );
+        let keys: Vec<String> = storage
+            .list_with_meta("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, vec![".signing".to_string()]);
+    }
+
+    /// A store directory that is a dangling link is not an empty store: listings fail, naming
+    /// the store itself. One not there at all fails the same way (P1).
+    #[tokio::test]
+    async fn a_store_that_is_a_dangling_link_fails_every_listing() {
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("store");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap();
+        let storage = LocalStorage::new(store.to_str().unwrap());
+        let nf = Some(std::io::ErrorKind::NotFound);
+        assert_incomplete(&storage.list("").await, ".", nf);
+        assert_incomplete(&storage.list_with_meta("").await, ".", nf);
+        assert_incomplete(&storage.list("docker/").await, ".", nf);
+        assert!(storage.require_present().await.is_err());
+        let fresh = LocalStorage::new(dir.path().join("not-yet").to_str().unwrap());
+        assert_incomplete(
+            &fresh.list("").await,
+            ".",
+            Some(std::io::ErrorKind::NotFound),
+        );
+        assert!(matches!(
+            fresh.require_present().await,
+            Err(StorageError::StoreAbsent {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            })
+        ));
+    }
+
+    /// A store root that is not there fails every listing however its path is spelled (P1).
+    #[tokio::test]
+    async fn a_dangling_store_link_spelled_with_a_trailing_slash_fails_every_listing() {
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("store");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap();
+        let spelled = format!("{}/", store.display());
+        let storage = LocalStorage::new(&spelled);
+        let nf = Some(std::io::ErrorKind::NotFound);
+        assert_incomplete(&storage.list("").await, ".", nf);
+        assert_incomplete(&storage.list_with_meta("").await, ".", nf);
+        assert!(storage.require_present().await.is_err());
+    }
+
+    /// A listing of the signing key's directory, or of anything under it, reads nothing there:
+    /// an unreadable `.signing/` lists as empty. A file named `.signing` is listed from the root.
+    #[tokio::test]
+    async fn a_listing_under_the_signing_directory_reads_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        let signing = dir.path().join(".signing");
+        std::fs::create_dir_all(signing.join("sub")).unwrap();
+        std::fs::write(signing.join("key"), b"secret").unwrap();
+        std::fs::set_permissions(&signing, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&signing).is_err();
+        let own = storage.list(".signing/").await;
+        let own_meta = storage.list_with_meta(".signing/").await;
+        let nested = storage.list(".signing/sub/").await;
+        std::fs::set_permissions(&signing, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        assert_eq!(own.unwrap(), Vec::<String>::new());
+        assert!(own_meta.unwrap().is_empty());
+        assert_eq!(nested.unwrap(), Vec::<String>::new());
+    }
+
+    /// Every spelling of a store root that is not a usable directory — missing, a dangling link,
+    /// a file — fails both listings, naming the store itself (P1).
+    #[tokio::test]
+    async fn a_store_root_that_is_not_there_fails_every_listing_however_spelled() {
+        for what in ["missing", "dangling link", "file"] {
+            for spelling in ["store", "store/", "store/.", "store/./"] {
+                let dir = TempDir::new().unwrap();
+                let store = dir.path().join("store");
+                match what {
+                    "missing" => {}
+                    "dangling link" => {
+                        std::os::unix::fs::symlink(dir.path().join("gone"), &store).unwrap()
+                    }
+                    _ => std::fs::write(&store, b"not a directory").unwrap(),
+                }
+                let path = dir.path().join(spelling);
+                let storage = LocalStorage::new(path.to_str().unwrap());
+                let case = format!("{what} spelled {spelling}");
+                for listed in [
+                    storage.list("").await.map(|_| ()),
+                    storage.list("docker/").await.map(|_| ()),
+                    storage.list_with_meta("").await.map(|_| ()),
+                ] {
+                    match listed {
+                        Err(StorageError::ListIncomplete { ref dir, .. }) if dir == "." => {}
+                        other => panic!("{case}: {other:?}"),
+                    }
+                }
+                assert!(storage.require_present().await.is_err(), "{case}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod root_gone_after_its_check {
+    //! The store directory is checked before a listing walks it, and may go between the check and
+    //! the walk (a link replaced by its operator). A walk that then finds no store where it starts,
+    //! or no store above the directory it starts in, fails as incomplete; a missing directory
+    //! under a store that is there is still nothing to list (P1).
+    use super::*;
+
+    fn walk(start: &Path, base: &Path) -> std::result::Result<Vec<String>, StorageError> {
+        let mut keys = Vec::new();
+        walk_listing(start, base, "go/", &mut |key, _| keys.push(key)).map(|()| keys)
+    }
+
+    #[test]
+    fn a_store_gone_under_the_walk_is_an_incomplete_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("store");
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        for base in [&gone, &file] {
+            for start in [base.clone(), base.join("go")] {
+                let got = walk(&start, base);
+                assert!(
+                    matches!(got, Err(StorageError::ListIncomplete { .. })),
+                    "store {base:?}, walk from {start:?}: {got:?}"
+                );
+            }
+        }
+        // Control: under a store that is there, a missing directory is nothing to list.
+        std::fs::create_dir(&gone).unwrap();
+        assert_eq!(walk(&gone.join("go"), &gone).unwrap(), Vec::<String>::new());
+        assert_eq!(walk(&gone, &gone).unwrap(), Vec::<String>::new());
     }
 }

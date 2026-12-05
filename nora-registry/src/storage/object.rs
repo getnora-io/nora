@@ -452,6 +452,30 @@ fn read_pin(attributes: &Attributes) -> Option<String> {
         .map(|v| v.as_ref().to_string())
 }
 
+/// A listing of `prefix` that stopped before its last page: incomplete, as a local listing that
+/// cannot read a directory is, with what the store answered (P1). Nothing listed before the
+/// failure is returned.
+fn list_err(prefix: &str, e: object_store::Error) -> StorageError {
+    let kind = match &e {
+        object_store::Error::NotFound { .. } => std::io::ErrorKind::NotFound,
+        _ => std::io::ErrorKind::Other,
+    };
+    let answered = map_err(e);
+    let kind = match answered {
+        StorageError::Unavailable(_) => std::io::ErrorKind::TimedOut,
+        _ => kind,
+    };
+    StorageError::ListIncomplete {
+        dir: if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix.to_string()
+        },
+        kind,
+        cause: Some(answered.to_string()),
+    }
+}
+
 /// Map object_store errors to StorageError.
 fn map_err(e: object_store::Error) -> StorageError {
     match e {
@@ -550,7 +574,7 @@ impl StorageBackend for ObjectStorage {
             .list(list_prefix)
             .try_collect()
             .await
-            .map_err(map_err)?;
+            .map_err(|e| list_err(prefix, e))?;
 
         Ok(objects
             .into_iter()
@@ -575,7 +599,7 @@ impl StorageBackend for ObjectStorage {
             .list(list_prefix)
             .try_collect()
             .await
-            .map_err(map_err)?;
+            .map_err(|e| list_err(prefix, e))?;
 
         // The LIST response already carries size/last_modified — reuse it
         // instead of issuing a HEAD per key (#738).
@@ -604,7 +628,7 @@ impl StorageBackend for ObjectStorage {
             .list((!prefix.is_empty()).then_some(&current_prefix))
             .try_collect::<Vec<_>>()
             .await
-            .map_err(map_err)?
+            .map_err(|e| list_err(prefix, e))?
             .into_iter()
             .filter_map(|meta| {
                 let name = key_as_read(meta.location.as_ref())?;
@@ -631,7 +655,7 @@ impl StorageBackend for ObjectStorage {
             .list(Some(&older_prefix))
             .try_collect()
             .await
-            .map_err(map_err)?;
+            .map_err(|e| list_err(prefix, e))?;
 
         // Named as a read finds them: the prefix as asked, then the rest of the stored key
         // decoded. `stat`/`get` of that name miss the current form and fall back to this
@@ -1705,5 +1729,119 @@ mod proptests {
         fn object_key_roundtrip(key in "[a-z0-9@_./-]{1,100}") {
             prop_assert_eq!(decode_object_key(&encode_object_key(&key)), key);
         }
+    }
+}
+
+#[cfg(test)]
+mod listing_fails_on_a_later_page {
+    //! An object store whose listing answers its first page and fails on the second: `list` and
+    //! `list_with_meta` fail, for S3 and for GCS, rather than answer with the first page (P1).
+    use super::*;
+    use std::io::Write;
+
+    const FIRST_PAGE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>page2</NextContinuationToken><Contents><Key>raw/a.txt</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size></Contents></ListBucketResult>"#;
+    const DENIED: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>denied</Message></Error>"#;
+
+    async fn store_failing_on_page_two() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param(
+                "continuation-token",
+                "page2",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(403).set_body_raw(DENIED, "application/xml"),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(FIRST_PAGE, "application/xml"),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A listing that failed part way: incomplete, naming what it listed and the store's answer,
+    /// with nothing about the directories of a local store.
+    fn incomplete<T: std::fmt::Debug>(got: Result<T>, name: &str, method: &str) {
+        match got {
+            Err(e @ StorageError::ListIncomplete { .. }) => {
+                let detail = e.operator_detail();
+                assert!(
+                    detail.contains("raw/") && !detail.contains("lost+found"),
+                    "{name} {method}: {detail}"
+                );
+            }
+            other => panic!("{name} {method}: expected ListIncomplete, got {other:?}"),
+        }
+    }
+
+    /// Every listing method fails as incomplete, and the second page was asked for.
+    async fn both_methods_fail(storage: &ObjectStorage, server: &wiremock::MockServer, name: &str) {
+        incomplete(storage.list("raw/").await, name, "list");
+        incomplete(storage.list_with_meta("raw/").await, name, "list_with_meta");
+        incomplete(
+            storage.list_with_meta_as_read("raw/").await,
+            name,
+            "list_with_meta_as_read",
+        );
+        let asked = server.received_requests().await.unwrap();
+        assert!(
+            asked
+                .iter()
+                .filter(|r| r
+                    .url
+                    .query()
+                    .unwrap_or("")
+                    .contains("continuation-token=page2"))
+                .count()
+                >= 3,
+            "{name}: the second page was asked for by every method: {asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3() {
+        let server = store_failing_on_page_two().await;
+        let storage = ObjectStorage::new(
+            &server.uri(),
+            "b",
+            "us-east-1",
+            Some("access"),
+            Some("secret"),
+            false,
+            &[],
+        );
+        both_methods_fail(&storage, &server, "s3").await;
+    }
+
+    #[test]
+    fn gcs() {
+        // The GCS client reads the environment while it is built.
+        let _lock = crate::test_env::env_lock();
+        let mut key = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            key,
+            r#"{{"disable_oauth": true, "private_key": "unused", "private_key_id": "unused", "client_email": "nora@test"}}"#
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let server = store_failing_on_page_two().await;
+            let storage = ObjectStorage::new_gcs(
+                "b",
+                Some(key.path().to_str().unwrap()),
+                Some(&server.uri()),
+                &[],
+            );
+            both_methods_fail(&storage, &server, "gcs").await;
+        });
     }
 }

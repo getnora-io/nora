@@ -268,15 +268,22 @@ async fn gc_pass(
     result
 }
 
-/// The line the GC scheduler logs when a pass ends. Files evicted by
+/// The line the GC scheduler logs when a pass ends: whether the pass checked everything it was
+/// meant to (`complete`) or skipped a phase it could not read in full (`incomplete`, with the
+/// phases and why), and the report-only prefixes it could not count (P1). Files evicted by
 /// `[gc] proxy_cache_max_bytes` are counted apart from the orphans: they are neither in
 /// `deleted` nor in its `bytes_freed`.
 fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
     let eviction = &result.proxy_cache_eviction;
-    if dry_run {
+    let outcome = if result.incomplete() {
+        "incomplete"
+    } else {
+        "complete"
+    };
+    let mut line = if dry_run {
         // A dry pass deletes nothing: its counts are what a real pass would take.
-        return format!(
-            "GC scheduler: dry run in {:.1}s — {} orphans ({} bytes would be freed), {} would be evicted from the proxy cache ({} bytes), {} metadata phantoms, {} skipped (grace)",
+        format!(
+            "GC scheduler: dry run {outcome} in {:.1}s — {} orphans ({} bytes would be freed), {} would be evicted from the proxy cache ({} bytes), {} metadata phantoms, {} skipped (grace)",
             result.duration_secs,
             result.orphaned,
             result.bytes_freed,
@@ -284,19 +291,36 @@ fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
             eviction.bytes_freed,
             result.metadata_phantoms_removed,
             result.skipped_recent
-        );
+        )
+    } else {
+        format!(
+            "GC scheduler: {outcome} in {:.1}s — {} orphans ({} deleted, {} bytes freed), {} evicted from the proxy cache ({} bytes freed), {} metadata phantoms, {} skipped (grace)",
+            result.duration_secs,
+            result.orphaned,
+            result.deleted,
+            result.bytes_freed,
+            eviction.evicted_files,
+            eviction.bytes_freed,
+            result.metadata_phantoms_removed,
+            result.skipped_recent
+        )
+    };
+    let skipped: Vec<String> = result
+        .failed_phases()
+        .map(|(phase, why)| format!("{phase} ({why})"))
+        .collect();
+    if !skipped.is_empty() {
+        line.push_str(&format!(" — skipped: {}", skipped.join("; ")));
+        // A phase is skipped on its own inputs: that says nothing of how the others did.
+        line.push_str(" — skipping a phase does not undo what the other phases changed");
     }
-    format!(
-        "GC scheduler: done in {:.1}s — {} orphans ({} deleted, {} bytes freed), {} evicted from the proxy cache ({} bytes freed), {} metadata phantoms, {} skipped (grace)",
-        result.duration_secs,
-        result.orphaned,
-        result.deleted,
-        result.bytes_freed,
-        eviction.evicted_files,
-        eviction.bytes_freed,
-        result.metadata_phantoms_removed,
-        result.skipped_recent
-    )
+    if !result.uncounted.is_empty() {
+        line.push_str(&format!(
+            " — not counted (listing failed): {}",
+            result.uncounted.join(", ")
+        ));
+    }
+    line
 }
 
 /// One retention pass of the scheduler; a pass that deleted keys marks every repository
@@ -2371,7 +2395,20 @@ async fn run(
                     .collect();
                 println!("\nNote: GC does not scan: {}", parts.join(", "));
             }
-            if result.docker_mark_failed {
+            for (phase, why) in result.failed_phases() {
+                println!("  Skipped:           {phase} — {why}");
+            }
+            if result.incomplete() {
+                println!("  Skipping a phase does not undo what the other phases changed.");
+            }
+            if !result.uncounted.is_empty() {
+                println!(
+                    "  Not counted:       {} (listing failed)",
+                    result.uncounted.join(", ")
+                );
+            }
+            // A phase that could not read its input checked nothing: the pass is not clean.
+            if result.incomplete() {
                 return Err(Exit(1));
             }
         }
@@ -2403,7 +2440,12 @@ async fn run(
             } else {
                 println!("\nRun `nora retention-apply` to execute.");
             }
+            print_retention_skipped(&result);
             print_retention_coverage(&storage, &config.retention.rules).await;
+            // A registry whose listing failed was not checked: the run is not clean.
+            if !result.skipped.is_empty() {
+                return Err(Exit(1));
+            }
         }
         Some(Commands::RetentionApply { yes }) => {
             let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
@@ -2436,7 +2478,12 @@ async fn run(
                 } else {
                     println!("\nNothing to delete.");
                 }
+                print_retention_skipped(&result);
                 print_retention_coverage(&storage, &config.retention.rules).await;
+                // A registry whose listing failed was not checked: the run is not clean.
+                if !result.skipped.is_empty() {
+                    return Err(Exit(1));
+                }
             } else {
                 warn_if_server_running(
                     &storage,
@@ -2475,7 +2522,12 @@ async fn run(
                     ));
                     audit.shutdown().await;
                 }
+                print_retention_skipped(&result);
                 print_retention_coverage(&storage, &config.retention.rules).await;
+                // A registry whose listing failed was not checked: the run is not clean.
+                if !result.skipped.is_empty() {
+                    return Err(Exit(1));
+                }
             }
         }
         Some(Commands::Mirror {
@@ -3415,6 +3467,20 @@ async fn run_server(
 ) -> Result<(), Exit> {
     let start_time = Instant::now();
 
+    // The local store directory exists from the start on: a listing takes a missing one for a
+    // fault, not for an empty store (P1). One that cannot be made, or is not a directory once
+    // made (a file, a dangling link), stops the server here with its path.
+    if config.storage.mode == StorageMode::Local {
+        if let Err(e) = std::fs::create_dir_all(&config.storage.path) {
+            error!(path = %config.storage.path, error = %e, "the storage directory cannot be created; not starting");
+            return Err(Exit(1));
+        }
+        if let Err(e) = storage.require_present().await {
+            error!(error = %e.operator_detail(), "the storage directory is not usable; not starting");
+            return Err(Exit(1));
+        }
+    }
+
     // Log rate limiting configuration
     info!(
         enabled = config.rate_limit.enabled,
@@ -3800,10 +3866,26 @@ async fn run_server(
                         &audit,
                     )
                     .await;
-                    info!(
-                        "Retention scheduler: done in {:.1}s — {} versions, {} keys, {} bytes freed",
-                        result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
-                    );
+                    if result.skipped.is_empty() {
+                        info!(
+                            "Retention scheduler: complete in {:.1}s — {} versions, {} keys, {} bytes freed",
+                            result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
+                        );
+                    } else {
+                        let skipped: Vec<String> = result
+                            .skipped
+                            .iter()
+                            .map(|(registry, why)| format!("{} ({why})", registry.as_str()))
+                            .collect();
+                        warn!(
+                            "Retention scheduler: incomplete in {:.1}s — {} versions, {} keys, {} bytes freed — skipped: {}",
+                            result.duration_secs,
+                            result.planned,
+                            result.deleted_keys,
+                            result.bytes_freed,
+                            skipped.join("; ")
+                        );
+                    }
                 }
                 .boxed()
             }),
@@ -3843,7 +3925,12 @@ async fn run_server(
                         proxy_cache_max_bytes,
                     )
                     .await;
-                    info!("{}", gc_done_line(&result, dry_run));
+                    let line = gc_done_line(&result, dry_run);
+                    if result.incomplete() || !result.uncounted.is_empty() {
+                        warn!("{line}");
+                    } else {
+                        info!("{line}");
+                    }
                 }
                 .boxed()
             }),
@@ -5611,10 +5698,28 @@ mod live_server_warning_tests {
 }
 
 /// Print note about registries that have data but no retention rules configured.
+/// Registries retention planned nothing for because a listing they need failed (P1).
+fn print_retention_skipped(result: &retention::RetentionResult) {
+    for (registry, why) in &result.skipped {
+        println!("  Skipped:            {} — {why}", registry.as_str());
+    }
+}
+
 async fn print_retention_coverage(storage: &Storage, rules: &[config::RetentionRule]) {
+    if let Some(note) = retention_coverage_note(storage, rules).await {
+        println!("\n{note}");
+    }
+}
+
+/// The registries with files and no retention rule, with their file counts. A registry whose
+/// listing failed is named as not counted, not left out as if it held nothing (P1).
+async fn retention_coverage_note(
+    storage: &Storage,
+    rules: &[config::RetentionRule],
+) -> Option<String> {
     let covered: HashSet<&str> = rules.iter().map(|r| r.registry.as_str()).collect();
     if covered.contains("*") {
-        return;
+        return None;
     }
     let all_registries = RegistryType::all()
         .iter()
@@ -5623,19 +5728,18 @@ async fn print_retention_coverage(storage: &Storage, rules: &[config::RetentionR
     let mut uncovered = Vec::new();
     for name in &all_registries {
         if !covered.contains(name) {
-            let count = storage
-                .list(&format!("{}/", name))
-                .await
-                .unwrap_or_default()
-                .len();
-            if count > 0 {
-                uncovered.push(format!("{} ({} files)", name, count));
+            match storage.list(&format!("{}/", name)).await {
+                Ok(keys) if keys.is_empty() => {}
+                Ok(keys) => uncovered.push(format!("{} ({} files)", name, keys.len())),
+                Err(e) => {
+                    tracing::warn!(registry = %name, error = %e.operator_detail(), "retention coverage: listing failed");
+                    uncovered.push(format!("{name} (not counted: listing failed)"));
+                }
             }
         }
     }
-    if !uncovered.is_empty() {
-        println!("\nNote: No retention rules for: {}", uncovered.join(", "));
-    }
+    (!uncovered.is_empty())
+        .then(|| format!("Note: No retention rules for: {}", uncovered.join(", ")))
 }
 
 /// A task the process cannot run without (the audit writer) ends it at once, with 70, and with
@@ -6373,7 +6477,10 @@ mod cleanup_pass_tests {
                 total_bytes: 9_000,
                 evicted_files: 5,
                 bytes_freed: 4_096,
+                skipped: None,
             },
+            phases: Vec::new(),
+            uncounted: Vec::new(),
         };
         let line = gc_done_line(&result, false);
         assert!(
@@ -6396,6 +6503,90 @@ mod cleanup_pass_tests {
             !dry.contains("deleted") && !dry.contains("bytes freed"),
             "{dry}"
         );
+    }
+
+    /// The scheduler says whether a pass checked everything: a skipped phase makes it
+    /// "incomplete", names the phase and why; a report prefix it could not count is named (P1).
+    #[test]
+    fn the_gc_done_line_says_incomplete_and_names_skipped_phases() {
+        let mut result = gc::GcResult {
+            total_candidates: 0,
+            orphaned: 0,
+            deleted: 0,
+            bytes_freed: 0,
+            orphan_keys: Vec::new(),
+            duration_secs: 0.1,
+            uncovered: Vec::new(),
+            metadata_phantoms_removed: 0,
+            skipped_recent: 0,
+            stat_failures: 0,
+            docker_mark_failed: false,
+            proxy_cache_eviction: gc::ProxyCacheEviction::default(),
+            phases: vec![gc::PhaseOutcome {
+                phase: "proxy-cache",
+                skipped: Some(gc::PhaseSkip::Disabled),
+            }],
+            uncounted: Vec::new(),
+        };
+        let clean = gc_done_line(&result, false);
+        assert!(clean.starts_with("GC scheduler: complete in"), "{clean}");
+        assert!(!clean.contains("other phases"), "{clean}");
+        assert!(!clean.contains("skipped:"), "{clean}");
+
+        result.phases.push(gc::PhaseOutcome {
+            phase: "cargo",
+            skipped: Some(gc::PhaseSkip::Listing {
+                prefix: "cargo/".to_string(),
+                detail: "the store directory cargo/index could not be read".to_string(),
+            }),
+        });
+        result.uncounted.push("raw/".to_string());
+        for dry_run in [false, true] {
+            let line = gc_done_line(&result, dry_run);
+            assert!(line.contains("incomplete in"), "{line}");
+            assert!(
+                line.contains("skipping a phase does not undo what the other phases changed"),
+                "{line}"
+            );
+            assert!(
+                line.contains("skipped: cargo (listing cargo/ failed"),
+                "{line}"
+            );
+            assert!(
+                line.contains("not counted (listing failed): raw/"),
+                "{line}"
+            );
+        }
+    }
+
+    /// The coverage note names a registry whose listing failed as not counted, rather than
+    /// leave it out as if it held no files (P1).
+    #[tokio::test]
+    async fn the_retention_coverage_note_says_not_counted_for_a_failed_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        storage
+            .put("pypi/proj/proj-1.0.tar.gz", b"x")
+            .await
+            .unwrap();
+        storage.put("raw/a.txt", b"a").await.unwrap();
+        let maven_only = vec![config::RetentionRule {
+            registry: RegistryType::Maven.as_str().into(),
+            name_glob: None,
+            keep_last: Some(1),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        }];
+        probe.fail_listings_of("pypi/").await;
+        let note = retention_coverage_note(&storage, &maven_only)
+            .await
+            .unwrap();
+        assert!(
+            note.contains("pypi (not counted: listing failed)"),
+            "{note}"
+        );
+        assert!(note.contains("raw (1 files)"), "{note}");
     }
 
     fn artifacts_gauge(rt: RegistryType) -> i64 {

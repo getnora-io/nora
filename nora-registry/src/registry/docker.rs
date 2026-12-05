@@ -1286,7 +1286,7 @@ async fn catalog(State(state): State<AppState>) -> Response {
     let keys = match state.storage.list("docker/").await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = ?e, "docker: failed to list storage for catalog");
+            tracing::error!(error = %e.operator_detail(), "docker: failed to list storage for catalog");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -3399,7 +3399,7 @@ async fn list_tags(
     let mut keys = match state.storage.list(&prefix).await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = ?e, "docker: failed to list manifests for tags");
+            tracing::error!(error = %e.operator_detail(), "docker: failed to list manifests for tags");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -3412,7 +3412,7 @@ async fn list_tags(
         match state.storage.list(&legacy_prefix).await {
             Ok(legacy_keys) => legacy_keys,
             Err(e) => {
-                tracing::error!(error = ?e, "docker: failed to list legacy manifests for tags");
+                tracing::error!(error = %e.operator_detail(), "docker: failed to list legacy manifests for tags");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         }
@@ -3820,7 +3820,7 @@ async fn delete_manifest(
         if let Err(e) =
             delete_tags_for_digest(&state, ns.as_deref(), &name, &local, &reference).await
         {
-            tracing::error!(error = %e, name = %name, reference = %reference, "delete by digest: reading the tags failed; nothing deleted");
+            tracing::error!(error = %e.operator_detail(), name = %name, reference = %reference, "delete by digest: reading the tags failed; nothing deleted");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
@@ -11455,6 +11455,64 @@ mod integration_tests {
                 assert!(ctx.state.storage.stat(&by_digest).await.is_none());
             }
         }
+    }
+
+    /// A delete by digest whose tags listing cannot read the store removes nothing, answers
+    /// without a path, and logs the directory for the operator (P1).
+    #[tokio::test]
+    async fn a_delete_by_digest_over_an_unreadable_manifests_directory_logs_its_path() {
+        use sha2::Digest;
+        use std::os::unix::fs::PermissionsExt;
+        let (_server, ctx, _ns) = table_context().await;
+        let pushed = table_push(&ctx).await;
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&pushed)));
+        let sub = ctx._tempdir.path().join("docker/corp/app/manifests/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&sub).is_err();
+        let path = format!("corp/app/manifests/{digest}");
+        let (capture, guard) = crate::test_helpers::LogCapture::start();
+        let resp = {
+            use axum::extract::{Path, State};
+            use axum::http::Uri;
+            use axum::Extension;
+            super::docker_v2_dispatch(
+                State(ctx.state.clone()),
+                Method::DELETE,
+                Path(path.clone()),
+                Extension(crate::auth::NamespaceAuthority::Unrestricted),
+                format!("/v2/{path}").parse::<Uri>().unwrap(),
+                axum::http::HeaderMap::new(),
+                Body::empty(),
+            )
+            .await
+        };
+        drop(guard);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        assert!(
+            !body.contains("manifests/sub"),
+            "no path in the body: {body}"
+        );
+        let log = capture.text();
+        assert!(
+            log.contains("docker/corp/app/manifests/sub"),
+            "path in the log: {log}"
+        );
+        assert!(ctx
+            .state
+            .storage
+            .stat(&super::manifest_key(None, "corp/app", "1.0"))
+            .await
+            .is_some());
+        assert!(ctx
+            .state
+            .storage
+            .stat(&super::manifest_key(None, "corp/app", &digest))
+            .await
+            .is_some());
     }
 
     /// A push by digest with other bytes is refused also where an upstream is configured (the

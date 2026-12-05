@@ -258,11 +258,13 @@ fn glob_match_inner(p: &[char], t: &[char]) -> bool {
 // ============================================================================
 
 /// Collect Maven versions for a given group/artifact.
-async fn collect_maven_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    let all_keys = storage.list("maven/").await.unwrap_or_else(|e| {
-        tracing::error!("Failed to list maven/ keys: {}", e);
-        Vec::new()
-    });
+async fn collect_maven_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let all_keys = storage
+        .list("maven/")
+        .await
+        .map_err(|e| listing_failed("maven/", &e))?;
     let mut artifacts: std::collections::HashMap<
         String,
         std::collections::HashMap<String, Vec<String>>,
@@ -301,7 +303,7 @@ async fn collect_maven_versions(storage: &Storage) -> Vec<(String, Vec<VersionEn
         }
         result.push((format!("maven:{}", artifact), entries));
     }
-    result
+    Ok(result)
 }
 
 /// Collect rpm package versions per repository from the metadata sidecars
@@ -309,7 +311,9 @@ async fn collect_maven_versions(storage: &Storage) -> Vec<(String, Vec<VersionEn
 /// each version's keys are the package file and its sidecar. Deleting a
 /// version therefore requires the post-delete index regeneration in
 /// `run_retention`.
-async fn collect_rpm_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
+async fn collect_rpm_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
     collect_sidecar_versions(storage, "rpm", rpm_sidecar_version).await
 }
 
@@ -332,7 +336,9 @@ fn rpm_sidecar_version(v: &serde_json::Value) -> SidecarVersion {
 /// (`deb:{repo}/{dist}/{component}/{arch}/{package}`), matching how
 /// `regenerate_indexes` rebuilds one index per distribution × architecture;
 /// flat-root packages group as `deb:{repo}/{arch}/{package}`.
-async fn collect_deb_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
+async fn collect_deb_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
     collect_sidecar_versions(storage, "deb", deb_sidecar_version).await
 }
 
@@ -376,14 +382,12 @@ async fn collect_sidecar_versions(
     storage: &Storage,
     registry: &str,
     parse: fn(&serde_json::Value) -> SidecarVersion,
-) -> Vec<(String, Vec<VersionEntry>)> {
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let prefix = format!("{registry}/");
     let all_keys = storage
-        .list(&format!("{registry}/"))
+        .list(&prefix)
         .await
-        .unwrap_or_else(|e| {
-            tracing::error!("Failed to list {registry}/ keys: {}", e);
-            Vec::new()
-        });
+        .map_err(|e| listing_failed(&prefix, &e))?;
 
     let mut groups: std::collections::HashMap<String, Vec<VersionEntry>> =
         std::collections::HashMap::new();
@@ -392,7 +396,7 @@ async fn collect_sidecar_versions(
             groups.entry(group).or_default().push(entry);
         }
     }
-    groups.into_iter().collect()
+    Ok(groups.into_iter().collect())
 }
 
 /// The group and version a sidecar key (`{registry}/{repo}/.nora-meta/{path}.json`) stands for,
@@ -449,14 +453,13 @@ async fn sidecar_version(
 /// version — a directory of related files ages out as one unit. A file
 /// directly under `raw/{top}/` is its own single-key version. Keys at the
 /// root of `raw/` have no grouping and are never collected (never deleted).
-async fn collect_raw_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    let keys = match storage.list_with_meta("raw/").await {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to list raw/ keys: {}", e);
-            return Vec::new();
-        }
-    };
+async fn collect_raw_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let keys = storage
+        .list_with_meta("raw/")
+        .await
+        .map_err(|e| listing_failed("raw/", &e))?;
 
     // group -> version -> (keys, max_mtime, total_size)
     let mut groups: std::collections::HashMap<
@@ -481,7 +484,7 @@ async fn collect_raw_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntr
         entry.2 += meta.size;
     }
 
-    groups
+    Ok(groups
         .into_iter()
         .map(|(group, versions)| {
             (
@@ -497,7 +500,7 @@ async fn collect_raw_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntr
                     .collect(),
             )
         })
-        .collect()
+        .collect())
 }
 
 /// Collect Hugging Face cached files (#579): one group per repository (`hf:{repo}`), one
@@ -505,14 +508,13 @@ async fn collect_raw_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntr
 /// by when it was cached. The format is pull-through only, so every file is a copy the next
 /// download fetches again: `older_than_days` bounds how long one is kept, `keep_last` how
 /// many files of a repository are.
-async fn collect_hf_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    let keys = match storage.list_with_meta("hf/models/").await {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to list hf/models/ keys: {}", e);
-            return Vec::new();
-        }
-    };
+async fn collect_hf_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let keys = storage
+        .list_with_meta("hf/models/")
+        .await
+        .map_err(|e| listing_failed("hf/models/", &e))?;
     let mut groups: std::collections::HashMap<String, Vec<VersionEntry>> =
         std::collections::HashMap::new();
     for (key, meta) in &keys {
@@ -535,15 +537,17 @@ async fn collect_hf_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry
                 size: meta.size,
             });
     }
-    groups.into_iter().collect()
+    Ok(groups.into_iter().collect())
 }
 
 /// Collect Docker tags for each repository.
-async fn collect_docker_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    let all_keys = storage.list("docker/").await.unwrap_or_else(|e| {
-        tracing::error!("Failed to list docker/ keys: {}", e);
-        Vec::new()
-    });
+async fn collect_docker_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let all_keys = storage
+        .list("docker/")
+        .await
+        .map_err(|e| listing_failed("docker/", &e))?;
     let mut repos: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
 
@@ -583,15 +587,17 @@ async fn collect_docker_versions(storage: &Storage) -> Vec<(String, Vec<VersionE
         }
         result.push((format!("docker:{}", repo), entries));
     }
-    result
+    Ok(result)
 }
 
 /// Collect npm package versions.
-async fn collect_npm_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    let all_keys = storage.list("npm/").await.unwrap_or_else(|e| {
-        tracing::error!("Failed to list npm/ keys: {}", e);
-        Vec::new()
-    });
+async fn collect_npm_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let all_keys = storage
+        .list("npm/")
+        .await
+        .map_err(|e| listing_failed("npm/", &e))?;
     let mut packages: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
 
@@ -650,15 +656,43 @@ async fn collect_npm_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntr
         }
         result.push((format!("npm:{}", pkg), entries));
     }
-    result
+    Ok(result)
 }
 
-/// Collect PyPI package files.
-async fn collect_pypi_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    let all_keys = storage.list("pypi/").await.unwrap_or_else(|e| {
-        tracing::error!("Failed to list pypi/ keys: {}", e);
-        Vec::new()
-    });
+/// A listing retention needs failed: which one, and why, naming the directory (for logs and the
+/// CLI, P1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingFailed {
+    pub prefix: String,
+    pub detail: String,
+}
+
+impl std::fmt::Display for ListingFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "listing {} failed: {}", self.prefix, self.detail)
+    }
+}
+
+/// The listing an operation needs failed: logged with the directory, and kept for the report.
+fn listing_failed(prefix: &str, e: &crate::storage::StorageError) -> ListingFailed {
+    let detail = e.operator_detail();
+    tracing::error!(prefix, error = %detail, "retention: listing failed; nothing of this registry is planned");
+    ListingFailed {
+        prefix: prefix.to_string(),
+        detail,
+    }
+}
+
+/// Collect PyPI package files. A file's keys come from three listings — the files, their hash
+/// markers, the records that a file is NORA's own — and a plan built after any of them failed
+/// would be built on a guess: then nothing of PyPI is planned, and the error says why (P1).
+async fn collect_pypi_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let all_keys = storage
+        .list("pypi/")
+        .await
+        .map_err(|e| listing_failed("pypi/", &e))?;
     let mut packages: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
 
@@ -686,10 +720,10 @@ async fn collect_pypi_versions(storage: &Storage) -> Vec<(String, Vec<VersionEnt
     // Hash markers live outside `pypi/`, one directory per file:
     // `pypi-sha256/<project>/<filename>/<sha256>`. A retired file takes them with it.
     let marker_root = crate::registry::PYPI_HASH_MARKER_PREFIX;
-    let marker_keys = storage.list(marker_root).await.unwrap_or_else(|e| {
-        tracing::error!("Failed to list {} keys: {}", marker_root, e);
-        Vec::new()
-    });
+    let marker_keys = storage
+        .list(marker_root)
+        .await
+        .map_err(|e| listing_failed(marker_root, &e))?;
     let mut markers: std::collections::HashMap<&str, Vec<String>> =
         std::collections::HashMap::new();
     for marker in &marker_keys {
@@ -708,10 +742,7 @@ async fn collect_pypi_versions(storage: &Storage) -> Vec<(String, Vec<VersionEnt
     let own_records: std::collections::HashSet<String> = storage
         .list(own_root)
         .await
-        .unwrap_or_else(|e| {
-            tracing::error!("Failed to list {} keys: {}", own_root, e);
-            Vec::new()
-        })
+        .map_err(|e| listing_failed(own_root, &e))?
         .into_iter()
         .collect();
 
@@ -742,15 +773,17 @@ async fn collect_pypi_versions(storage: &Storage) -> Vec<(String, Vec<VersionEnt
         }
         result.push((format!("pypi:{}", pkg), entries));
     }
-    result
+    Ok(result)
 }
 
 /// Collect Cargo crate versions.
-async fn collect_cargo_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    let all_keys = storage.list("cargo/").await.unwrap_or_else(|e| {
-        tracing::error!("Failed to list cargo/ keys: {}", e);
-        Vec::new()
-    });
+async fn collect_cargo_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let all_keys = storage
+        .list("cargo/")
+        .await
+        .map_err(|e| listing_failed("cargo/", &e))?;
     let mut crates: std::collections::HashMap<
         String,
         std::collections::HashMap<String, Vec<String>>,
@@ -788,14 +821,16 @@ async fn collect_cargo_versions(storage: &Storage) -> Vec<(String, Vec<VersionEn
         }
         result.push((format!("cargo:{}", crate_name), entries));
     }
-    result
+    Ok(result)
 }
 
-async fn collect_go_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry>)> {
-    let all_keys = storage.list("go/").await.unwrap_or_else(|e| {
-        tracing::error!("Failed to list go/ keys: {}", e);
-        Vec::new()
-    });
+async fn collect_go_versions(
+    storage: &Storage,
+) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
+    let all_keys = storage
+        .list("go/")
+        .await
+        .map_err(|e| listing_failed("go/", &e))?;
     let mut modules: std::collections::HashMap<
         String,
         std::collections::HashMap<String, Vec<String>>,
@@ -836,7 +871,7 @@ async fn collect_go_versions(storage: &Storage) -> Vec<(String, Vec<VersionEntry
         }
         result.push((format!("go:{}", module), entries));
     }
-    result
+    Ok(result)
 }
 
 /// Get max modified time and total size across keys.
@@ -863,6 +898,8 @@ pub struct RetentionResult {
     pub bytes_freed: u64,
     pub duration_secs: f64,
     pub plans: Vec<(String, Vec<DeletionPlan>)>,
+    /// Registries nothing was planned for because a listing they need failed, with why (P1).
+    pub skipped: Vec<(crate::registry_type::RegistryType, ListingFailed)>,
 }
 
 /// Run retention across all registries.
@@ -885,16 +922,45 @@ pub async fn run_retention(
 
     // Collect versions from all registries
     let mut all_groups: Vec<(String, Vec<VersionEntry>)> = Vec::new();
-    all_groups.extend(collect_maven_versions(storage).await);
-    all_groups.extend(collect_docker_versions(storage).await);
-    all_groups.extend(collect_npm_versions(storage).await);
-    all_groups.extend(collect_pypi_versions(storage).await);
-    all_groups.extend(collect_cargo_versions(storage).await);
-    all_groups.extend(collect_go_versions(storage).await);
-    all_groups.extend(collect_rpm_versions(storage).await);
-    all_groups.extend(collect_deb_versions(storage).await);
-    all_groups.extend(collect_raw_versions(storage).await);
-    all_groups.extend(collect_hf_versions(storage).await);
+    // A registry is listed only for a run with a rule that can cover it: a run for other
+    // registries neither reads it nor fails on it. A listing that fails plans nothing of the
+    // registry, and the run says so (P1).
+    let mut skipped = Vec::new();
+    {
+        use crate::registry_type::RegistryType;
+        for registry in [
+            RegistryType::Maven,
+            RegistryType::Docker,
+            RegistryType::Npm,
+            RegistryType::PyPI,
+            RegistryType::Cargo,
+            RegistryType::Go,
+            RegistryType::Rpm,
+            RegistryType::Deb,
+            RegistryType::Raw,
+            RegistryType::HuggingFace,
+        ] {
+            if !rule_may_cover(rules, registry.as_str()) {
+                continue;
+            }
+            let collected = match registry {
+                RegistryType::Maven => collect_maven_versions(storage).await,
+                RegistryType::Docker => collect_docker_versions(storage).await,
+                RegistryType::Npm => collect_npm_versions(storage).await,
+                RegistryType::PyPI => collect_pypi_versions(storage).await,
+                RegistryType::Cargo => collect_cargo_versions(storage).await,
+                RegistryType::Go => collect_go_versions(storage).await,
+                RegistryType::Rpm => collect_rpm_versions(storage).await,
+                RegistryType::Deb => collect_deb_versions(storage).await,
+                RegistryType::Raw => collect_raw_versions(storage).await,
+                _ => collect_hf_versions(storage).await,
+            };
+            match collected {
+                Ok(groups) => all_groups.extend(groups),
+                Err(why) => skipped.push((registry, why)),
+            }
+        }
+    }
 
     let mut all_plans: Vec<(String, Vec<DeletionPlan>)> = Vec::new();
     let mut total_planned = 0usize;
@@ -929,9 +995,21 @@ pub async fn run_retention(
             // since it was planned is kept, and reported nowhere as deleted.
             let mut deleted = Vec::with_capacity(plans.len());
             for plan in plans {
-                let Some(keys) = delete_plan_keys(storage, publish_locks, &group_name, &plan).await
-                else {
-                    continue;
+                // A registry whose recheck could not be listed is skipped from then on: nothing
+                // more of it is deleted in this run (P1).
+                if skipped.iter().any(|(r, _)| r.as_str() == registry) {
+                    break;
+                }
+                let keys = match delete_plan_keys(storage, publish_locks, &group_name, &plan).await
+                {
+                    Ok(Some(keys)) => keys,
+                    Ok(None) => continue,
+                    Err((registry, why)) => {
+                        // The recheck could not list what it needs (a Maven version's files, a
+                        // PyPI file's hash markers): the registry is skipped from here on.
+                        skipped.push((registry, why));
+                        break;
+                    }
                 };
                 total_deleted_keys += keys;
                 total_bytes += plan.size;
@@ -1079,7 +1157,15 @@ pub async fn run_retention(
     if !dry_run {
         RETENTION_VERSIONS_DELETED.inc_by(total_planned as u64);
         RETENTION_BYTES_FREED.inc_by(total_bytes);
-        if total_planned > 0 {
+        if !skipped.is_empty() {
+            tracing::warn!(
+                versions = total_planned,
+                keys = total_deleted_keys,
+                bytes_freed = total_bytes,
+                skipped = skipped.len(),
+                "Retention incomplete"
+            );
+        } else if total_planned > 0 {
             info!(
                 versions = total_planned,
                 keys = total_deleted_keys,
@@ -1095,6 +1181,7 @@ pub async fn run_retention(
         bytes_freed: total_bytes,
         duration_secs: duration,
         plans: all_plans,
+        skipped,
     }
 }
 
@@ -1118,6 +1205,16 @@ enum Writers {
 }
 
 impl Writers {
+    /// The registry these writers write.
+    fn registry(&self) -> crate::registry_type::RegistryType {
+        use crate::registry_type::RegistryType;
+        match self {
+            Self::Repository { registry, .. } => *registry,
+            Self::MavenArtifact { .. } => RegistryType::Maven,
+            Self::PypiFile { .. } => RegistryType::PyPI,
+        }
+    }
+
     /// The writers of the versions of `group_name` (`{registry}:{name}`), `plan` being one of
     /// them; `None` for a format whose versions are deleted under each key's lock alone.
     fn of(group_name: &str, plan: &DeletionPlan) -> Option<Self> {
@@ -1179,14 +1276,19 @@ impl Writers {
 /// deploy that rewrote one of them changed the version's `modified`; one that added a file to
 /// the version (a classifier's jar, the pom) changed its files, and deleting the planned ones
 /// would leave the added file alone. A version whose files cannot be listed is not known to be
-/// unchanged, and is kept.
-async fn maven_version_unchanged(storage: &Storage, plan: &DeletionPlan) -> bool {
+/// unchanged: that is an error, kept with its reason, and the run deletes no more of Maven (P1).
+async fn maven_version_unchanged(
+    storage: &Storage,
+    plan: &DeletionPlan,
+) -> std::result::Result<bool, ListingFailed> {
     let Some((dir, _)) = plan.keys.first().and_then(|key| key.rsplit_once('/')) else {
-        return false;
+        return Ok(false);
     };
-    let Ok(listed) = storage.list(&format!("{dir}/")).await else {
-        return false;
-    };
+    let version_dir = format!("{dir}/");
+    let listed = storage
+        .list(&version_dir)
+        .await
+        .map_err(|e| listing_failed(&version_dir, &e))?;
     // The version's own files: a deeper key is a file of another artifact's version.
     let mut stored: Vec<&str> = listed
         .iter()
@@ -1199,17 +1301,22 @@ async fn maven_version_unchanged(storage: &Storage, plan: &DeletionPlan) -> bool
     stored.sort_unstable();
     let mut planned: Vec<&str> = plan.keys.iter().map(String::as_str).collect();
     planned.sort_unstable();
-    stored == planned && aggregate_meta(storage, &plan.keys).await.0 == plan.modified
+    Ok(stored == planned && aggregate_meta(storage, &plan.keys).await.0 == plan.modified)
 }
 
 /// Whether a PyPI file is still the keys `plan` takes, as old as when it was planned. An upload
 /// that replaced the file changed its `modified` (a file is as old as the file itself, the plan's
 /// first key); one that was still running when the plan was made has since stored the `.sha256`,
 /// the hash marker and the record beside the file, and deleting the planned keys would leave
-/// those alone. A file whose markers cannot be listed is not known to be unchanged, and is kept.
-async fn pypi_file_unchanged(storage: &Storage, project: &str, plan: &DeletionPlan) -> bool {
+/// those alone. A file whose markers cannot be listed is not known to be unchanged: an error,
+/// kept with its reason, and the run deletes no more of PyPI (P1).
+async fn pypi_file_unchanged(
+    storage: &Storage,
+    project: &str,
+    plan: &DeletionPlan,
+) -> std::result::Result<bool, ListingFailed> {
     let Some(file_key) = plan.keys.first() else {
-        return false;
+        return Ok(false);
     };
     let filename = file_key.rsplit('/').next().unwrap_or("");
     // The keys of the file, found the way `collect_pypi_versions` finds them.
@@ -1219,12 +1326,11 @@ async fn pypi_file_unchanged(storage: &Storage, project: &str, plan: &DeletionPl
         stored.push(hash_key);
     }
     let marker_root = crate::registry::PYPI_HASH_MARKER_PREFIX;
-    let Ok(markers) = storage
-        .list(&format!("{marker_root}{project}/{filename}/"))
+    let marker_dir = format!("{marker_root}{project}/{filename}/");
+    let markers = storage
+        .list(&marker_dir)
         .await
-    else {
-        return false;
-    };
+        .map_err(|e| listing_failed(&marker_dir, &e))?;
     stored.extend(markers);
     let own = crate::registry::pypi_own_file_key(project, filename);
     if storage.stat(&own).await.is_some() {
@@ -1233,11 +1339,11 @@ async fn pypi_file_unchanged(storage: &Storage, project: &str, plan: &DeletionPl
     stored.sort_unstable();
     let mut planned = plan.keys.clone();
     planned.sort_unstable();
-    stored == planned
+    Ok(stored == planned
         && aggregate_meta(storage, std::slice::from_ref(file_key))
             .await
             .0
-            == plan.modified
+            == plan.modified)
 }
 
 /// Whether the version `plan` takes still reads as it did when it was planned, read under the
@@ -1251,13 +1357,13 @@ async fn plan_still_current(
     writers: &Writers,
     group_name: &str,
     plan: &DeletionPlan,
-) -> bool {
-    match writers {
+) -> std::result::Result<bool, ListingFailed> {
+    Ok(match writers {
         Writers::Repository {
             registry, parse, ..
         } => {
             let Some(sidecar) = plan.keys.iter().find(|key| key.contains("/.nora-meta/")) else {
-                return false;
+                return Ok(false);
             };
             sidecar_version(storage, registry.as_str(), sidecar, *parse)
                 .await
@@ -1267,21 +1373,23 @@ async fn plan_still_current(
                         && entry.modified == plan.modified
                 })
         }
-        Writers::MavenArtifact { .. } => maven_version_unchanged(storage, plan).await,
-        Writers::PypiFile { project, .. } => pypi_file_unchanged(storage, project, plan).await,
-    }
+        Writers::MavenArtifact { .. } => maven_version_unchanged(storage, plan).await?,
+        Writers::PypiFile { project, .. } => pypi_file_unchanged(storage, project, plan).await?,
+    })
 }
 
 /// Delete the keys of one plan, so that no publish of them is interleaved: under the lock its
 /// writers hold ([`Writers`]) when that is not each key's own — and then only if the version is
 /// still the one planned — and each key under its own lock, as before. Returns the number of
-/// keys deleted, or `None` when the version changed since it was planned and is kept.
+/// keys deleted, or `None` when the version changed since it was planned and is kept; an error,
+/// with the registry, when the recheck could not list what it needs (a Maven version's files, a
+/// PyPI file's hash markers), and then nothing of the plan is deleted.
 async fn delete_plan_keys(
     storage: &Storage,
     publish_locks: &PublishLocks,
     group_name: &str,
     plan: &DeletionPlan,
-) -> Option<usize> {
+) -> std::result::Result<Option<usize>, (crate::registry_type::RegistryType, ListingFailed)> {
     // LOCK-SAFE: tokio mutexes. The writers' lock is taken before any key's, as the handlers
     // take a shorter path's lock first; no holder of a key's lock waits for the writers' lock.
     let writers = Writers::of(group_name, plan);
@@ -1293,13 +1401,16 @@ async fn delete_plan_keys(
         None => None,
     };
     if let Some(writers) = &writers {
-        if !plan_still_current(storage, writers, group_name, plan).await {
+        if !plan_still_current(storage, writers, group_name, plan)
+            .await
+            .map_err(|why| (writers.registry(), why))?
+        {
             info!(
                 group = %group_name,
                 version = %plan.version_name,
                 "Retention: version changed since it was planned — kept"
             );
-            return None;
+            return Ok(None);
         }
     }
     let writer_lock_key = writers.as_ref().map(Writers::lock_key);
@@ -1318,7 +1429,7 @@ async fn delete_plan_keys(
             deleted += 1;
         }
     }
-    Some(deleted)
+    Ok(Some(deleted))
 }
 
 /// Reconcile the Maven documents of the artifacts retention touched (#1281), `regen` mapping each
@@ -1387,6 +1498,14 @@ fn find_matching_rule<'a>(
         (r.registry == registry || (r.registry == "*" && wildcard_covers(registry)))
             && r.name_glob.as_deref().is_none_or(|g| glob_match(g, name))
     })
+}
+
+/// Whether any rule can cover a group of `registry` (its own, or a `*` that covers it): a
+/// registry no rule can cover is not collected at all.
+fn rule_may_cover(rules: &[RetentionRule], registry: &str) -> bool {
+    rules
+        .iter()
+        .any(|r| r.registry == registry || (r.registry == "*" && wildcard_covers(registry)))
 }
 
 /// A `*` rule covers the registries `all` enables. An opt-in format (Hugging Face) is pruned
@@ -2114,7 +2233,7 @@ mod tests {
                 .unwrap();
         }
 
-        let groups = super::collect_docker_versions(&storage).await;
+        let groups = super::collect_docker_versions(&storage).await.unwrap();
         let myapp = groups
             .iter()
             .find(|(g, _)| g == "docker:myapp")
@@ -2236,7 +2355,7 @@ mod tests {
             .await
             .unwrap();
 
-        let groups = super::collect_docker_versions(&storage).await;
+        let groups = super::collect_docker_versions(&storage).await.unwrap();
         let lib = groups
             .iter()
             .find(|(g, _)| g == "docker:lib")
@@ -2861,7 +2980,7 @@ mod format_retention_tests {
             )
             .await
             .unwrap();
-        let groups = collect_npm_versions(&storage).await;
+        let groups = collect_npm_versions(&storage).await.unwrap();
         let (_, versions) = groups
             .iter()
             .find(|(p, _)| p == "npm:a")
@@ -3597,7 +3716,7 @@ mod format_retention_tests {
                     .unwrap();
             }
         }
-        let mut groups = collect_hf_versions(&ctx.state.storage).await;
+        let mut groups = collect_hf_versions(&ctx.state.storage).await.unwrap();
         groups.sort_by(|a, b| a.0.cmp(&b.0));
         let names: Vec<(&str, usize)> = groups.iter().map(|(g, v)| (g.as_str(), v.len())).collect();
         assert_eq!(
@@ -3670,7 +3789,7 @@ mod format_retention_tests {
             ctx.state.storage.put(k, b"data").await.unwrap();
         }
 
-        let groups = collect_raw_versions(&ctx.state.storage).await;
+        let groups = collect_raw_versions(&ctx.state.storage).await.unwrap();
         let stream = groups.iter().find(|(g, _)| g == "raw:stream").unwrap();
         assert_eq!(stream.1.len(), 2, "two prefix versions");
         assert!(
@@ -4285,7 +4404,7 @@ mod format_retention_tests {
         .await;
         maven_put(&ctx, "com/example/race/1.1/race-1.1.jar", "release").await;
 
-        let groups = collect_maven_versions(storage).await;
+        let groups = collect_maven_versions(storage).await.unwrap();
         let versions = groups
             .into_iter()
             .find(|(name, _)| name == "maven:com/example/race")
@@ -5849,5 +5968,322 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
     async fn a_key_is_deleted_under_its_own_lock_object_store() {
         let (ctx, _outage, _dir) = in_memory();
         a_key_is_deleted_under_its_own_lock(ctx).await;
+    }
+}
+
+#[cfg(test)]
+mod pypi_inputs_listed_in_full {
+    //! PyPI retention plans from three listings: the files, their hash markers and the records
+    //! that a file is NORA's own. A plan built after any of them failed is built on a guess, so
+    //! none is built and nothing of PyPI is touched; once the listings answer, retention runs.
+    use super::*;
+    use std::sync::Arc;
+
+    fn locks() -> PublishLocks {
+        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn keep_one() -> Vec<RetentionRule> {
+        vec![RetentionRule {
+            registry: "pypi".into(),
+            name_glob: None,
+            keep_last: Some(1),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        }]
+    }
+
+    /// Two files of one project, without markers or records: keep_last=1 retires the older.
+    async fn two_files(storage: &Storage, root: &std::path::Path) {
+        for (i, file) in ["proj-1.0-py3-none-any.whl", "proj-2.0-py3-none-any.whl"]
+            .iter()
+            .enumerate()
+        {
+            let key = format!("pypi/proj/{file}");
+            storage.put(&key, file.as_bytes()).await.unwrap();
+            // Distinct ages so the plan is deterministic.
+            let path = root.join(&key);
+            let mtime = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_000_000 + i as u64 * 1000);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+    }
+
+    async fn retention_with_failed(prefix: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        two_files(&storage, dir.path()).await;
+        probe.forget_mutations().await;
+
+        probe.fail_listings_of(prefix).await;
+        let failed = run_retention(&storage, &locks(), None, &keep_one(), false).await;
+        let touched: Vec<_> = probe
+            .mutations()
+            .await
+            .into_iter()
+            .filter(|(_, key)| key.starts_with("pypi"))
+            .collect();
+        assert!(
+            touched.is_empty(),
+            "listing {prefix} failed, yet PyPI was changed: {touched:?} ({} planned)",
+            failed.planned
+        );
+        assert_eq!(
+            failed
+                .skipped
+                .iter()
+                .map(|(registry, why)| (*registry, why.prefix.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(crate::registry_type::RegistryType::PyPI, prefix)],
+            "the skip is reported"
+        );
+
+        // Once the listing answers, the older file is retired.
+        probe.heal().await;
+        let healed = run_retention(&storage, &locks(), None, &keep_one(), false).await;
+        assert_eq!(healed.planned, 1, "after {prefix} heals");
+        assert!(healed.skipped.is_empty());
+        assert!(storage
+            .stat("pypi/proj/proj-1.0-py3-none-any.whl")
+            .await
+            .is_none());
+        assert!(storage
+            .stat("pypi/proj/proj-2.0-py3-none-any.whl")
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_file_listing_changes_nothing() {
+        retention_with_failed("pypi/").await;
+    }
+
+    #[tokio::test]
+    async fn failed_hash_marker_listing_changes_nothing() {
+        retention_with_failed(crate::registry::PYPI_HASH_MARKER_PREFIX).await;
+    }
+
+    #[tokio::test]
+    async fn failed_own_record_listing_changes_nothing() {
+        retention_with_failed(crate::registry::PYPI_OWN_PREFIX).await;
+    }
+
+    /// PyPI is listed only for a run with a rule that can cover it: a run whose rules are all
+    /// for Maven neither lists PyPI nor reports it skipped when its listing would fail.
+    #[tokio::test]
+    async fn pypi_is_not_listed_without_a_rule_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        two_files(&storage, dir.path()).await;
+        probe.fail_listings_of("pypi/").await;
+        let maven_only = vec![RetentionRule {
+            registry: crate::registry_type::RegistryType::Maven.as_str().into(),
+            name_glob: None,
+            keep_last: Some(1),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        }];
+        let result = run_retention(&storage, &locks(), None, &maven_only, false).await;
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+    }
+
+    /// The hash markers of each planned file are listed again under its lock before it is
+    /// deleted. That listing failing on the second plan, after the first file went, is reported:
+    /// PyPI is skipped with why, the file is kept, and no PyPI file goes after it.
+    #[tokio::test]
+    async fn a_failed_recheck_listing_is_reported_not_taken_for_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        let files = [
+            "proj-1.0-py3-none-any.whl",
+            "proj-2.0-py3-none-any.whl",
+            "proj-3.0-py3-none-any.whl",
+        ];
+        for (i, file) in files.iter().enumerate() {
+            let key = format!("pypi/proj/{file}");
+            storage.put(&key, file.as_bytes()).await.unwrap();
+            let mtime = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_000_000 + i as u64 * 1000);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(&key))
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        probe.forget_mutations().await;
+        // keep_last=1 keeps 3.0; the plans take 2.0, then 1.0, whose recheck listing fails.
+        let marker_of_oldest = format!(
+            "{}proj/{}/",
+            crate::registry::PYPI_HASH_MARKER_PREFIX,
+            files[0]
+        );
+        probe.fail_listings_of(&marker_of_oldest).await;
+
+        let result = run_retention(&storage, &locks(), None, &keep_one(), false).await;
+        assert_eq!(
+            probe.mutations().await,
+            vec![("delete", "pypi/proj/proj-2.0-py3-none-any.whl".to_string())]
+        );
+        assert!(storage
+            .stat("pypi/proj/proj-1.0-py3-none-any.whl")
+            .await
+            .is_some());
+        assert_eq!(
+            result
+                .skipped
+                .iter()
+                .map(|(registry, why)| (*registry, why.prefix.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(
+                crate::registry_type::RegistryType::PyPI,
+                marker_of_oldest.as_str()
+            )]
+        );
+    }
+
+    /// Maven rechecks each planned version's files under its lock. That listing failing on the
+    /// first plan, before anything of Maven went: no Maven version is deleted, and Maven is
+    /// reported skipped with the reason (CLI exit 1) — the version is not taken for changed.
+    #[tokio::test]
+    async fn a_failed_maven_recheck_deletes_no_version_of_maven() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        for (i, v) in ["1.0.0", "1.1.0", "1.2.0"].iter().enumerate() {
+            let key = format!("maven/com/example/lib/{v}/lib-{v}.jar");
+            storage.put(&key, v.as_bytes()).await.unwrap();
+            let mtime = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_000_000 + i as u64 * 1000);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(&key))
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        probe.forget_mutations().await;
+        // keep_last=1 keeps 1.2.0; the plans take 1.1.0 first, whose recheck fails.
+        probe.fail_listings_of("maven/com/example/lib/1.1.0/").await;
+        let rules = vec![RetentionRule {
+            registry: crate::registry_type::RegistryType::Maven.as_str().into(),
+            name_glob: None,
+            keep_last: Some(1),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        }];
+        let result = run_retention(&storage, &locks(), None, &rules, false).await;
+        let deleted: Vec<_> = probe
+            .mutations()
+            .await
+            .into_iter()
+            .filter(|(op, key)| *op == "delete" && key.starts_with("maven/"))
+            .collect();
+        assert!(deleted.is_empty(), "{deleted:?}");
+        assert_eq!(
+            result
+                .skipped
+                .iter()
+                .map(|(registry, why)| (*registry, why.prefix.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(
+                crate::registry_type::RegistryType::Maven,
+                "maven/com/example/lib/1.1.0/"
+            )]
+        );
+    }
+}
+
+#[cfg(test)]
+mod every_listing_reaches_the_report {
+    //! A registry whose listing fails is planned from nothing — and reported: a run that read none
+    //! of a registry a rule covers is not a run that found nothing to delete there (P1).
+    use super::*;
+    use crate::test_helpers::outage_storage;
+
+    #[tokio::test]
+    async fn a_registry_whose_listing_fails_is_reported_skipped() {
+        let mut failures = Vec::new();
+        for (registry, prefix) in [
+            ("maven", "maven/"),
+            ("docker", "docker/"),
+            ("npm", "npm/"),
+            ("cargo", "cargo/"),
+            ("go", "go/"),
+            ("rpm", "rpm/"),
+            ("deb", "deb/"),
+            ("raw", "raw/"),
+            ("hf", "hf/models/"),
+        ] {
+            let (storage, outage) = outage_storage();
+            outage.fail_listings_of(prefix);
+            let rule = RetentionRule {
+                registry: registry.into(),
+                name_glob: None,
+                keep_last: Some(1),
+                older_than_days: None,
+                include_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+            };
+            let result = run_retention(
+                &storage,
+                &std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+                None,
+                &[rule],
+                true,
+            )
+            .await;
+            let reported: Vec<(&str, &str)> = result
+                .skipped
+                .iter()
+                .map(|(r, why)| (r.as_str(), why.prefix.as_str()))
+                .collect();
+            if reported != vec![(registry, prefix)] {
+                failures.push(format!("{registry}: reported {reported:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A registry no rule covers is not listed: its listing failing reports nothing.
+    #[tokio::test]
+    async fn a_registry_no_rule_covers_is_not_read() {
+        let (storage, outage) = outage_storage();
+        for prefix in [
+            "docker/",
+            "npm/",
+            "cargo/",
+            "go/",
+            "rpm/",
+            "deb/",
+            "raw/",
+            "hf/models/",
+        ] {
+            outage.fail_listings_of(prefix);
+        }
+        let rule = RetentionRule {
+            registry: "maven".into(),
+            name_glob: None,
+            keep_last: Some(1),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        };
+        let result = run_retention(
+            &storage,
+            &std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            None,
+            &[rule],
+            true,
+        )
+        .await;
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
     }
 }
