@@ -1812,6 +1812,56 @@ pub async fn chunked_upstream(body: &'static [u8]) -> String {
     format!("http://{addr}")
 }
 
+/// An upstream that declares `body` whole with `Content-Length`, then closes the first connection
+/// after half of it; later connections get it whole.
+pub async fn breaking_upstream(body: &'static [u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut sent = body.len() / 2;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body[..sent]).await;
+            sent = body.len();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// An upstream that declares `length` body bytes for one request and sends them until the
+/// connection fails; the receiver gets the count of bytes it sent.
+pub async fn counting_upstream(length: u64) -> (String, tokio::sync::oneshot::Receiver<u64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (count, counted) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let _ = socket.read(&mut request).await;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+        socket.write_all(head.as_bytes()).await.unwrap();
+        let chunk = [0u8; 64 * 1024];
+        let mut sent = 0u64;
+        while sent < length {
+            let n = chunk.len().min(usize::try_from(length - sent).unwrap());
+            if socket.write_all(&chunk[..n]).await.is_err() {
+                break;
+            }
+            sent += n as u64;
+        }
+        let _ = count.send(sent);
+    });
+    (format!("http://{addr}"), counted)
+}
+
 /// The path of every request an upstream mock has received, in order.
 pub async fn upstream_paths(upstream: &wiremock::MockServer) -> Vec<String> {
     upstream
