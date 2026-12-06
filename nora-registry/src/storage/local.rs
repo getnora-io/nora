@@ -3102,6 +3102,86 @@ mod tests {
         }
     }
 
+    /// While a writer swaps a large key between two versions, every `get` returns the pin of
+    /// the bytes it read (#1153 under load). A read takes long enough that writes finish
+    /// during it, so a pin looked up before or after the read would belong to another version.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_during_repeated_writes_return_the_pin_of_their_bytes() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = std::sync::Arc::new(LocalStorage::new(dir.path().to_str().unwrap()));
+        let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+        // Two versions of 32 MiB, kept outside the store and linked in for each write, so a
+        // write costs a rename and a pin, not 32 MiB of copying.
+        let versions: Vec<(std::path::PathBuf, String)> = [b'a', b'b']
+            .into_iter()
+            .map(|fill| {
+                let body = vec![fill; 32 * 1024 * 1024];
+                let path = dir.path().join(format!("version-{}", fill as char));
+                std::fs::write(&path, &body).unwrap();
+                (path, sha(&body))
+            })
+            .collect();
+        let (first, first_sha) = &versions[0];
+        let src = dir.path().join("src");
+        std::fs::hard_link(first, &src).unwrap();
+        storage
+            .put_from_path("raw/k", &src, Some(first_sha))
+            .await
+            .unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let writer = {
+            let (storage, src) = (storage.clone(), src.clone());
+            tokio::spawn(async move {
+                let mut writes = 0usize;
+                // Starts with the second version: a rename onto a link to the same file
+                // changes nothing and leaves the source behind.
+                for (path, sha256) in versions.iter().cycle().skip(1) {
+                    if std::time::Instant::now() >= until {
+                        break;
+                    }
+                    std::fs::hard_link(path, &src).unwrap();
+                    storage
+                        .put_from_path("raw/k", &src, Some(sha256))
+                        .await
+                        .unwrap();
+                    writes += 1;
+                }
+                writes
+            })
+        };
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let storage = storage.clone();
+                tokio::spawn(async move {
+                    let (mut reads, mut wrong) = (0usize, 0usize);
+                    while std::time::Instant::now() < until {
+                        let (bytes, pin) = storage.get("raw/k").await.unwrap();
+                        reads += 1;
+                        if pin.as_deref() != Some(sha(&bytes).as_str()) {
+                            wrong += 1;
+                        }
+                    }
+                    (reads, wrong)
+                })
+            })
+            .collect();
+
+        let writes = writer.await.unwrap();
+        let (mut reads, mut wrong) = (0, 0);
+        for reader in readers {
+            let (r, w) = reader.await.unwrap();
+            reads += r;
+            wrong += w;
+        }
+        assert!(writes > 10 && reads > 10, "{writes} writes, {reads} reads");
+        assert_eq!(
+            wrong, 0,
+            "{wrong} of {reads} reads returned another version's pin"
+        );
+    }
+
     /// Only the staging directory itself, at the root and spelled exactly, is left out; a key
     /// whose path merely contains or starts with that name is listed as the full walk lists it.
     #[tokio::test]
