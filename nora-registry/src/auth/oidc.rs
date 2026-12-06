@@ -18,7 +18,6 @@ use jsonwebtoken::{
     TokenData, Validation,
 };
 use parking_lot::RwLock;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,13 +104,16 @@ struct OidcDiscoveryDoc {
 /// OIDC validator — thread-safe, holds cached JWKS per issuer.
 pub struct OidcValidator {
     config: OidcConfig,
-    http_client: Client,
+    http_client: crate::upstream_client::UpstreamClient,
     /// issuer URL → cached JWKS
     jwks_cache: RwLock<HashMap<String, CachedJwks>>,
     /// issuer URL → JWKS URI from a successful discovery (never the fallback)
     discovered_jwks_uri: RwLock<HashMap<String, String>>,
     /// issuer URL → time of the last failed fetch
     jwks_failed_at: RwLock<HashMap<String, Instant>>,
+    /// Issuers whose last refresh the guard refused, and when: no expired keys are served
+    /// for them, and only a successful fetch clears the entry.
+    jwks_refused: RwLock<HashMap<String, Instant>>,
     /// Per-issuer single-flight for JWKS refreshes: on a cold start under load, one request
     /// per issuer fetches and the rest wait for its result. Keyed per issuer so a slow or
     /// unreachable issuer never blocks refreshes for a healthy one. Bounded by the number of
@@ -124,6 +126,14 @@ const OIDC_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// After a failed JWKS fetch with no stale keys to serve, requests fail fast for
 /// this long instead of each one calling the issuer again.
+/// The error a JWKS refresh ends with when the guard refused where it led: the issuer's
+/// discovery or its discovered `jwks_uri` pointed at an address no one named.
+const JWKS_REFUSED: &str = "JWKS refused: the issuer's keys are at an address NORA does not reach";
+
+/// How long a refused issuer is not asked again: no longer than after an ordinary failure;
+/// then discovery runs afresh.
+const JWKS_REFUSAL_BACKOFF: Duration = JWKS_FAILURE_BACKOFF;
+
 const JWKS_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Outcome of an OIDC discovery request, reduced to what the caller needs. Pure classification,
@@ -187,13 +197,14 @@ impl OidcValidator {
     ///
     /// The client should be pre-configured with any required TLS settings
     /// (e.g. custom CA certificates). Per-request timeouts are applied internally.
-    pub fn new(config: OidcConfig, http_client: Client) -> Self {
+    pub fn new(config: OidcConfig, http_client: crate::upstream_client::UpstreamClient) -> Self {
         Self {
             config,
             http_client,
             jwks_cache: RwLock::new(HashMap::new()),
             discovered_jwks_uri: RwLock::new(HashMap::new()),
             jwks_failed_at: RwLock::new(HashMap::new()),
+            jwks_refused: RwLock::new(HashMap::new()),
             issuer_refresh_locks: RwLock::new(HashMap::new()),
         }
     }
@@ -352,7 +363,12 @@ impl OidcValidator {
             .get(&provider.issuer)
             .is_some_and(|t| t.elapsed() < JWKS_FAILURE_BACKOFF);
         let fresh = matches!(cached, Some((_, true)));
-        let stale = matches!(cached, Some((_, false)));
+        // A refused issuer gets no expired keys; within the refusal window it is not asked.
+        let refused_at = self.jwks_refused.read().get(&provider.issuer).copied();
+        if !fresh && refused_at.is_some_and(|t| t.elapsed() < JWKS_REFUSAL_BACKOFF) {
+            return Err(format!("{JWKS_REFUSED} ({})", provider.name));
+        }
+        let stale = refused_at.is_none() && matches!(cached, Some((_, false)));
 
         match decide_jwks_action(fresh, stale, failed_recently) {
             // The lock winner refreshed the cache while we waited, or stale keys cover the
@@ -372,8 +388,21 @@ impl OidcValidator {
         }
 
         // Refresh over the network (only reached when not backing off).
-        let jwks_uri = self.resolve_jwks_uri(provider).await?;
-        match self.fetch_jwks(&jwks_uri).await {
+        let fetched = match self.resolve_jwks_uri(provider).await {
+            Ok(jwks_uri) => self.fetch_jwks(&jwks_uri).await,
+            Err(e) => Err(e),
+        };
+        if fetched.as_ref().is_err_and(|e| e == JWKS_REFUSED) {
+            // The guard refused the discovery or the discovered URI: remember it, forget the URI
+            // so discovery runs again after the window, and serve no expired keys.
+            self.jwks_refused
+                .write()
+                .insert(provider.issuer.clone(), Instant::now());
+            self.discovered_jwks_uri.write().remove(&provider.issuer);
+            tracing::warn!(provider = %provider.name, "JWKS refused by the upstream guard; no expired keys are served");
+            return Err(format!("{JWKS_REFUSED} ({})", provider.name));
+        }
+        match fetched {
             Ok(jwks) => {
                 self.jwks_cache.write().insert(
                     provider.issuer.clone(),
@@ -383,14 +412,19 @@ impl OidcValidator {
                     },
                 );
                 self.jwks_failed_at.write().remove(&provider.issuer);
+                self.jwks_refused.write().remove(&provider.issuer);
                 Ok(jwks)
             }
             Err(e) => {
                 self.jwks_failed_at
                     .write()
                     .insert(provider.issuer.clone(), Instant::now());
-                // Stale fallback: serve expired keys if we have any.
-                if let Some(jwks) = self.stale_jwks(&provider.issuer) {
+                // Stale fallback: serve expired keys if we have any — never for an issuer the
+                // guard refused and that has not recovered yet.
+                if let Some(jwks) = self
+                    .stale_jwks(&provider.issuer)
+                    .filter(|_| refused_at.is_none())
+                {
                     tracing::warn!(
                         provider = %provider.name,
                         error = %e,
@@ -461,6 +495,8 @@ impl OidcValidator {
                 let body = resp.bytes().await.unwrap_or_default();
                 (Some(status), body)
             }
+            // The guard's refusal is not "discovery unavailable": no legacy fallback.
+            Err(e) if e.is_refused() => return Err(JWKS_REFUSED.to_string()),
             Err(_) => (None, Default::default()),
         };
 
@@ -493,7 +529,13 @@ impl OidcValidator {
             .timeout(OIDC_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(|e| format!("HTTP error: {}", e))?;
+            .map_err(|e| {
+                if e.is_refused() {
+                    JWKS_REFUSED.to_string()
+                } else {
+                    format!("HTTP error: {}", e)
+                }
+            })?;
 
         if !resp.status().is_success() {
             return Err(format!("JWKS endpoint returned {}", resp.status()));
@@ -723,7 +765,10 @@ mod tests {
     #[test]
     fn test_match_role_first_wins() {
         let config = OidcConfig::default();
-        let validator = OidcValidator::new(config, Client::new());
+        let validator = OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
 
         let provider = OidcProvider {
             name: "test".to_string(),
@@ -869,7 +914,10 @@ mod tests {
         };
         config.providers.insert(0, decoy);
 
-        let v = OidcValidator::new(config, Client::new());
+        let v = OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
         let identity = v.validate_token(&token).await.expect("valid token");
         assert_eq!(
             identity.max_token_lifetime_secs, 900,
@@ -892,7 +940,10 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let v = std::sync::Arc::new(OidcValidator::new(config, Client::new()));
+        let v = std::sync::Arc::new(OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        ));
 
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..50 {
@@ -916,7 +967,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(503))
             .mount(&server)
             .await;
-        let v = std::sync::Arc::new(OidcValidator::new(config, Client::new()));
+        let v = std::sync::Arc::new(OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        ));
 
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..20 {
@@ -952,7 +1006,10 @@ mod tests {
             .expect(3)
             .mount(&server)
             .await;
-        let v = OidcValidator::new(config, Client::new());
+        let v = OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
 
         for _ in 0..3 {
             assert!(v.validate_token(&token).await.is_ok());
@@ -982,7 +1039,10 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let v = OidcValidator::new(config, Client::new());
+        let v = OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
         let issuer = v.config.providers[0].issuer.clone();
 
         // 1) Cold fetch fails with nothing cached: the failure is recorded.
@@ -1034,7 +1094,10 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let v = OidcValidator::new(config, Client::new());
+        let v = OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
 
         assert!(v.validate_token(&token).await.is_ok());
         // The fallback URI must not have been cached as a discovered jwks_uri.
@@ -1074,7 +1137,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(503))
             .mount(&server)
             .await;
-        let v = OidcValidator::new(config, Client::new());
+        let v = OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
 
         assert!(v.validate_token(&token).await.is_ok(), "cold fetch");
         assert!(
@@ -1089,6 +1155,83 @@ mod tests {
             server.received_requests().await.unwrap().len(),
             2,
             "issuer was hammered while stale keys were available"
+        );
+    }
+
+    /// A discovered `jwks_uri` the guard refuses is a state of its own. No expired
+    /// keys are served (the token is refused), the URI is forgotten for the next discovery, and
+    /// the next validation under the same issuer sees the refusal without a new request.
+    #[tokio::test]
+    async fn a_refused_jwks_uri_serves_no_stale_keys() {
+        use crate::auth::oidc_integration_tests::TEST_JWKS_JSON;
+        use wiremock::{matchers::path, Mock, ResponseTemplate};
+
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in inside.incoming() {
+                if stream.is_ok() {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        // TTL 0: every validation refreshes; discovery names the issuer's own /jwks first.
+        let (server, config, token) = mock_issuer(None, 0).await;
+        let issuer = config.providers[0].issuer.clone();
+        Mock::given(path("/.well-known/openid-configuration"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "jwks_uri": format!("{issuer}/jwks") })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/jwks"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(TEST_JWKS_JSON, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let mut whole = crate::config::Config::default();
+        whole.auth.oidc = config.clone();
+        let clients = crate::upstream_client::upstream_clients(
+            &whole,
+            crate::upstream_client::ProxySource::Env,
+            &[],
+            |p| reqwest::Client::builder().redirect(p.unwrap_or_default()),
+        )
+        .expect("guarded clients");
+        let v = OidcValidator::new(config, clients.follow);
+        assert!(v.validate_token(&token).await.is_ok(), "cold fetch");
+        // Later discovery named an inside address no one named.
+        let inside_uri = format!("http://127.0.0.1:{port}/jwks");
+        v.discovered_jwks_uri
+            .write()
+            .insert(issuer.clone(), inside_uri.clone());
+        let asked_before = server.received_requests().await.unwrap().len();
+        assert!(
+            v.validate_token(&token).await.is_err(),
+            "a refused jwks_uri served the expired keys"
+        );
+        assert_ne!(
+            v.discovered_jwks_uri.read().get(&issuer),
+            Some(&inside_uri),
+            "the refused jwks_uri is kept for the next discovery"
+        );
+        assert!(
+            v.validate_token(&token).await.is_err(),
+            "the next validation got past the refusal"
+        );
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            asked_before,
+            "the issuer was asked again within the refusal"
+        );
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "NORA connected inside"
         );
     }
 
@@ -1129,7 +1272,10 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let v = OidcValidator::new(config, Client::new());
+        let v = OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
 
         assert!(
             v.validate_token(&token).await.is_ok(),
@@ -1174,7 +1320,10 @@ mod tests {
                 .mount(s)
                 .await;
         }
-        let v = OidcValidator::new(two_issuer_config(ca, cb), Client::new());
+        let v = OidcValidator::new(
+            two_issuer_config(ca, cb),
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
 
         assert!(v.validate_token(&ta).await.is_ok());
         assert!(v.validate_token(&tb).await.is_ok());
@@ -1201,7 +1350,10 @@ mod tests {
             )
             .mount(&sb)
             .await;
-        let v = OidcValidator::new(two_issuer_config(ca, cb), Client::new());
+        let v = OidcValidator::new(
+            two_issuer_config(ca, cb),
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
 
         assert!(v.validate_token(&ta).await.is_err());
         assert!(

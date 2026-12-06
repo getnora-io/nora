@@ -1476,7 +1476,7 @@ fn terraform_upstream_is_official(state: &AppState) -> bool {
 /// against the live API), so this v2 endpoint is the only trusted source, and it
 /// only exists on the official registry. Any failure → `None`.
 async fn fetch_terraform_registry_date(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     ns: &str,
     ptype: &str,
     ver: &str,

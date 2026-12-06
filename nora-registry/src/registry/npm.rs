@@ -863,7 +863,8 @@ async fn handle_request(
                 e @ (ProxyError::Upstream(_)
                 | ProxyError::Network(_)
                 | ProxyError::CredentialsRefused
-                | ProxyError::RateLimited { .. }),
+                | ProxyError::RateLimited { .. }
+                | ProxyError::Refused),
             ) => {
                 tracing::warn!(registry = "npm", path = %path, error = ?e, "npm upstream failed, returning 502");
                 return StatusCode::BAD_GATEWAY.into_response();
@@ -1011,11 +1012,20 @@ async fn fetch_following(
     }
 }
 
+/// What one single-flight revalidation of a packument came to, as its waiters receive it.
+#[derive(Clone)]
+pub(crate) enum Revalidated {
+    /// The packument the upstream gave.
+    Body(Bytes),
+    /// The guard refused where the upstream led: a waiter answers 502 and asks nothing.
+    Refused,
+}
+
 /// The client an upstream's metadata is fetched with. An upstream bound to a scope answers from
 /// its own origin only: a redirect off it is not followed, and the fetch fails with the 3xx (a
 /// 502 to the client), so neither the scope's package names nor the credential reach another
 /// origin. The default upstream follows redirects.
-fn metadata_client(state: &AppState, scoped: bool) -> &reqwest::Client {
+fn metadata_client(state: &AppState, scoped: bool) -> &crate::upstream_client::UpstreamClient {
     if scoped {
         &state.http_client_same_origin
     } else {
@@ -2601,8 +2611,12 @@ async fn upstream_metadata(
                 held.clone(),
             )
             .await
-            .ok()
-            .map(Bytes::from)
+            .map_or_else(
+                // The guard's refusal is the flight's outcome, shared with its waiters;
+                // any other failure publishes nothing, and a waiter asks for itself.
+                |e| matches!(e, ProxyError::Refused).then_some(Revalidated::Refused),
+                |body| Some(Revalidated::Body(Bytes::from(body))),
+            )
         };
         let refreshed = if state.config.server.proxy_coalesce {
             let budget = crate::proxy_coalesce::follower_budget(state.config.npm.proxy_timeout);
@@ -2612,6 +2626,11 @@ async fn upstream_metadata(
                 .await
         } else {
             refetch().await
+        };
+        let refreshed = match refreshed {
+            Some(Revalidated::Refused) => return crate::upstream_client::refused_response(),
+            Some(Revalidated::Body(body)) => Some(body),
+            None => None,
         };
         if let Some(refreshed) = refreshed {
             // A 304 hands back the stored copy, which names the store's own tarballs: they are
@@ -14745,6 +14764,12 @@ mod tarball_redirects {
     /// The default upstream `public` (its URL may carry userinfo) and `@vendor`'s `private`,
     /// with a Bearer token. The upstream's circuit breaker is on, at its default threshold.
     fn context(public: &str, private: &str) -> TestContext {
+        context_naming(public, private, None)
+    }
+
+    /// [`context`] with one more origin the operator names as its own: a test's storage
+    /// host reached by a name is inside, and only a named origin is fetched from there.
+    fn context_naming(public: &str, private: &str, inside: Option<String>) -> TestContext {
         let mut npm: NpmConfig = toml::from_str(&format!(
             r#"proxies = ["{public}", {{ url = "{private}", scopes = ["@vendor"], auth_bearer_env = "NORA_NPM_VENDOR_TOKEN" }}]"#
         ))
@@ -14756,6 +14781,7 @@ mod tarball_redirects {
         create_test_context_with_config(move |cfg| {
             cfg.npm.proxies = proxies;
             cfg.server.public_url = Some("http://nora.example".to_string());
+            cfg.server.upstream_inside_hosts.extend(inside);
             cfg.circuit_breaker.enabled = true;
         })
     }
@@ -14870,7 +14896,12 @@ mod tarball_redirects {
             format!("http://127.0.0.1:{port}/a"),
         ] {
             let upstream = registry(|_| redirect(&to)).await;
-            let ctx = context(&with_userinfo(&upstream), &upstream.uri());
+            // The storage host by name is the operator's own, named as such.
+            let ctx = context_naming(
+                &with_userinfo(&upstream),
+                &upstream.uri(),
+                Some(format!("http://localhost:{port}")),
+            );
             let (status, _) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
             assert_eq!(status, StatusCode::OK, "{to}");
         }

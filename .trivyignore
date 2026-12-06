@@ -7,3 +7,9 @@ RUSTSEC-2023-0071
 
 # Test RSA private key in OIDC integration tests (not a real credential)
 private-key
+
+# systemd: privilege escalation through the less pager when systemctl runs under sudo (CVE-2023-26604).
+# Reported in the Astra Linux image for libsystemd0 and libudev1, which its base ships as libraries only:
+# the image has no systemd, systemctl, sudo or less, and NORA runs as an unprivileged user. Astra 1.7
+# publishes no newer package; drop this line once it does.
+CVE-2023-26604

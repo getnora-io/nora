@@ -329,7 +329,7 @@ fn maven_upstream_is_central(state: &AppState) -> bool {
 /// API. Maven's repo protocol exposes no per-artifact date, so this is the only
 /// source; any failure → `None` (the quarantine falls back to NORA's own clock).
 async fn fetch_maven_central_date(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     group: &str,
     artifact: &str,
     version: &str,
@@ -784,6 +784,11 @@ async fn download(
                     }
                 }
                 return with_content_type(&path, response_data).into_response();
+            }
+            // The guard refused where this upstream sent NORA: final for the request — no
+            // next upstream, and no stale copy served or recorded by the quarantine.
+            Err(crate::registry::ProxyError::Refused) => {
+                return crate::upstream_client::refused_response();
             }
             // An open breaker skips this upstream for the next, as a failure does (#1198).
             Err(e) => {
@@ -3612,6 +3617,56 @@ mod upstream_failure_cases {
         let cb = &ctx.state.circuit_breaker;
         assert!(cb.check(&upstream_key("maven", &dead)).is_err());
         assert!(cb.check(&upstream_key("maven", &serving.uri())).is_ok());
+    }
+
+    /// An upstream that sends NORA inside ends the request there. The stale copy is not
+    /// served and not looked at: no quarantine first-seen is recorded for it, and the next
+    /// upstream is not asked — a refusal is no failure to fall back from.
+    #[tokio::test]
+    async fn a_refusal_ends_before_failover_and_the_stale_copy() {
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let refusing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                format!("http://localhost:{port}/inside").as_str(),
+            ))
+            .mount(&refusing)
+            .await;
+        let next = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("from-next"))
+            .expect(0)
+            .mount(&next)
+            .await;
+        let (first, second) = (refusing.uri(), next.uri());
+        let ctx = create_test_context_with_config(move |c| {
+            c.maven.metadata_ttl = 0;
+            c.curation.quarantine = Some(crate::digest_quarantine::QuarantineMode::Enforce);
+            c.maven.proxies = vec![
+                MavenProxyEntry::Simple(first),
+                MavenProxyEntry::Simple(second),
+            ];
+        });
+        let path = "/maven2/com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar";
+        ctx.state
+            .storage
+            .put(
+                &super::storage_key("com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar"),
+                b"cached-copy",
+            )
+            .await
+            .unwrap();
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(resp.headers().get("x-nora-stale").is_none());
+        assert_eq!(
+            ctx.state.digest_store.len(),
+            0,
+            "a quarantine first-seen was recorded for the stale copy after a refusal"
+        );
+        drop(inside);
     }
 
     /// #1198: a copy whose revalidation found every upstream skipped is served stale, as when
