@@ -7,8 +7,9 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::{RepoProxyEntry, UpstreamAuth};
 use crate::registry::{
-    content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_to_file, sha256_of_file,
-    stream_body_to_file, stream_temp_dir, StreamOutcome, TempFileGuard, UpstreamMiss, Written,
+    content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
+    sha256_of_file, spool, stream_body_to_file, stream_temp_dir, On429, ProxyError, StreamOutcome,
+    TempFileGuard, UpstreamMiss,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -284,37 +285,51 @@ async fn fill(
 ) -> Result<(), Refusal> {
     let url = upstream_url(entry.url(), rest).ok_or(Refusal::BadUrl)?;
     let limit = state.config.raw.max_file_size;
-    let temp_path =
-        stream_temp_dir(&state.config.storage.path).join(uuid::Uuid::new_v4().to_string());
-    let mut temp_guard = TempFileGuard::new(temp_path.clone());
-    let written = proxy_fetch_to_file(
+    let response = proxy_fetch_response(
         &state.http_client,
         url.as_str(),
-        std::time::Duration::from_secs(state.config.raw.proxy_timeout),
+        (
+            std::time::Duration::from_secs(state.config.raw.proxy_timeout),
+            On429::RateLimited,
+        ),
         entry.auth().map(UpstreamAuth::Basic),
         (
             &state.circuit_breaker,
             BreakerScope::upstream(crate::registry_type::RegistryType::Raw, entry.url()),
         ),
-        (&temp_path, limit),
     )
-    .await;
-    match written {
-        Ok(Written::Stored) => {}
-        Ok(Written::TooLarge) => {
-            tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
-            return Err(Refusal::TooLarge { limit });
+    .await
+    .map_err(|e| Refusal::Upstream(UpstreamMiss::of(&e)))?;
+    let too_large = || {
+        tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
+        Refusal::TooLarge { limit }
+    };
+    if response.content_length().is_some_and(|len| len > limit) {
+        return Err(too_large());
+    }
+    let spool::SpoolFile {
+        path: temp_path,
+        file,
+        mut guard,
+    } = spool::SpoolFile::create(&stream_temp_dir(&state.config.storage.path))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "Failed to write raw upstream temp file");
+            Refusal::TempFile
+        })?;
+    let sha256 = match spool::write_spool(response, file, limit).await {
+        Ok(sha256) => sha256,
+        Err(spool::Unspooled::TooLarge) => return Err(too_large()),
+        Err(spool::Unspooled::Upstream(e)) => {
+            return Err(Refusal::Upstream(UpstreamMiss::of(&ProxyError::Network(
+                e.to_string(),
+            ))))
         }
-        Ok(Written::Io(e)) => {
+        Err(spool::Unspooled::Disk(e)) => {
             tracing::error!(error = %e, "Failed to write raw upstream temp file");
             return Err(Refusal::TempFile);
         }
-        Err(e) => return Err(Refusal::Upstream(UpstreamMiss::of(&e))),
-    }
-    let sha256 = sha256_of_file(&temp_path).await.map_err(|e| {
-        tracing::error!(error = %e, "Failed to hash raw upstream temp file");
-        Refusal::TempFile
-    })?;
+    };
 
     let lock = state.publish_lock(key);
     let _guard = lock.lock().await;
@@ -328,7 +343,7 @@ async fn fill(
         .await
     {
         Ok(()) => {
-            temp_guard.disarm();
+            guard.disarm();
             state.repo_index.invalidate("raw");
             Ok(())
         }
@@ -3021,6 +3036,33 @@ mod proxy_tests {
                 "{file}"
             );
         }
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_429_is_429_with_its_retry_after_and_nothing_is_stored() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "17"))
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+
+        let resp = send(&ctx.app, Method::GET, "/raw/up/limited.zip", "").await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()["retry-after"], "17");
+        assert!(ctx.state.storage.stat("raw/up/limited.zip").await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_body_that_breaks_off_is_a_gateway_error_and_nothing_is_stored() {
+        let upstream = crate::test_helpers::breaking_upstream(b"0123456789").await;
+        let ctx = proxied(&upstream, |_| {});
+
+        let resp = send(&ctx.app, Method::GET, "/raw/up/cut.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(ctx.state.storage.stat("raw/up/cut.bin").await.is_none());
         assert_eq!(temp_files(&ctx), 0);
     }
 

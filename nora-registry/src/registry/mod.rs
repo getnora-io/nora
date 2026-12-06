@@ -972,14 +972,14 @@ pub(crate) async fn proxy_fetch_on_429(
 pub(crate) async fn proxy_fetch_response(
     client: &crate::upstream_client::UpstreamClient,
     url: &str,
-    timeout: Duration,
+    (timeout, on_429): (Duration, On429),
     auth: Option<UpstreamAuth<'_>>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
 ) -> Result<reqwest::Response, ProxyError> {
     proxy_fetch_core_with(
         client,
         url,
-        (timeout, Retry::Once, On429::NotFound),
+        (timeout, Retry::Once, on_429),
         auth,
         None,
         (
@@ -989,77 +989,6 @@ pub(crate) async fn proxy_fetch_response(
         (cb, scope),
     )
     .await
-}
-
-/// What [`proxy_fetch_to_file`] wrote of an upstream body.
-#[derive(Debug)]
-pub(crate) enum Written {
-    /// The whole body, synced to the file.
-    Stored,
-    /// The body is longer than the limit, by its `Content-Length` or by the bytes that came:
-    /// the file holds none or part of it.
-    TooLarge,
-    /// The file could not be written.
-    Io(std::io::Error),
-}
-
-/// Fetch `url` into the file at `path`, stopping once the body is longer than `limit` bytes,
-/// so a file of any size is never held in memory. An upstream `429` is a rate limit.
-pub(crate) async fn proxy_fetch_to_file(
-    client: &crate::upstream_client::UpstreamClient,
-    url: &str,
-    timeout: Duration,
-    auth: Option<UpstreamAuth<'_>>,
-    (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
-    (path, limit): (&std::path::Path, u64),
-) -> Result<Written, ProxyError> {
-    proxy_fetch_core_with(
-        client,
-        url,
-        (timeout, Retry::Once, On429::RateLimited),
-        auth,
-        None,
-        (
-            move |r: reqwest::Response| write_body(r, path, limit),
-            |_: &reqwest::Response| None,
-        ),
-        (cb, scope),
-    )
-    .await
-}
-
-/// Write the body of `response` to a new file at `path`, at most `limit` bytes of it.
-async fn write_body(
-    mut response: reqwest::Response,
-    path: &std::path::Path,
-    limit: u64,
-) -> Result<Written, reqwest::Error> {
-    use tokio::io::AsyncWriteExt;
-    if response.content_length().is_some_and(|len| len > limit) {
-        return Ok(Written::TooLarge);
-    }
-    let mut file = match tokio::fs::File::create(path).await {
-        Ok(file) => file,
-        Err(e) => return Ok(Written::Io(e)),
-    };
-    let mut written: u64 = 0;
-    while let Some(chunk) = response.chunk().await? {
-        written = written.saturating_add(chunk.len() as u64);
-        if written > limit {
-            return Ok(Written::TooLarge);
-        }
-        if let Err(e) = file.write_all(&chunk).await {
-            return Ok(Written::Io(e));
-        }
-    }
-    if let Err(e) = file.flush().await {
-        return Ok(Written::Io(e));
-    }
-    // put_from_path commits by rename on the local backend: the bytes reach the disk first.
-    match file.sync_all().await {
-        Ok(()) => Ok(Written::Stored),
-        Err(e) => Ok(Written::Io(e)),
-    }
 }
 
 /// [`proxy_fetch_text`] with the retry the caller chooses: a caller that
@@ -1451,7 +1380,7 @@ impl RepoProxyFile<'_> {
         let response = proxy_fetch_response(
             &self.state.http_client,
             &self.url,
-            Duration::from_secs(self.timeout_secs),
+            (Duration::from_secs(self.timeout_secs), On429::NotFound),
             self.auth,
             (&self.state.circuit_breaker, self.rt.into()),
         )
