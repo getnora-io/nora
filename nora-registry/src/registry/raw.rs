@@ -2392,6 +2392,32 @@ mod ranged_read_checks_pin_tests {
     }
 
     #[tokio::test]
+    async fn a_range_whose_temp_file_cannot_be_written_is_the_full_checked_file() {
+        let ctx = create_test_context();
+        ctx.state
+            .storage
+            .put("raw/f.bin", b"0123456789")
+            .await
+            .unwrap();
+        let blocked = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, b"").unwrap();
+
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/f.bin",
+            vec![("range", "bytes=2-5")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pin = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"0123456789"));
+        assert_eq!(resp.headers()["etag"], format!("\"{pin}\"").as_str());
+        assert_eq!(&body_bytes(resp).await[..], b"0123456789");
+    }
+
+    #[tokio::test]
     async fn a_pinned_file_above_the_size_limit_answers_a_range() {
         let ctx = create_test_context();
         let content = vec![b'a'; ctx.state.config.raw.max_file_size as usize + 1];

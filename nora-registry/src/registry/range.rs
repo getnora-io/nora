@@ -153,9 +153,9 @@ pub(crate) async fn range_response(
 /// clients check no digest of their own (raw files): the object is read once to its end in bounded
 /// chunks, hashed, and the bytes of the range are written to a temp file in `temp_dir` on the way.
 /// The range is sent from that file only after the pin check, so no byte of a copy that fails its
-/// pin is sent (500), a store that cannot be read is 503, and a temp file that cannot be written is
-/// 500. `None` when the request has no usable `Range` or the object is another version than `pin`
-/// names, so the caller serves the full response.
+/// pin is sent (500), and a store that cannot be read is 503. `None` when the request has no usable
+/// `Range`, the object is another version than `pin` names, or the temp file cannot be written, so
+/// the caller serves the full response.
 pub(crate) async fn verified_range_response(
     storage: &Storage,
     registry: &str,
@@ -206,8 +206,8 @@ pub(crate) async fn verified_range_response(
             ))
         }
         Err(Pass::Spool(e)) => {
-            tracing::error!(registry, key, error = %e, "Failed to write range temp file");
-            return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            tracing::error!(registry, key, error = %e, "Failed to write range temp file, serving the full file");
+            return None;
         }
     };
     let body = ReaderStream::new(file).map(move |chunk| {
@@ -431,7 +431,7 @@ mod tests {
     async fn verified_range_of_pinned_file(
         storage: &crate::storage::Storage,
         temp: &std::path::Path,
-    ) -> axum::response::Response {
+    ) -> Option<axum::response::Response> {
         use axum::http::{header, HeaderMap};
         use sha2::Digest;
         storage.put("raw/f.bin", b"0123456789").await.unwrap();
@@ -448,7 +448,6 @@ mod tests {
             &[],
         )
         .await
-        .unwrap()
     }
 
     #[tokio::test]
@@ -456,7 +455,9 @@ mod tests {
         let (storage, counts) = crate::test_helpers::op_counting_storage();
         let temp = tempfile::tempdir().unwrap();
         counts.reset();
-        let resp = verified_range_of_pinned_file(&storage, temp.path()).await;
+        let resp = verified_range_of_pinned_file(&storage, temp.path())
+            .await
+            .unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::PARTIAL_CONTENT);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -474,13 +475,25 @@ mod tests {
             crate::storage::ObjectStorage::in_memory(),
         ));
         let temp = tempfile::tempdir().unwrap();
-        let resp = verified_range_of_pinned_file(&storage, temp.path()).await;
+        let resp = verified_range_of_pinned_file(&storage, temp.path())
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
         assert_eq!(&body[..], b"2345");
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_range_whose_temp_file_cannot_be_written_is_left_to_the_caller() {
+        let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        let not_a_folder = tempfile::NamedTempFile::new().unwrap();
+        let resp = verified_range_of_pinned_file(&storage, not_a_folder.path()).await;
+        assert!(resp.is_none());
     }
 
     proptest::proptest! {
