@@ -5,6 +5,8 @@ pub mod answer;
 mod local;
 mod object;
 
+#[cfg(test)]
+pub(crate) use local::sync_faults;
 pub(crate) use local::NameTaken;
 pub use local::{create_store_dir, LocalStorage};
 pub use object::{root_certificates, ObjectStorage};
@@ -259,6 +261,20 @@ pub trait StorageBackend: Send + Sync {
             std::io::ErrorKind::Unsupported,
             format!("{}: this store has no conditional create", key),
         )))
+    }
+    /// Store the file at `src` under `key`, pinned to `sha256`, only if no object is at `key`, as
+    /// [`put_if_absent`](Self::put_if_absent) does: an object that is there is left as it is
+    /// ([`Created::Existing`]) and no byte of `src` reaches it. Once `New` is returned the object
+    /// is durable. The local disk links the file under its name and holds no copy in memory; any
+    /// other store reads the file whole and creates the object from it. The caller removes `src`.
+    async fn put_from_path_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        sha256: &str,
+    ) -> Result<Created> {
+        let data = tokio::fs::read(src).await?;
+        self.put_if_absent(key, &data, sha256).await
     }
     /// Make the object at `key`, as it is now, survive a power loss: on the local disk its data
     /// and every directory entry from it up to the store's root, which may have been written by
@@ -918,6 +934,28 @@ impl Storage {
         validate_storage_key(key)?;
         let hash = sha256_hex(data);
         let result = self.inner.put_if_absent(key, data, &hash).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["put", outcome])
+            .inc();
+        result
+    }
+
+    /// Store the file at `src` under `key` only if no object is there
+    /// ([`StorageBackend::put_from_path_if_absent`]), pinned to `expected`: the file's SHA-256,
+    /// computed as it was staged.
+    pub async fn put_from_path_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        expected: &str,
+    ) -> Result<Created> {
+        validate_storage_key(key)?;
+        let expected = expected.to_ascii_lowercase();
+        let result = self
+            .inner
+            .put_from_path_if_absent(key, src, &expected)
+            .await;
         let outcome = if result.is_ok() { "ok" } else { "error" };
         STORAGE_OPERATIONS
             .with_label_values(&["put", outcome])
@@ -2005,6 +2043,7 @@ mod tests {
         "pin",
         "put",
         "put_from_path",
+        "put_from_path_if_absent",
         "put_if_absent",
         "repin",
         "stat",
@@ -2049,6 +2088,10 @@ mod tests {
                     (
                         "put_from_path",
                         refused(&s.put_from_path(key, &src_file, None).await),
+                    ),
+                    (
+                        "put_from_path_if_absent",
+                        refused(&s.put_from_path_if_absent(key, &src_file, "00").await),
                     ),
                     ("copy", copy_to && copy_from),
                     ("stat", s.stat(key).await.is_none()),

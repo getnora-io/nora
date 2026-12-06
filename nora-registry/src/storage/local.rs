@@ -569,7 +569,87 @@ async fn sync_parent_dir(path: &Path) -> Result<()> {
 
 /// fsync a directory or file: its data, and for a directory the entries in it.
 fn sync_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(injected) = sync_faults::intercept(path) {
+        return injected;
+    }
     std::fs::File::open(path)?.sync_all()
+}
+
+/// Test-only: fsyncs of the store seen and failed under a directory a test watches. A test
+/// watching its own temporary directory sees and fails only its own fsyncs, whatever runs beside
+/// it; a path outside every watched directory is fsync'd as always.
+#[cfg(test)]
+pub(crate) mod sync_faults {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    /// What a watch has seen and what it fails.
+    #[derive(Default)]
+    pub(crate) struct Seen {
+        /// Every path fsync'd under the watched directory, in order.
+        pub(crate) synced: Vec<PathBuf>,
+        /// Paths whose fsync fails.
+        pub(crate) failing: Vec<PathBuf>,
+    }
+
+    type Watches = Vec<(PathBuf, Arc<Mutex<Seen>>)>;
+
+    fn watches() -> &'static Mutex<Watches> {
+        static WATCHES: std::sync::OnceLock<Mutex<Watches>> = std::sync::OnceLock::new();
+        WATCHES.get_or_init(Mutex::default)
+    }
+
+    /// Watching `dir` (and fsyncs of `dir` itself) until the guard drops.
+    pub(crate) struct Watch {
+        dir: PathBuf,
+        pub(crate) seen: Arc<Mutex<Seen>>,
+    }
+
+    impl Watch {
+        /// Fail every later fsync of `path`.
+        pub(crate) fn fail(&self, path: &Path) {
+            self.seen.lock().unwrap().failing.push(path.to_path_buf());
+        }
+        /// Let every fsync through again.
+        pub(crate) fn heal(&self) {
+            self.seen.lock().unwrap().failing.clear();
+        }
+        /// The paths fsync'd so far, and forget them.
+        pub(crate) fn take_synced(&self) -> Vec<PathBuf> {
+            std::mem::take(&mut self.seen.lock().unwrap().synced)
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            watches().lock().unwrap().retain(|(d, _)| d != &self.dir);
+        }
+    }
+
+    /// Watch the fsyncs of `dir` and of everything under it.
+    pub(crate) fn watch(dir: &Path) -> Watch {
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let mut all = watches().lock().unwrap();
+        all.push((dir.clone(), Arc::clone(&seen)));
+        drop(all);
+        Watch { dir, seen }
+    }
+
+    /// The injected answer for an fsync of `path`, if a watch covers it: an error where the watch
+    /// fails it, else `None` and the fsync is made as always.
+    pub(super) fn intercept(path: &Path) -> Option<std::io::Result<()>> {
+        let absolute = std::path::absolute(path).ok()?;
+        let watches = watches().lock().unwrap();
+        let (_, seen) = watches.iter().find(|(d, _)| absolute.starts_with(d))?;
+        let mut seen = seen.lock().unwrap();
+        seen.synced.push(absolute.clone());
+        if seen.failing.iter().any(|f| f == &absolute) {
+            return Some(Err(std::io::Error::other("fsync failed (injected)")));
+        }
+        None
+    }
 }
 
 /// The directory `path` names, `.` for an empty relative path (the parent of `data` is `.`).
@@ -616,10 +696,45 @@ fn create_dir_all_durable(
     Ok(())
 }
 
-/// Create the store's directory `dir` so that its name, and the name of every directory made above
-/// it, survive a power loss ([`create_dir_all_durable`]).
+/// Create the store's directory `dir` so that its name, and the name of every directory above it,
+/// survive a power loss, before anything is written under it ([`prepare_store_root`]).
 pub fn create_store_dir(dir: &Path) -> std::io::Result<()> {
-    create_dir_all_durable(dir, &mut |at| sync_path(at))
+    prepare_store_root(dir, &mut |at| sync_path(at))
+}
+
+/// Create `dir` with any missing directory above it, then fsync `dir` and every directory above
+/// it on its filesystem — on every call, not only for the directories this call made. A directory
+/// that is there says nothing of whether its name is on the disk: an earlier call may have made it
+/// and failed its fsync, or died before it. The walk stops at the root of the filesystem `dir` is
+/// on (a mount point's name belongs to the filesystem above, which mounts it whatever its state),
+/// and at a directory NORA may not open: NORA did not make that one, so its entries are as durable
+/// as whatever made them. Any other failure is an error, and nothing may be acknowledged under
+/// `dir` then.
+fn prepare_store_root(
+    dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::create_dir_all(dir)?;
+    let real = std::fs::canonicalize(dir)?;
+    let device = std::fs::metadata(&real)?.dev();
+    sync(&real)?;
+    let mut at = real.as_path();
+    while let Some(parent) = at.parent() {
+        if std::fs::metadata(parent)?.dev() != device {
+            break;
+        }
+        match sync(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                tracing::debug!(dir = %parent.display(), "not fsync'd: NORA may not open it");
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+        at = parent;
+    }
+    Ok(())
 }
 
 /// fsync `file` and every directory from its parent up to and including `root`: every entry on the
@@ -969,6 +1084,44 @@ impl LocalStorage {
         Ok(tmp)
     }
 
+    /// Make the directories on the way to `path` durably ([`create_dir_all_durable`]).
+    async fn make_parent_durable(&self, path: &Path) -> Result<()> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let parent = parent.to_path_buf();
+        let made = tokio::task::spawn_blocking(move || {
+            create_dir_all_durable(&parent, &mut |dir| sync_path(dir))
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        match made {
+            Ok(()) => Ok(()),
+            Err(e) => Err(write_failure(&self.base_path, path, e).await),
+        }
+    }
+
+    /// What a conditional create that `linked` a file at `path` found: a name that was taken is
+    /// `Existing`, and a new one is pinned and made durable up to the store's root before `New`.
+    async fn finish_create(
+        &self,
+        key: &str,
+        path: &Path,
+        sha256: &str,
+        linked: std::io::Result<()>,
+    ) -> Result<Created> {
+        match linked {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Ok(Created::Existing)
+            }
+            Err(e) => return Err(write_failure(&self.base_path, path, e).await),
+        }
+        self.record_pin(key, sha256).await?;
+        self.sync_key(key).await?;
+        Ok(Created::New)
+    }
+
     /// Copy `src` to a new temp file for `dest` at `place` and make it durable; the
     /// caller renames it into place.
     async fn copy_to_tmp(&self, src: &Path, dest: &Path, place: TmpPlace) -> Result<TmpFileGuard> {
@@ -1094,17 +1247,7 @@ impl StorageBackend for LocalStorage {
     /// whole path up to the store's root is fsync'd before `New` is returned.
     async fn put_if_absent(&self, key: &str, data: &[u8], sha256: &str) -> Result<Created> {
         let path = self.key_to_path(key);
-        if let Some(parent) = path.parent() {
-            let parent = parent.to_path_buf();
-            let made = tokio::task::spawn_blocking(move || {
-                create_dir_all_durable(&parent, &mut |dir| sync_path(dir))
-            })
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
-            if let Err(e) = made {
-                return Err(write_failure(&self.base_path, &path, e).await);
-            }
-        }
+        self.make_parent_durable(&path).await?;
         let lock = self.commit_lock(key);
         let _commit = lock.lock().await;
         // CANCEL-SAFETY: the guard removes the temp name however the write ends; once the link
@@ -1123,16 +1266,35 @@ impl StorageBackend for LocalStorage {
                 other
             }
         };
-        match linked {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Ok(Created::Existing)
+        self.finish_create(key, &path, sha256, linked).await
+    }
+
+    /// The file at `src` under a new name, as [`put_if_absent`](Self::put_if_absent) does with
+    /// bytes: `src` itself is linked under the key when it is on the store's filesystem, a durable
+    /// copy of it beside the key when not, and no copy is held in memory. A file at the name is
+    /// never replaced: no byte of `src` reaches a key that is there.
+    async fn put_from_path_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        sha256: &str,
+    ) -> Result<Created> {
+        let path = self.key_to_path(key);
+        self.make_parent_durable(&path).await?;
+        let lock = self.commit_lock(key);
+        let _commit = lock.lock().await;
+        // CANCEL-SAFETY: a link is made whole or not at all; the copy beside the key goes with its
+        // guard however the write ends, and `src` stays the caller's to remove.
+        let linked = match fs::hard_link(src, &path).await {
+            Err(e) if e.raw_os_error() == Some(EXDEV) => {
+                let beside = self.copy_to_tmp(src, &path, TmpPlace::BesideKey).await?;
+                let linked = fs::hard_link(beside.path(), &path).await;
+                drop(beside);
+                linked
             }
-            Err(e) => return Err(write_failure(&self.base_path, &path, e).await),
-        }
-        self.record_pin(key, sha256).await?;
-        self.sync_key(key).await?;
-        Ok(Created::New)
+            other => other,
+        };
+        self.finish_create(key, &path, sha256, linked).await
     }
 
     async fn sync_key(&self, key: &str) -> Result<()> {
@@ -1516,6 +1678,49 @@ mod tests {
         assert!(again.is_empty(), "{again:?}");
         super::create_store_dir(&dir.path().join("c/store")).unwrap();
         assert!(dir.path().join("c/store").is_dir());
+    }
+
+    /// The store root is prepared the same way on every call (#1210): the root and every directory
+    /// above it are fsync'd, those made by an earlier call that failed included. A directory above
+    /// that cannot be fsync'd fails it; one NORA may not open ends the walk there.
+    #[test]
+    fn a_store_root_is_synced_up_its_filesystem_on_every_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let root = top.join("a/b/store");
+        let prepare = |fail: Option<(&std::path::Path, std::io::ErrorKind)>| {
+            let mut synced = Vec::new();
+            let result = super::prepare_store_root(&root, &mut |p| {
+                synced.push(p.to_path_buf());
+                match fail {
+                    Some((at, kind)) if p == at => Err(std::io::Error::from(kind)),
+                    _ => Ok(()),
+                }
+            });
+            (result, synced)
+        };
+        let (failed, _) = prepare(Some((&top.join("a"), std::io::ErrorKind::Other)));
+        assert!(failed.is_err());
+        assert!(root.is_dir());
+        for _ in 0..2 {
+            let (again, synced) = prepare(None);
+            again.unwrap();
+            for dir in [root.clone(), top.join("a/b"), top.join("a"), top.clone()] {
+                assert!(
+                    synced.contains(&dir),
+                    "{} not fsync'd: {synced:?}",
+                    dir.display()
+                );
+            }
+        }
+        let (stopped, synced) =
+            prepare(Some((&top.join("a"), std::io::ErrorKind::PermissionDenied)));
+        stopped.unwrap();
+        assert!(synced.contains(&top.join("a")), "{synced:?}");
+        assert!(
+            !synced.contains(&top),
+            "went on above a directory it may not open: {synced:?}"
+        );
     }
 
     /// A store root whose entry cannot be made durable is an error: the directory above it — above

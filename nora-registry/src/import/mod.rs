@@ -337,6 +337,16 @@ async fn run_import(
     // Resume + temp state are LOCAL filesystem (ADR-2), co-located with the
     // storage root so the local-backend commit is a same-fs atomic rename.
     let state_root = std::path::PathBuf::from(&config.storage.path);
+    // A local store's own name is made durable before anything is made or written under it: an
+    // import is often the first thing to touch a fresh `storage.path`, and a version it reports
+    // imported must not be lost with the store's name in a power loss (#1210).
+    if config.storage.mode == crate::config::StorageMode::Local {
+        let root = state_root.clone();
+        tokio::task::spawn_blocking(move || crate::storage::create_store_dir(&root))
+            .await
+            .map_err(|e| format!("preparing the store {}: {e}", state_root.display()))?
+            .map_err(|e| format!("preparing the store {}: {e}", state_root.display()))?;
+    }
     let temp_dir = state_root.join(".nora-import").join("tmp");
     let resume = resume::ResumeStore::open(&state_root, &args.url).await?;
 
@@ -2839,7 +2849,16 @@ mod integration_tests {
                     .await
                 }
             };
-            let res = import(package.clone()).await;
+            // The first run keeps its state, as a run started again on the same host does.
+            let first_state = tempfile::tempdir().unwrap();
+            let res = import_as(
+                &cli,
+                crate::registry_type::RegistryType::Nuget,
+                "nuget",
+                vec![("Corp.Lib.1.0.0.nupkg".into(), package.clone())],
+                first_state.path(),
+            )
+            .await;
             assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
             let get = |path: &'static str, range: Option<&'static str>| {
                 let app = ctx.app.clone();
@@ -2899,6 +2918,22 @@ mod integration_tests {
             if (res.imported, res.failed) != (0, 1) {
                 wrong.push(format!("{form}: an import over the damaged copy: {res:?}"));
             }
+            // A run again on the first run's state does NOT check the stored bytes: its journal
+            // skips the repository it finished, so the damage goes unseen by that run. It counts
+            // nothing imported either — it does not vouch for the damaged copy — and the server
+            // above still refuses it. Workaround: a run on a fresh state directory (or without
+            // the repository's `.done`) checks it, as the import above shows.
+            let res = import_as(
+                &cli,
+                crate::registry_type::RegistryType::Nuget,
+                "nuget",
+                vec![("Corp.Lib.1.0.0.nupkg".into(), package.clone())],
+                first_state.path(),
+            )
+            .await;
+            if (res.imported, res.failed) != (0, 0) {
+                wrong.push(format!("{form}: a run again on the same state: {res:?}"));
+            }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
@@ -2951,12 +2986,19 @@ mod integration_tests {
         /// A streamed or ranged read returns other bytes than a whole read did just before, as
         /// when the object is replaced between the two.
         ChangesAfterRead,
+        /// A file stored from a path lands as other bytes than the file holds, pinned to the
+        /// digest it was given: a write damaged on its way to the disk.
+        CorruptsWrites,
+        /// A key of the conditional-create probe cannot be deleted.
+        ProbeDeleteFails,
     }
 
     /// A local store that says its conditional create holds, and gets `fault` wrong.
     struct Faulty {
         inner: crate::storage::LocalStorage,
         fault: std::sync::Mutex<Fault>,
+        /// While set, the create of a version record waits for it to be notified.
+        hold_records: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     }
 
     impl Faulty {
@@ -2980,7 +3022,25 @@ mod integration_tests {
                 self.inner.put(k, d, s).await?;
                 return Ok(crate::storage::Created::New);
             }
+            let hold = self.hold_records.lock().unwrap().clone();
+            if let Some(hold) = hold.filter(|_| k.ends_with("/version.json")) {
+                hold.notified().await;
+            }
             self.inner.put_if_absent(k, d, s).await
+        }
+        async fn put_from_path_if_absent(
+            &self,
+            k: &str,
+            src: &std::path::Path,
+            s: &str,
+        ) -> crate::storage::Result<crate::storage::Created> {
+            if self.fault() == Fault::CorruptsWrites {
+                let damaged = Self::damaged_copy(src);
+                let created = self.inner.put_from_path_if_absent(k, &damaged, s).await;
+                let _ = std::fs::remove_file(&damaged);
+                return created;
+            }
+            self.inner.put_from_path_if_absent(k, src, s).await
         }
         async fn sync_key(&self, k: &str) -> crate::storage::Result<()> {
             if self.fault() == Fault::SyncFails {
@@ -3003,6 +3063,11 @@ mod integration_tests {
             self.inner.pin(k).await
         }
         async fn delete(&self, k: &str) -> crate::storage::Result<()> {
+            if self.fault() == Fault::ProbeDeleteFails && k.starts_with("nuget/.") {
+                return Err(crate::storage::StorageError::Io(std::io::Error::other(
+                    "delete refused",
+                )));
+            }
             self.inner.delete(k).await
         }
         async fn list(&self, p: &str) -> crate::storage::Result<Vec<String>> {
@@ -3029,6 +3094,12 @@ mod integration_tests {
             src: &std::path::Path,
             s: Option<&str>,
         ) -> crate::storage::Result<()> {
+            if self.fault() == Fault::CorruptsWrites {
+                let damaged = Self::damaged_copy(src);
+                let put = self.inner.put_from_path(k, &damaged, s).await;
+                let _ = std::fs::remove_file(&damaged);
+                return put;
+            }
             self.inner.put_from_path(k, src, s).await
         }
         async fn copy(&self, a: &str, b: &str, s: Option<&str>) -> crate::storage::Result<()> {
@@ -3055,6 +3126,19 @@ mod integration_tests {
         }
     }
 
+    impl Faulty {
+        /// A copy of the file at `src` beside it with its first bytes flipped.
+        fn damaged_copy(src: &std::path::Path) -> std::path::PathBuf {
+            let mut bytes = std::fs::read(src).unwrap();
+            for b in bytes.iter_mut().take(64) {
+                *b ^= 0x5a;
+            }
+            let damaged = src.with_extension("damaged");
+            std::fs::write(&damaged, bytes).unwrap();
+            damaged
+        }
+    }
+
     fn faulty(
         dir: &std::path::Path,
         fault: Fault,
@@ -3062,6 +3146,7 @@ mod integration_tests {
         let backend = std::sync::Arc::new(Faulty {
             inner: crate::storage::LocalStorage::new(dir.join("s").to_str().unwrap()),
             fault: std::sync::Mutex::new(fault),
+            hold_records: std::sync::Mutex::new(None),
         });
         (
             crate::storage::Storage::from_backend(backend.clone()),
@@ -3147,6 +3232,222 @@ mod integration_tests {
         assert_eq!(run(storage.clone()).await, (0, 1));
         *backend.fault.lock().unwrap() = Fault::None;
         assert_eq!(run(storage.clone()).await, (1, 0));
+    }
+
+    /// #1210: a version is recorded only once the bytes the store holds under its digest are the
+    /// package's. A write the store damages on its way — other bytes, pinned to the digest it was
+    /// given — fails the import and leaves no record; the version is not served.
+    #[tokio::test]
+    async fn a_package_the_store_damaged_while_writing_is_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, _) = faulty(dir.path(), Fault::CorruptsWrites);
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.0.nupkg".into(), nupkg("Corp.Lib", "1.0.0"))],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (0, 1), "{res:?}");
+        assert!(
+            storage
+                .stat("nuget/hosted/corp.lib/1.0.0/version.json")
+                .await
+                .is_none(),
+            "a version was recorded over bytes that are not the package"
+        );
+    }
+
+    /// #1210: two imports of one package at once — the same bytes, so the same digest key — never
+    /// write over each other's file. The import that stores the file first keeps it as stored: a
+    /// later import, which found no record yet and whose own write would land damaged, leaves it
+    /// as it is, and the version served is the package.
+    #[tokio::test]
+    async fn a_later_import_of_the_same_package_leaves_the_first_file_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = nupkg("Corp.Lib", "1.0.0");
+        let sha = hex::encode(Sha256::digest(&package));
+        let file = dir.path().join(format!(
+            "s/nuget/hosted/corp.lib/1.0.0/{sha}/corp.lib.1.0.0.nupkg"
+        ));
+        let (first, first_backend) = faulty(dir.path(), Fault::None);
+        let (later, _) = faulty(dir.path(), Fault::CorruptsWrites);
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        *first_backend.hold_records.lock().unwrap() = Some(std::sync::Arc::clone(&release));
+
+        let import = |storage: crate::storage::Storage, package: Vec<u8>| async move {
+            let state = tempfile::tempdir().unwrap();
+            import_as(
+                &storage,
+                crate::registry_type::RegistryType::Nuget,
+                "nuget",
+                vec![("Corp.Lib.1.0.0.nupkg".into(), package)],
+                state.path(),
+            )
+            .await
+        };
+        // The first import stores its file and stops before its record.
+        let first_run = tokio::spawn(import(first, package.clone()));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !file.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first import stored no file"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // The later import of the same bytes runs whole meanwhile.
+        let later_res = import(later.clone(), package.clone()).await;
+        release.notify_one();
+        let first_res = first_run.await.unwrap();
+
+        assert!(
+            std::fs::read(&file).unwrap() == package,
+            "the first import's file was written over (first {first_res:?}, later {later_res:?})"
+        );
+        let record: serde_json::Value = serde_json::from_slice(
+            &later
+                .get("nuget/hosted/corp.lib/1.0.0/version.json")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["sha256"], sha.as_str());
+        assert_eq!(
+            first_res.imported + later_res.imported + first_res.failed + later_res.failed,
+            2,
+            "first {first_res:?}, later {later_res:?}"
+        );
+    }
+
+    /// #1210: a probe key the store will not delete is left behind, and the operator is told which:
+    /// the warning names the key and why. The probe still decides alone whether NuGet is imported.
+    #[tokio::test]
+    async fn a_probe_key_that_cannot_be_deleted_is_logged() {
+        let (logs, _guard) = crate::test_helpers::LogCapture::start();
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, _) = faulty(dir.path(), Fault::ProbeDeleteFails);
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.0.nupkg".into(), nupkg("Corp.Lib", "1.0.0"))],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        let left = storage
+            .list("nuget/.conditional-create-probe/")
+            .await
+            .unwrap();
+        assert!(!left.is_empty());
+        let text = logs.text();
+        for key in &left {
+            let line = text.lines().find(|l| l.contains(key.as_str()));
+            let line = line.unwrap_or_else(|| panic!("{key} is not named in the log:\n{text}"));
+            assert!(
+                line.contains("WARN") && line.contains("delete refused"),
+                "{line}"
+            );
+        }
+    }
+
+    /// `nora import run` of one Artifactory NuGet repository holding `Corp.Lib 1.0.0` into the
+    /// local store at `root`, as the command line runs it: its own store handle and the config's
+    /// `storage.path`.
+    async fn cli_import_nuget(server: &MockServer, root: &std::path::Path) -> Result<()> {
+        let mut config = crate::config::Config::default();
+        config.storage.mode = crate::config::StorageMode::Local;
+        config.storage.path = root.to_str().unwrap().to_string();
+        let storage = crate::storage::Storage::new_local(&config.storage.path);
+        let args = RunArgs {
+            source: SourceKind::Artifactory,
+            url: server.uri(),
+            repos: Vec::new(),
+            dry_run: false,
+            concurrency: 1,
+            json: true,
+            with_permissions: false,
+            grant_write: false,
+            allow_private_cidrs: true,
+            allow_sha1: false,
+        };
+        run(ImportCommand::Run(args), &storage, &config).await
+    }
+
+    /// An Artifactory serving one NuGet repository with `package` as `Corp.Lib 1.0.0`.
+    async fn artifactory_with_nupkg(package: &[u8]) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/repositories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"key": "nuget-local", "type": "LOCAL", "packageType": "nuget"}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/aql"))
+            .and(body_string_contains("offset(0)"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "repo": "nuget-local",
+                    "path": "Corp.Lib",
+                    "name": "Corp.Lib.1.0.0.nupkg",
+                    "size": package.len(),
+                    "sha256": hex::encode(Sha256::digest(package)),
+                    "actual_sha1": ""
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/nuget-local/Corp.Lib/Corp.Lib.1.0.0.nupkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(package.to_vec()))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// #1210: the first `nora import` into a fresh nested `storage.path` makes the store's own name
+    /// durable before it writes under it: the directories above the store are fsync'd, and one
+    /// that cannot be fails the run before a version is recorded. A run again, the directories now
+    /// all there, fsyncs them again rather than taking a directory that is there for one whose
+    /// name is on the disk, and records the version.
+    #[tokio::test]
+    async fn the_first_import_into_a_fresh_store_makes_the_store_name_durable() {
+        let package = nupkg("Corp.Lib", "1.0.0");
+        let server = artifactory_with_nupkg(&package).await;
+        let dir = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        let root = top.join("a/b/store");
+        let record = root.join("nuget/hosted/corp.lib/1.0.0/version.json");
+        let watch = crate::storage::sync_faults::watch(&top);
+
+        // The fsync of the directory above the store's parent fails: the name `b` may be lost.
+        watch.fail(&top.join("a"));
+        let first = cli_import_nuget(&server, &root).await;
+        assert!(first.is_err(), "the run went on past an fsync that failed");
+        assert!(
+            !record.exists(),
+            "a version was recorded under a store whose name is not durable"
+        );
+        watch.take_synced();
+
+        // The fsync works again; every directory is there now, as the failed run left it.
+        watch.heal();
+        cli_import_nuget(&server, &root).await.unwrap();
+        assert!(record.exists(), "the version was not recorded");
+        let synced = watch.take_synced();
+        for above in [top.clone(), top.join("a"), top.join("a/b"), root.clone()] {
+            assert!(
+                synced.contains(&above),
+                "{} was not fsync'd on the run again: {synced:#?}",
+                above.display()
+            );
+        }
     }
 
     /// #1210: a range of a version stored under its digest is cut from the bytes just checked

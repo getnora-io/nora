@@ -3531,6 +3531,8 @@ pub(crate) enum CommitError {
     OtherBytes { version: String, recorded: String },
     #[error("version {version} is recorded, but the stored package no longer hashes to its record: restore it from a backup")]
     StoredDamaged { version: String },
+    #[error("version {version}: the package stored under its digest does not hash to it, so the version is not recorded; remove the damaged file {key} and import it again")]
+    StoredOtherBytes { version: String, key: String },
     #[error("the store failed: {0}")]
     Storage(String),
 }
@@ -3543,8 +3545,10 @@ impl From<crate::storage::StorageError> for CommitError {
 
 /// Commit the .nupkg staged at `staged`, whose SHA-256 is `sha256`, as version `package` of a hosted
 /// package — the one writer of a hosted version (#1210). The marker first, so the id is hosted
-/// before any file of it is stored; then the .nupkg under its digest; then `version.json`, created
-/// only where no record is. The first writer of a version decides its bytes: a later commit of
+/// before any file of it is stored; then the .nupkg under its digest, created only where no file
+/// is — a file there, another writer's of the same bytes, is never written over — and read back:
+/// `version.json` is created, only where no record is, once the bytes stored under the digest
+/// hash to it. The first writer of a version decides its bytes: a later commit of
 /// other bytes changes nothing and fails, and one of the same bytes succeeds only once the stored
 /// copy is read back whole as those bytes and made durable — so success never vouches for a
 /// copy that is damaged or that another process has not made durable yet. A version an earlier
@@ -3594,8 +3598,16 @@ pub(crate) async fn commit_imported_package(
     }
 
     let file = hosted_digest_key(id, version, &sha256);
-    storage.put_from_path(&file, staged, Some(&sha256)).await?;
+    storage
+        .put_from_path_if_absent(&file, staged, &sha256)
+        .await?;
     storage.sync_key(&file).await?;
+    if !stored_as(storage, &file, &sha256).await? {
+        return Err(CommitError::StoredOtherBytes {
+            version: version.to_string(),
+            key: file,
+        });
+    }
     let record = serde_json::to_vec(&VersionRecord {
         sha256: sha256.clone(),
         record: package.record.clone(),
@@ -3609,6 +3621,36 @@ pub(crate) async fn commit_imported_package(
         // Another writer recorded the version first: its bytes are the version's.
         crate::storage::Created::Existing => same_as_recorded(storage, id, version, &sha256).await,
     }
+}
+
+/// Whether the object at `key` hashes to `sha256`, read from the store as it is now and hashed as it
+/// streams: a damaged object the store refuses to read, or one that is gone, does not.
+async fn stored_as(
+    storage: &crate::storage::Storage,
+    key: &str,
+    sha256: &str,
+) -> Result<bool, CommitError> {
+    use sha2::Digest as _;
+    use tokio::io::AsyncReadExt as _;
+    let (_, _, mut reader) = match storage.get_reader(key).await {
+        Ok(reader) => reader,
+        Err(crate::storage::StorageError::IntegrityViolation)
+        | Err(crate::storage::StorageError::NotFound) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|e| CommitError::Storage(format!("reading {key} back: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()) == sha256)
 }
 
 /// Whether `sha256` is the version recorded under `version.json`, and its .nupkg is stored whole as
@@ -3670,7 +3712,11 @@ pub(crate) async fn hosted_writes(
             futures::future::join_all(bodies.iter().map(|body| storage.put_if_absent(&key, body)))
                 .await;
         let verdict = probe_verdict(storage, &key, &bodies, &outcomes).await;
-        let _ = storage.delete(&key).await;
+        if let Err(e) = storage.delete(&key).await {
+            // The key lies outside every package's prefix and names nothing; it is left for the
+            // operator to remove.
+            tracing::warn!(key = %key, error = %e.operator_detail(), "nuget: a key of the conditional-create probe could not be deleted and is left in the store");
+        }
         verdict?;
     }
     Ok(())
