@@ -48,7 +48,7 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
     println!("Storage backend: {}", storage.backend_name());
 
     // The whole store must be there: a missing one is not an empty one, and an archive of it
-    // would replace the last good one with nothing (P1).
+    // would replace the last good one with nothing.
     storage
         .require_present()
         .await

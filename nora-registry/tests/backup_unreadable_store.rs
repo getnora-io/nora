@@ -1,5 +1,5 @@
 //! `nora backup` of a store it cannot read in full fails: non-zero exit, the directory and what to
-//! do in its output (the commands log to stdout), and the archive from before left as it was (P1).
+//! do in its output (the commands log to stdout), and the archive from before left as it was.
 
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;

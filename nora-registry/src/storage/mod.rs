@@ -91,7 +91,7 @@ pub enum StorageError {
 
     /// A listing could not read part of what it walks — a directory, a directory entry or an
     /// entry's metadata — so what it would return is not every key under the prefix. A listing
-    /// never answers in part (P1). The message names no path, so an HTTP body built from it
+    /// never answers in part. The message names no path, so an HTTP body built from it
     /// shows none; [`StorageError::operator_detail`] names the directory for logs and the CLI.
     #[error("Storage listing incomplete: a directory in the store could not be read ({kind})")]
     ListIncomplete {
@@ -107,7 +107,7 @@ pub enum StorageError {
     /// The store itself is not there to be read in full: its directory does not exist, is a
     /// dangling link, is not a directory, or cannot be examined. An operation that stands for
     /// "everything stored" (backup, migrate) refuses on it rather than take it for an empty
-    /// store (P1). The message names no path; [`StorageError::operator_detail`] does.
+    /// store. The message names no path; [`StorageError::operator_detail`] does.
     #[error("Storage not found: the store directory is missing or not a directory ({kind})")]
     StoreAbsent {
         /// The store's path as configured.
@@ -254,7 +254,7 @@ pub trait StorageBackend: Send + Sync {
     /// Whether the store itself is there to be read in full, for an operation that stands for
     /// "everything stored" — a backup that replaces the last archive, a migration that fills a
     /// destination. The local backend requires its directory to exist and be a directory (a
-    /// missing one, a dangling link, a file are refusals, not an empty store, P1); backends
+    /// missing one, a dangling link, a file are refusals, not an empty store); backends
     /// whose listing already fails on a missing store (an object store's bucket) answer Ok.
     async fn require_present(&self) -> Result<()> {
         Ok(())

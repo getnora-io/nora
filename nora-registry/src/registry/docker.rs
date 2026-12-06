@@ -11458,7 +11458,7 @@ mod integration_tests {
     }
 
     /// A delete by digest whose tags listing cannot read the store removes nothing, answers
-    /// without a path, and logs the directory for the operator (P1).
+    /// without a path, and logs the directory for the operator.
     #[tokio::test]
     async fn a_delete_by_digest_over_an_unreadable_manifests_directory_logs_its_path() {
         use sha2::Digest;

@@ -1,4 +1,4 @@
-//! At start the server makes its local store directory, or does not start, naming it (P1); and
+//! At start the server makes its local store directory, or does not start, naming it; and
 //! the environment turns the maintenance schedules off over a config file that turns them on.
 
 use std::io::Read;

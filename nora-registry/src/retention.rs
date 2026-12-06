@@ -318,7 +318,7 @@ async fn exact_age(storage: &Storage, keys: &[String]) -> Option<(u64, u64)> {
 /// The keys under `prefix`, each named as a read finds it ([`Storage::list_with_meta_as_read`]):
 /// an object store keeps some characters of a name encoded (`~` as `%7E`), and the name a
 /// listing spells is then neither the one a rule names nor one a `stat` of it reaches. A listing
-/// that fails is an error: nothing of the registry is planned, and the run says why (P1).
+/// that fails is an error: nothing of the registry is planned, and the run says why.
 async fn listed_as_read(
     storage: &Storage,
     prefix: &str,
@@ -792,7 +792,7 @@ fn npm_legacy_package(pkg: &str) -> Option<String> {
 }
 
 /// A listing retention needs failed: which one, and why, naming the directory (for logs and the
-/// CLI, P1).
+/// CLI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingFailed {
     pub prefix: String,
@@ -817,7 +817,7 @@ fn listing_failed(prefix: &str, e: &crate::storage::StorageError) -> ListingFail
 
 /// Collect PyPI package files. A file's keys come from three listings — the files, their hash
 /// markers, the records that a file is NORA's own — and a plan built after any of them failed
-/// would be built on a guess: then nothing of PyPI is planned, and the error says why (P1).
+/// would be built on a guess: then nothing of PyPI is planned, and the error says why.
 async fn collect_pypi_versions(
     storage: &Storage,
 ) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
@@ -1021,7 +1021,7 @@ pub struct RetentionResult {
     pub bytes_freed: u64,
     pub duration_secs: f64,
     pub plans: Vec<(String, Vec<DeletionPlan>)>,
-    /// What the run left alone, and why: a registry a listing of which failed (P1), or a version
+    /// What the run left alone, and why: a registry a listing of which failed, or a version
     /// a rule covers whose age could not be read.
     pub skipped: Vec<Skipped>,
 }
@@ -1030,7 +1030,7 @@ pub struct RetentionResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Skipped {
     /// Nothing of a registry was planned, or deleted from the failure on: a listing it needs
-    /// failed (P1).
+    /// failed.
     Registry(crate::registry_type::RegistryType, ListingFailed),
     /// One version left out whole: the store did not answer for the age of one of its keys.
     Version(SkippedVersion),
@@ -1168,7 +1168,7 @@ pub async fn run_retention(
     let mut unknown: Vec<(String, String)> = Vec::new();
     // A registry is listed only for a run with a rule that can cover it: a run for other
     // registries neither reads it nor fails on it. A listing that fails plans nothing of the
-    // registry, and the run says so (P1).
+    // registry, and the run says so.
     let mut skipped: Vec<Skipped> = Vec::new();
     {
         use crate::registry_type::RegistryType;
@@ -1250,7 +1250,7 @@ pub async fn run_retention(
             let mut deleted = Vec::with_capacity(plans.len());
             for plan in plans {
                 // A registry whose recheck could not be listed is skipped from then on: nothing
-                // more of it is deleted in this run (P1).
+                // more of it is deleted in this run.
                 if skipped
                     .iter()
                     .any(|s| matches!(s, Skipped::Registry(r, _) if r.as_str() == registry))
@@ -1533,7 +1533,7 @@ impl Writers {
 /// deploy that rewrote one of them changed the version's `modified`; one that added a file to
 /// the version (a classifier's jar, the pom) changed its files, and deleting the planned ones
 /// would leave the added file alone. A version whose files cannot be listed is not known to be
-/// unchanged: that is an error, kept with its reason, and the run deletes no more of Maven (P1).
+/// unchanged: that is an error, kept with its reason, and the run deletes no more of Maven.
 async fn maven_version_unchanged(
     storage: &Storage,
     plan: &DeletionPlan,
@@ -1566,7 +1566,7 @@ async fn maven_version_unchanged(
 /// first key); one that was still running when the plan was made has since stored the `.sha256`,
 /// the hash marker and the record beside the file, and deleting the planned keys would leave
 /// those alone. A file whose markers cannot be listed is not known to be unchanged: an error,
-/// kept with its reason, and the run deletes no more of PyPI (P1).
+/// kept with its reason, and the run deletes no more of PyPI.
 async fn pypi_file_unchanged(
     storage: &Storage,
     project: &str,
@@ -6476,7 +6476,7 @@ mod pypi_inputs_listed_in_full {
 #[cfg(test)]
 mod every_listing_reaches_the_report {
     //! A registry whose listing fails is planned from nothing — and reported: a run that read none
-    //! of a registry a rule covers is not a run that found nothing to delete there (P1).
+    //! of a registry a rule covers is not a run that found nothing to delete there.
     use super::*;
     use crate::test_helpers::outage_storage;
 

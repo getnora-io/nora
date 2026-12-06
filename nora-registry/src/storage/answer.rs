@@ -413,7 +413,7 @@ mod tests {
                 "{err:?}"
             );
         }
-        // A listing the store left unanswered is incomplete, with why (P1).
+        // A listing the store left unanswered is incomplete, with why.
         match &list {
             Some(StorageError::ListIncomplete {
                 kind: std::io::ErrorKind::TimedOut,

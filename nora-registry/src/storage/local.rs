@@ -140,7 +140,7 @@ fn open_staging(_root: &Path) -> std::io::Result<Staging> {
 }
 
 /// A listing that could not read `path` (under `base`): it fails, naming the directory to the
-/// operator but not in its message (P1).
+/// operator but not in its message.
 fn listing_incomplete(path: &Path, base: &Path, e: &std::io::Error) -> StorageError {
     let rel = path
         .strip_prefix(base)
@@ -156,7 +156,7 @@ fn listing_incomplete(path: &Path, base: &Path, e: &std::io::Error) -> StorageEr
 /// Walk the store at `base` for the keys that start with `prefix` ([`walk_listing`] from the
 /// directory the prefix names). The store must be there: a store directory that is missing,
 /// unresolvable (a dangling link, however the path is spelled) or not a directory fails every
-/// listing rather than read as an empty store (P1). The server creates its store directory at
+/// listing rather than read as an empty store. The server creates its store directory at
 /// start, so a missing one is a fault here, not a fresh install. A missing directory under the
 /// store is nothing to list, as before.
 fn walk_store(
@@ -185,7 +185,7 @@ fn walk_store(
 /// handing each to `found` with its metadata. The walk is the check: a directory it enters
 /// that cannot be read, an entry that cannot be read, and the metadata of an entry it returns or
 /// descends into that cannot be read all fail the listing rather than leave out what may be
-/// stored there (P1). Only what is not there is nothing: a missing directory, a path through a
+/// stored there. Only what is not there is nothing: a missing directory, a path through a
 /// stored file, an entry gone between being read and examined.
 ///
 /// What the prefix rules out by name is passed before any I/O and never examined: an entry that
@@ -405,7 +405,7 @@ fn list_root(base: &Path, prefix: &str) -> Option<PathBuf> {
         return None;
     }
     // The signing key's directory and what is under it hold no listed key and are not read
-    // (P1); a file named `.signing` is listed from the root.
+    //; a file named `.signing` is listed from the root.
     if super::is_reserved_signing_key(&format!("{dir}/")) {
         return None;
     }
@@ -721,7 +721,7 @@ impl LocalStorage {
     pub fn new(path: &str) -> Self {
         // One spelling of the store root for every check of it: without trailing separators,
         // `store/` naming a dangling link would read as missing (stat and lstat both follow a
-        // trailing slash) where `store` reads as the link it is (P1).
+        // trailing slash) where `store` reads as the link it is.
         let trimmed = path.trim_end_matches('/');
         let base_path = PathBuf::from(if trimmed.is_empty() && !path.is_empty() {
             "/"
@@ -1613,7 +1613,7 @@ mod tests {
 
     /// A listing whose own directory cannot be read is an error, not "nothing here"; so is a
     /// listing with a directory deeper down that cannot be read: a partial answer reads as a
-    /// complete one, and GC and backup act on it (P1). Root reads anything, so the test refuses
+    /// complete one, and GC and backup act on it. Root reads anything, so the test refuses
     /// to run as root rather than pass without checking.
     #[tokio::test]
     async fn an_unreadable_listing_directory_is_an_error() {
@@ -3236,7 +3236,7 @@ mod tests {
 
     /// The walk itself is what must succeed, from its own directory down: a listing directory
     /// that can be read but whose entries cannot be examined (mode r--) is an error, though a
-    /// look at the directory alone would pass (P1).
+    /// look at the directory alone would pass.
     #[tokio::test]
     async fn a_listing_directory_whose_entries_cannot_be_examined_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
@@ -3382,11 +3382,11 @@ mod tests {
         let file = dir.path().join("store");
         std::fs::write(&file, b"not a directory").unwrap();
         let storage = LocalStorage::new(file.to_str().unwrap());
-        let nd = Some(std::io::ErrorKind::NotADirectory);
-        assert_incomplete(&storage.list("").await, ".", nd);
-        assert_incomplete(&storage.list_with_meta("").await, ".", nd);
-        assert_incomplete(&storage.list("docker/").await, ".", nd);
-        // Not there at all: not an empty store either (P1).
+        let not_dir = Some(std::io::ErrorKind::NotADirectory);
+        assert_incomplete(&storage.list("").await, ".", not_dir);
+        assert_incomplete(&storage.list_with_meta("").await, ".", not_dir);
+        assert_incomplete(&storage.list("docker/").await, ".", not_dir);
+        // Not there at all: not an empty store either.
         let missing = LocalStorage::new(dir.path().join("not-yet").to_str().unwrap());
         assert_incomplete(
             &missing.list("").await,
@@ -3421,7 +3421,7 @@ mod tests {
     }
 
     /// A store directory that is a dangling link is not an empty store: listings fail, naming
-    /// the store itself. One not there at all fails the same way (P1).
+    /// the store itself. One not there at all fails the same way.
     #[tokio::test]
     async fn a_store_that_is_a_dangling_link_fails_every_listing() {
         let dir = TempDir::new().unwrap();
@@ -3448,7 +3448,7 @@ mod tests {
         ));
     }
 
-    /// A store root that is not there fails every listing however its path is spelled (P1).
+    /// A store root that is not there fails every listing however its path is spelled.
     #[tokio::test]
     async fn a_dangling_store_link_spelled_with_a_trailing_slash_fails_every_listing() {
         let dir = TempDir::new().unwrap();
@@ -3485,7 +3485,7 @@ mod tests {
     }
 
     /// Every spelling of a store root that is not a usable directory — missing, a dangling link,
-    /// a file — fails both listings, naming the store itself (P1).
+    /// a file — fails both listings, naming the store itself.
     #[tokio::test]
     async fn a_store_root_that_is_not_there_fails_every_listing_however_spelled() {
         for what in ["missing", "dangling link", "file"] {
@@ -3523,7 +3523,7 @@ mod root_gone_after_its_check {
     //! The store directory is checked before a listing walks it, and may go between the check and
     //! the walk (a link replaced by its operator). A walk that then finds no store where it starts,
     //! or no store above the directory it starts in, fails as incomplete; a missing directory
-    //! under a store that is there is still nothing to list (P1).
+    //! under a store that is there is still nothing to list.
     use super::*;
 
     fn walk(start: &Path, base: &Path) -> std::result::Result<Vec<String>, StorageError> {

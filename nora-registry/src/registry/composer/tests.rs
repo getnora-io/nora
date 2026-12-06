@@ -3706,7 +3706,7 @@ fn composer_dates_are_the_http_dates_they_were() {
 }
 
 /// A hosted-only root whose hosted packages cannot all be read answers as before, without
-/// `available-packages`, and logs the directory it could not read (P1).
+/// `available-packages`, and logs the directory it could not read.
 #[tokio::test]
 async fn a_root_over_an_unreadable_hosted_directory_logs_its_path() {
     use std::os::unix::fs::PermissionsExt;

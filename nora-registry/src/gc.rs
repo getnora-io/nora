@@ -127,13 +127,13 @@ pub struct GcResult {
     pub docker_mark_failed: bool,
     /// Proxy-cache eviction result (#866).
     pub proxy_cache_eviction: ProxyCacheEviction,
-    /// What became of each phase of the pass, in the order they ran (P1).
+    /// What became of each phase of the pass, in the order they ran.
     pub phases: Vec<PhaseOutcome>,
     /// Report-only prefixes whose listing failed: their file count is not known, not zero.
     pub uncounted: Vec<String>,
 }
 
-/// Why a GC phase took nothing out of the store this pass (P1).
+/// Why a GC phase took nothing out of the store this pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhaseSkip {
     /// A listing the phase needs failed: what it would remove is not known. `detail` names
@@ -233,7 +233,7 @@ pub async fn run_gc(
     let mut total_candidates = 0usize;
 
     // Each detector is a phase with its own listings: one whose input could not be read in
-    // full contributes no candidate, and the others go on (P1).
+    // full contributes no candidate, and the others go on.
     let mut phases: Vec<PhaseOutcome> = Vec::new();
     let mut take = |phase: &'static str, result: DetectionResult| {
         total_candidates += result.total;
@@ -1313,7 +1313,7 @@ pub struct ProxyCacheEviction {
     pub bytes_freed: u64,
     /// Why nothing was evicted, when the phase did not run: off (`max_bytes = 0`), or one of
     /// its listings failed — the least-recently-used order over rpm/, deb/ and hf/ is one order,
-    /// and with part of it unknown nothing is evicted (P1).
+    /// and with part of it unknown nothing is evicted.
     pub skipped: Option<PhaseSkip>,
 }
 
@@ -3893,7 +3893,7 @@ mod docker_gc_reachability {
 #[cfg(test)]
 #[cfg(unix)]
 mod incomplete_listing {
-    //! A listing that could not read part of the store is not a complete listing (P1).
+    //! A listing that could not read part of the store is not a complete listing.
     //! When the manifests of a repository cannot be read but its blobs can, the blobs of a
     //! live image must not be judged unreferenced: GC keeps every Docker object and says
     //! the manifest graph is incomplete, as it does when a manifest itself cannot be read.
@@ -4433,7 +4433,7 @@ mod incomplete_listing {
     }
 
     /// An object store whose listing fails on its second page: backup and migrate refuse
-    /// rather than act on the first page (P1, S3 parity).
+    /// rather than act on the first page (S3 parity).
     #[tokio::test]
     async fn an_object_store_listing_failing_on_its_second_page_fails_backup_and_migrate() {
         const FIRST_PAGE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>page2</NextContinuationToken><Contents><Key>raw/a.txt</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size></Contents></ListBucketResult>"#;
@@ -4499,7 +4499,7 @@ mod incomplete_listing {
 
     /// Backup and migrate stand for the whole store: a store directory that is missing, a
     /// dangling link or a file is a refusal before anything is written — the archive from
-    /// before stays, the destination stays empty — not an empty store (P1).
+    /// before stays, the destination stays empty — not an empty store.
     #[tokio::test]
     async fn backup_and_migrate_refuse_a_store_that_is_not_there() {
         for case in ["missing", "dangling link", "dangling link/", "file"] {
@@ -4571,7 +4571,7 @@ mod incomplete_listing {
     }
 
     /// GC and backup over a store root that is not there, however the path is spelled: GC is
-    /// incomplete and removes nothing; backup refuses and leaves the archive from before (P1).
+    /// incomplete and removes nothing; backup refuses and leaves the archive from before.
     #[tokio::test]
     async fn gc_and_backup_over_a_store_root_that_is_not_there() {
         for what in ["missing", "dangling link", "file"] {

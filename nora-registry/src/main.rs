@@ -270,7 +270,7 @@ async fn gc_pass(
 
 /// The line the GC scheduler logs when a pass ends: whether the pass checked everything it was
 /// meant to (`complete`) or skipped a phase it could not read in full (`incomplete`, with the
-/// phases and why), and the report-only prefixes it could not count (P1). Files evicted by
+/// phases and why), and the report-only prefixes it could not count. Files evicted by
 /// `[gc] proxy_cache_max_bytes` are counted apart from the orphans: they are neither in
 /// `deleted` nor in its `bytes_freed`.
 fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
@@ -332,7 +332,7 @@ fn print_retention_skipped(result: &retention::RetentionResult) {
 }
 
 /// The line the retention scheduler logs when a pass ends, and whether the pass was complete:
-/// incomplete when it left a registry alone because a listing failed (P1) or a version because
+/// incomplete when it left a registry alone because a listing failed or a version because
 /// its age was unknown, both named.
 fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
     let totals = format!(
@@ -366,7 +366,7 @@ fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
 }
 
 /// The lines `retention-plan` and `retention-apply` print about what the run left alone: the
-/// registries a listing of which failed (P1), and the versions of unknown age, kept by this
+/// registries a listing of which failed, and the versions of unknown age, kept by this
 /// pass. Both counts are printed even when they are nothing.
 fn retention_skipped_lines(result: &retention::RetentionResult) -> Vec<String> {
     let registries = result
@@ -3539,7 +3539,7 @@ async fn run_server(
     let start_time = Instant::now();
 
     // The local store directory exists from the start on: a listing takes a missing one for a
-    // fault, not for an empty store (P1). One that cannot be made, or is not a directory once
+    // fault, not for an empty store. One that cannot be made, or is not a directory once
     // made (a file, a dangling link), stops the server here with its path.
     if config.storage.mode == StorageMode::Local {
         if let Err(e) = std::fs::create_dir_all(&config.storage.path) {
@@ -6551,7 +6551,7 @@ mod cleanup_pass_tests {
     }
 
     /// The scheduler says whether a pass checked everything: a skipped phase makes it
-    /// "incomplete", names the phase and why; a report prefix it could not count is named (P1).
+    /// "incomplete", names the phase and why; a report prefix it could not count is named.
     #[test]
     fn the_gc_done_line_says_incomplete_and_names_skipped_phases() {
         let mut result = gc::GcResult {

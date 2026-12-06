@@ -1618,7 +1618,7 @@ async fn resolve_upstream_download_url(
         // (shasums URLs are the same regardless of os/arch)
         let prefix = format!("terraform/providers/{}/{}/{}/", ns, ptype, ver);
         // A metadata listing that failed is not "none cached": the file is not fetched, and
-        // so not cached, on a guess about what is stored here (P1).
+        // so not cached, on a guess about what is stored here.
         let keys = match state.storage.list(&prefix).await {
             Ok(keys) => keys,
             Err(e) => {
@@ -3099,7 +3099,7 @@ mod integration_tests {
 
     /// A checksums file asked for while the release's stored metadata cannot be listed is not
     /// fetched, and so not cached: no write, no request for the file upstream, no path in the
-    /// answer (P1).
+    /// answer.
     #[tokio::test]
     async fn a_checksums_file_is_not_fetched_while_its_metadata_cannot_be_listed() {
         let server = provider_upstream().await;

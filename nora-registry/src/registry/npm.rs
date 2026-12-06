@@ -16528,7 +16528,7 @@ mod revalidation_1064_round3 {
         }
     }
 
-    /// Codex r4 (P1), through the handler: a 304 whose provenance read fails empties the sidecar,
+    /// Codex r4, through the handler: a 304 whose provenance read fails empties the sidecar,
     /// which held the confirmation of a copy whose body is a month old. With trusted dates off and
     /// curation enforced, a release missing from the ledger is dated by the copy. Dated by its old
     /// body it would pass the 7d gate; dated now, it is held (#1064).

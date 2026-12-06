@@ -453,7 +453,7 @@ fn read_pin(attributes: &Attributes) -> Option<String> {
 }
 
 /// A listing of `prefix` that stopped before its last page: incomplete, as a local listing that
-/// cannot read a directory is, with what the store answered (P1). Nothing listed before the
+/// cannot read a directory is, with what the store answered. Nothing listed before the
 /// failure is returned.
 fn list_err(prefix: &str, e: object_store::Error) -> StorageError {
     let kind = match &e {
@@ -1750,7 +1750,7 @@ mod proptests {
 #[cfg(test)]
 mod listing_fails_on_a_later_page {
     //! An object store whose listing answers its first page and fails on the second: `list` and
-    //! `list_with_meta` fail, for S3 and for GCS, rather than answer with the first page (P1).
+    //! `list_with_meta` fail, for S3 and for GCS, rather than answer with the first page.
     use super::*;
     use std::io::Write;
 

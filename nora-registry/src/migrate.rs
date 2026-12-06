@@ -48,7 +48,7 @@ pub async fn migrate(
         println!("DRY RUN - no data will be copied");
     }
 
-    // The whole source must be there: a missing store is not an empty one (P1).
+    // The whole source must be there: a missing store is not an empty one.
     from.require_present()
         .await
         .map_err(|e| format!("source storage: {}", e.operator_detail()))?;

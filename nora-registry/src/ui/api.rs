@@ -2595,7 +2595,7 @@ mod userinfo_tests {
 #[cfg(test)]
 mod maven_detail_over_an_unreadable_directory {
     //! A Maven page whose directory cannot be read in full logs the directory for the operator
-    //! and shows no path (P1).
+    //! and shows no path.
     use crate::test_helpers::{body_bytes, create_test_context_with_storage, send, LogCapture};
     use axum::http::Method;
     use std::os::unix::fs::PermissionsExt;

@@ -5442,7 +5442,7 @@ mod url_fold {
 #[cfg(test)]
 mod publish_over_unreadable_entries {
     //! A publish whose entries listing cannot read the store answers 503 with no path in its
-    //! body, logs the directory for the operator, and writes nothing (P1).
+    //! body, logs the directory for the operator, and writes nothing.
     use crate::test_helpers::{
         body_bytes, create_test_context_with_storage_and_config, mutation_probe, send, LogCapture,
     };

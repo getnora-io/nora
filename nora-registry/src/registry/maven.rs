@@ -1319,7 +1319,7 @@ async fn merge_and_cache_proxy_metadata(
         .map_or_else(|| Bytes::copy_from_slice(upstream), Bytes::from),
         // The versions stored here could not be listed: the client gets the upstream's
         // document, as before, and the document cached here — which may name versions stored
-        // here — is not overwritten with one that does not (P1).
+        // here — is not overwritten with one that does not.
         Err(e) => {
             tracing::warn!(key = %key, error = %e.operator_detail(), "maven: stored versions not listed; upstream metadata served, not cached");
             return Bytes::copy_from_slice(upstream);
@@ -4148,7 +4148,7 @@ mod stored_copy_fails_pin_tests {
 mod merge_over_unlisted_versions {
     //! A proxied artifact's document is merged with the versions stored here and cached. When
     //! those versions cannot be listed, the upstream's document is served, as before, and the
-    //! cached document — which names versions stored here — is not overwritten (P1).
+    //! cached document — which names versions stored here — is not overwritten.
     use crate::test_helpers::{
         body_bytes, create_test_context_with_storage_and_config, mutation_probe, send,
     };
