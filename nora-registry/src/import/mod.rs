@@ -2536,6 +2536,361 @@ mod integration_tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// A .nupkg of `id` at `version` whose .nuspec carries `description`: two calls with other
+    /// descriptions are two packages of one id and version with other bytes.
+    fn nupkg_described(id: &str, version: &str, description: &str) -> Vec<u8> {
+        let nuspec = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>{id}</id>
+    <version>{version}</version>
+    <authors>Corp</authors>
+    <description>{description}</description>
+  </metadata>
+</package>"#
+        );
+        zip(&[
+            ("[Content_Types].xml", b"<Types/>", false),
+            (&format!("{id}.nuspec"), nuspec.as_bytes(), true),
+            ("lib/net8.0/x.txt", description.as_bytes(), true),
+        ])
+    }
+
+    /// Every stored key under `prefix` of the local store at `root`, read off the disk.
+    fn keys_on_disk(root: &std::path::Path, prefix: &str) -> Vec<String> {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&root.join(prefix), root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// #1210: an imported .nupkg is stored under a key named by its SHA-256, and the version is
+    /// made NORA's by one record, `<version>/version.json`, that names that digest. No other file
+    /// of the version is written: its .nuspec is read from the package when it is asked for.
+    #[tokio::test]
+    async fn an_imported_nupkg_is_stored_under_its_digest_and_one_record_names_it() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = None;
+        });
+        let package = nupkg("Corp.Lib", "1.0");
+        let sha = hex::encode(Sha256::digest(&package));
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.nupkg".into(), package.clone())],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+
+        let stored = keys_on_disk(ctx._tempdir.path(), "nuget/hosted/corp.lib");
+        assert_eq!(
+            stored,
+            vec![
+                format!("nuget/hosted/corp.lib/1.0.0/{sha}/corp.lib.1.0.0.nupkg"),
+                "nuget/hosted/corp.lib/1.0.0/version.json".to_string(),
+                "nuget/hosted/corp.lib/imported".to_string(),
+            ],
+        );
+        let record: serde_json::Value = serde_json::from_slice(
+            &ctx.state
+                .storage
+                .get("nuget/hosted/corp.lib/1.0.0/version.json")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["sha256"], sha.as_str());
+        assert_eq!(record["id"], "Corp.Lib");
+
+        let get = |path: &'static str| {
+            let app = ctx.app.clone();
+            async move {
+                let resp = send(&app, Method::GET, path, "").await;
+                (resp.status(), body_bytes(resp).await.to_vec())
+            }
+        };
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg").await;
+        assert_eq!((status, body == package), (StatusCode::OK, true));
+        let (status, body) = get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.nuspec").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("<id>Corp.Lib</id>"));
+        let (status, body) = get("/nuget/v3/registration/corp.lib/index.json").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut doc = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&body[..]), &mut doc)
+            .unwrap();
+        assert!(doc.contains("\"version\":\"1.0.0\""), "{doc}");
+    }
+
+    /// #1210: once a version is recorded, its bytes are the ones a client gets for good. An import
+    /// of other bytes under the same id and version fails and changes nothing; an import of the
+    /// same bytes again succeeds and changes nothing.
+    #[tokio::test]
+    async fn a_recorded_version_keeps_its_bytes_against_a_later_import() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = None;
+        });
+        let first = nupkg_described("Corp.Lib", "1.0.0", "first");
+        let other = nupkg_described("Corp.Lib", "1.0.0", "other");
+        let import = |package: Vec<u8>| {
+            let storage = ctx.state.storage.clone();
+            async move {
+                let state = tempfile::tempdir().unwrap();
+                import_as(
+                    &storage,
+                    crate::registry_type::RegistryType::Nuget,
+                    "nuget",
+                    vec![("Corp.Lib.1.0.0.nupkg".into(), package)],
+                    state.path(),
+                )
+                .await
+            }
+        };
+        let res = import(first.clone()).await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        let before = keys_on_disk(ctx._tempdir.path(), "nuget/hosted");
+
+        let res = import(other).await;
+        assert_eq!((res.imported, res.failed), (0, 1), "other bytes: {res:?}");
+        let res = import(first.clone()).await;
+        assert_eq!(
+            (res.imported, res.failed),
+            (1, 0),
+            "the same bytes: {res:?}"
+        );
+        assert_eq!(keys_on_disk(ctx._tempdir.path(), "nuget/hosted"), before);
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_bytes(resp).await == first);
+    }
+
+    /// #1210: two imports of one version with other bytes at once — two `nora import` processes,
+    /// each with its own store handle on one directory — record it once: one imports, the other
+    /// fails, and the record and the served bytes are the one that imported.
+    #[tokio::test]
+    async fn two_imports_of_one_version_at_once_record_it_once() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+
+        for round in 0..8 {
+            let ctx = create_test_context_with_config(|cfg| {
+                cfg.nuget.enabled = true;
+                cfg.nuget.proxy = None;
+            });
+            let root = ctx._tempdir.path().to_str().unwrap().to_string();
+            let packages: Vec<Vec<u8>> = (0..4)
+                .map(|n| nupkg_described("Corp.Race", "1.0.0", &format!("writer {n}")))
+                .collect();
+            let runs = packages.iter().cloned().map(|package| {
+                let root = root.clone();
+                async move {
+                    let storage = crate::storage::Storage::new_local(&root);
+                    let state = tempfile::tempdir().unwrap();
+                    import_as(
+                        &storage,
+                        crate::registry_type::RegistryType::Nuget,
+                        "nuget",
+                        vec![("Corp.Race.1.0.0.nupkg".into(), package)],
+                        state.path(),
+                    )
+                    .await
+                }
+            });
+            let results = futures::future::join_all(runs).await;
+            let imported: Vec<usize> = results
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.imported == 1)
+                .map(|(n, _)| n)
+                .collect();
+            assert_eq!(imported.len(), 1, "round {round}: {results:?}");
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/nuget/v3/flatcontainer/corp.race/1.0.0/corp.race.1.0.0.nupkg",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "round {round}");
+            assert!(
+                body_bytes(resp).await == packages[imported[0]],
+                "round {round}: served bytes are not the import that succeeded"
+            );
+        }
+    }
+
+    /// #1210: a hosted .nupkg is served only as the bytes its record names. A copy that no longer
+    /// hashes to the record's digest — damaged on disk after another process (`nora import`)
+    /// stored it, so this server holds no pin of it, or replaced through the store, which pins
+    /// the other bytes — sends no byte, whole or ranged, nor a .nuspec read from it; and an
+    /// import of the same package again does not take the damaged copy for the recorded one.
+    #[tokio::test]
+    async fn a_hosted_nupkg_is_served_only_as_the_bytes_its_record_names() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config};
+        use axum::http::{Method, StatusCode};
+
+        let mut wrong = Vec::new();
+        for through_store in [false, true] {
+            let form = if through_store {
+                "through the store"
+            } else {
+                "on disk"
+            };
+            let ctx = create_test_context_with_config(|cfg| {
+                cfg.nuget.enabled = true;
+                cfg.nuget.proxy = None;
+            });
+            let root = ctx._tempdir.path().to_path_buf();
+            let package = nupkg("Corp.Lib", "1.0.0");
+            // Another process imports after the server started.
+            let cli = crate::storage::Storage::new_local(root.to_str().unwrap());
+            // Each import is a run of its own: no journal of an earlier run skips the package.
+            let import = |package: Vec<u8>| {
+                let cli = cli.clone();
+                async move {
+                    let state = tempfile::tempdir().unwrap();
+                    import_as(
+                        &cli,
+                        crate::registry_type::RegistryType::Nuget,
+                        "nuget",
+                        vec![("Corp.Lib.1.0.0.nupkg".into(), package)],
+                        state.path(),
+                    )
+                    .await
+                }
+            };
+            let res = import(package.clone()).await;
+            assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+            let get = |path: &'static str, range: Option<&'static str>| {
+                let app = ctx.app.clone();
+                async move {
+                    let mut req = axum::http::Request::builder().method(Method::GET).uri(path);
+                    if let Some(range) = range {
+                        req = req.header(axum::http::header::RANGE, range);
+                    }
+                    let resp = tower::ServiceExt::oneshot(
+                        app,
+                        req.body(axum::body::Body::empty()).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    (resp.status(), body_bytes(resp).await.to_vec())
+                }
+            };
+            const NUPKG: &str = "/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg";
+            const NUSPEC: &str = "/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.nuspec";
+            assert_eq!(get(NUPKG, None).await, (StatusCode::OK, package.clone()));
+            assert_eq!(
+                get(NUPKG, Some("bytes=2-9")).await,
+                (StatusCode::PARTIAL_CONTENT, package[2..=9].to_vec())
+            );
+
+            // The stored package is damaged: same length, other bytes — on the disk, where the pin
+            // the store holds no longer matches, or written through the store, which pins them.
+            let file = keys_on_disk(&root, "nuget/hosted/corp.lib")
+                .into_iter()
+                .find(|k| k.ends_with(".nupkg"))
+                .unwrap();
+            let mut damaged = package.clone();
+            for b in damaged.iter_mut().take(64) {
+                *b ^= 0x5a;
+            }
+            if through_store {
+                cli.put(&file, &damaged).await.unwrap();
+            } else {
+                std::fs::write(root.join(&file), &damaged).unwrap();
+            }
+
+            for (path, range) in [(NUPKG, None), (NUPKG, Some("bytes=2-9")), (NUSPEC, None)] {
+                let (status, body) = get(path, range).await;
+                if !status.is_server_error() {
+                    wrong.push(format!(
+                        "{form}: {path} {range:?}: {status}, {} bytes",
+                        body.len()
+                    ));
+                }
+                if body.len() >= 8 && damaged.windows(body.len()).any(|w| w == body.as_slice()) {
+                    wrong.push(format!(
+                        "{form}: {path} {range:?}: sent bytes of the damaged copy"
+                    ));
+                }
+            }
+            let res = import(package.clone()).await;
+            if (res.imported, res.failed) != (0, 1) {
+                wrong.push(format!("{form}: an import over the damaged copy: {res:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1210: NuGet packages are imported only into a store whose conditional create — an object
+    /// written only if none is there, and an error when the store cannot tell — is known to hold:
+    /// the local disk and AWS S3. On any other store the NuGet repository is not imported and
+    /// nothing is written under `nuget/`, even where a probe of the store would pass; the other
+    /// formats of the run are imported.
+    #[tokio::test]
+    async fn a_store_off_the_conditional_create_list_gets_no_nuget_import() {
+        let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.0.nupkg".into(), nupkg("Corp.Lib", "1.0.0"))],
+            state.path(),
+        )
+        .await;
+        assert_eq!(res.imported, 0, "{res:?}");
+        assert!(res.failed >= 1, "{res:?}");
+        assert_eq!(storage.list("nuget/").await.unwrap(), Vec::<String>::new());
+
+        let raw_state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &storage,
+            crate::registry_type::RegistryType::Raw,
+            "raw",
+            vec![("tools/a.bin".into(), b"raw".to_vec())],
+            raw_state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+    }
+
     /// A search repeated over imported packages reads their versions from the index NORA keeps,
     /// not by listing every package's records again: the records are listed when the index is
     /// rebuilt, after a write or a reindex, once for the whole repository.
