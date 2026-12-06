@@ -930,9 +930,10 @@ impl StorageBackend for LocalStorage {
     }
 
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
-        let path = self.key_to_path(key);
-
-        let (mut file, meta) = open_object(&path).await?;
+        // `open_version` returns the pin with the file (#1153). A pin looked up after the read
+        // can belong to the previous body, because a write renames the new body into place
+        // before it records the new pin.
+        let (mut file, meta, pin) = self.open_version(key).await?;
 
         // Sized from the file at hand (a write replaces it by a rename, so its length holds):
         // read to its end, the buffer is the file once, not grown by doubling to twice its
@@ -940,7 +941,7 @@ impl StorageBackend for LocalStorage {
         let mut buffer = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
         file.read_to_end(&mut buffer).await?;
 
-        Ok((Bytes::from(buffer), self.pins.get(key)))
+        Ok((Bytes::from(buffer), pin))
     }
 
     async fn pin(&self, key: &str) -> Option<String> {
@@ -3057,7 +3058,8 @@ mod tests {
     }
 
     /// #1153: a read of a key whose write is under way waits for it, so bytes and pin come
-    /// from one version; the write renames the body before it records the pin.
+    /// from one version; the write renames the body before it records the pin. If `get`
+    /// paired the new body with the old pin, verification would reject an unchanged body.
     #[tokio::test]
     async fn a_read_during_a_write_returns_one_version() {
         use sha2::Digest;
@@ -3066,17 +3068,20 @@ mod tests {
         let storage = std::sync::Arc::new(LocalStorage::new(dir.path().to_str().unwrap()));
         let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
         storage.put("raw/k", b"one", &sha(b"one")).await.unwrap();
-        for range in [false, true] {
+        for (read, next) in [("reader", b"new"), ("range", b"two"), ("get", b"six")] {
             // A write of the key holds its commit lock from the rename to the pin.
             let lock = storage.commit_lock("raw/k");
             let commit = lock.lock().await;
             let reader = {
                 let storage = storage.clone();
                 tokio::spawn(async move {
-                    let (_, pin, mut r) = if range {
-                        storage.get_range("raw/k", 0, 2).await.unwrap()
-                    } else {
-                        storage.get_reader("raw/k").await.unwrap()
+                    let (_, pin, mut r) = match read {
+                        "range" => storage.get_range("raw/k", 0, 2).await.unwrap(),
+                        "reader" => storage.get_reader("raw/k").await.unwrap(),
+                        _ => {
+                            let (bytes, pin) = storage.get("raw/k").await.unwrap();
+                            return (bytes.to_vec(), pin);
+                        }
                     };
                     let mut bytes = Vec::new();
                     r.read_to_end(&mut bytes).await.unwrap();
@@ -3086,15 +3091,14 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             assert!(
                 !reader.is_finished(),
-                "range={range}: the read waits for the write"
+                "{read}: the read waits for the write"
             );
-            let next: &[u8] = if range { b"two" } else { b"new" };
             std::fs::write(dir.path().join("raw/k"), next).unwrap();
             storage.record_pin("raw/k", &sha(next)).await.unwrap();
             drop(commit);
             let (bytes, pin) = reader.await.unwrap();
-            assert_eq!(bytes, next, "range={range}");
-            assert_eq!(pin, Some(sha(next)), "range={range}");
+            assert_eq!(bytes, next, "{read}");
+            assert_eq!(pin, Some(sha(next)), "{read}");
         }
     }
 
