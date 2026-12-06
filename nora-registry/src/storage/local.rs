@@ -1002,9 +1002,10 @@ impl StorageBackend for LocalStorage {
     }
 
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
-        let path = self.key_to_path(key);
-
-        let (mut file, meta) = open_object(&path).await?;
+        // `open_version` returns the pin with the file (#1153). A pin looked up after the read
+        // can belong to the previous body, because a write renames the new body into place
+        // before it records the new pin.
+        let (mut file, meta, pin) = self.open_version(key).await?;
 
         // Sized from the file at hand (a write replaces it by a rename, so its length holds):
         // read to its end, the buffer is the file once, not grown by doubling to twice its
@@ -1012,7 +1013,7 @@ impl StorageBackend for LocalStorage {
         let mut buffer = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
         file.read_to_end(&mut buffer).await?;
 
-        Ok((Bytes::from(buffer), self.pins.get(key)))
+        Ok((Bytes::from(buffer), pin))
     }
 
     async fn pin(&self, key: &str) -> Option<String> {
@@ -3153,7 +3154,8 @@ mod tests {
     }
 
     /// #1153: a read of a key whose write is under way waits for it, so bytes and pin come
-    /// from one version; the write renames the body before it records the pin.
+    /// from one version; the write renames the body before it records the pin. If `get`
+    /// paired the new body with the old pin, verification would reject an unchanged body.
     #[tokio::test]
     async fn a_read_during_a_write_returns_one_version() {
         use sha2::Digest;
@@ -3162,17 +3164,20 @@ mod tests {
         let storage = std::sync::Arc::new(LocalStorage::new(dir.path().to_str().unwrap()));
         let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
         storage.put("raw/k", b"one", &sha(b"one")).await.unwrap();
-        for range in [false, true] {
+        for (read, next) in [("reader", b"new"), ("range", b"two"), ("get", b"six")] {
             // A write of the key holds its commit lock from the rename to the pin.
             let lock = storage.commit_lock("raw/k");
             let commit = lock.lock().await;
             let reader = {
                 let storage = storage.clone();
                 tokio::spawn(async move {
-                    let (_, pin, mut r) = if range {
-                        storage.get_range("raw/k", 0, 2).await.unwrap()
-                    } else {
-                        storage.get_reader("raw/k").await.unwrap()
+                    let (_, pin, mut r) = match read {
+                        "range" => storage.get_range("raw/k", 0, 2).await.unwrap(),
+                        "reader" => storage.get_reader("raw/k").await.unwrap(),
+                        _ => {
+                            let (bytes, pin) = storage.get("raw/k").await.unwrap();
+                            return (bytes.to_vec(), pin);
+                        }
                     };
                     let mut bytes = Vec::new();
                     r.read_to_end(&mut bytes).await.unwrap();
@@ -3182,16 +3187,95 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             assert!(
                 !reader.is_finished(),
-                "range={range}: the read waits for the write"
+                "{read}: the read waits for the write"
             );
-            let next: &[u8] = if range { b"two" } else { b"new" };
             std::fs::write(dir.path().join("raw/k"), next).unwrap();
             storage.record_pin("raw/k", &sha(next)).await.unwrap();
             drop(commit);
             let (bytes, pin) = reader.await.unwrap();
-            assert_eq!(bytes, next, "range={range}");
-            assert_eq!(pin, Some(sha(next)), "range={range}");
+            assert_eq!(bytes, next, "{read}");
+            assert_eq!(pin, Some(sha(next)), "{read}");
         }
+    }
+
+    /// While a writer swaps a large key between two versions, every `get` returns the pin of
+    /// the bytes it read (#1153 under load). A read takes long enough that writes finish
+    /// during it, so a pin looked up before or after the read would belong to another version.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_during_repeated_writes_return_the_pin_of_their_bytes() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = std::sync::Arc::new(LocalStorage::new(dir.path().to_str().unwrap()));
+        let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+        // Two versions of 32 MiB, kept outside the store and linked in for each write, so a
+        // write costs a rename and a pin, not 32 MiB of copying.
+        let versions: Vec<(std::path::PathBuf, String)> = [b'a', b'b']
+            .into_iter()
+            .map(|fill| {
+                let body = vec![fill; 32 * 1024 * 1024];
+                let path = dir.path().join(format!("version-{}", fill as char));
+                std::fs::write(&path, &body).unwrap();
+                (path, sha(&body))
+            })
+            .collect();
+        let (first, first_sha) = &versions[0];
+        let src = dir.path().join("src");
+        std::fs::hard_link(first, &src).unwrap();
+        storage
+            .put_from_path("raw/k", &src, Some(first_sha))
+            .await
+            .unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let writer = {
+            let (storage, src) = (storage.clone(), src.clone());
+            tokio::spawn(async move {
+                let mut writes = 0usize;
+                // Starts with the second version: a rename onto a link to the same file
+                // changes nothing and leaves the source behind.
+                for (path, sha256) in versions.iter().cycle().skip(1) {
+                    if std::time::Instant::now() >= until {
+                        break;
+                    }
+                    std::fs::hard_link(path, &src).unwrap();
+                    storage
+                        .put_from_path("raw/k", &src, Some(sha256))
+                        .await
+                        .unwrap();
+                    writes += 1;
+                }
+                writes
+            })
+        };
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let storage = storage.clone();
+                tokio::spawn(async move {
+                    let (mut reads, mut wrong) = (0usize, 0usize);
+                    while std::time::Instant::now() < until {
+                        let (bytes, pin) = storage.get("raw/k").await.unwrap();
+                        reads += 1;
+                        if pin.as_deref() != Some(sha(&bytes).as_str()) {
+                            wrong += 1;
+                        }
+                    }
+                    (reads, wrong)
+                })
+            })
+            .collect();
+
+        let writes = writer.await.unwrap();
+        let (mut reads, mut wrong) = (0, 0);
+        for reader in readers {
+            let (r, w) = reader.await.unwrap();
+            reads += r;
+            wrong += w;
+        }
+        assert!(writes > 10 && reads > 10, "{writes} writes, {reads} reads");
+        assert_eq!(
+            wrong, 0,
+            "{wrong} of {reads} reads returned another version's pin"
+        );
     }
 
     /// Only the staging directory itself, at the root and spelled exactly, is left out; a key
