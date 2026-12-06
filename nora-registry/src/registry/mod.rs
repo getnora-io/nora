@@ -963,7 +963,7 @@ pub(crate) async fn proxy_fetch_on_429(
 }
 
 pub(crate) async fn proxy_fetch_response(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,

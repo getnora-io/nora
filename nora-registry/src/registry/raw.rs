@@ -149,7 +149,7 @@ async fn download(
                         crate::registry::range::verified_range_response(
                             &state.storage,
                             "raw",
-                            (&key, &raw_upload_temp_dir(&state.config.storage.path)),
+                            (&key, &stream_temp_dir(&state.config.storage.path)),
                             &headers,
                             (len, pin),
                             content_type,
@@ -2342,7 +2342,7 @@ mod ranged_read_checks_pin_tests {
             .put("raw/f.bin", b"0123456789")
             .await
             .unwrap();
-        let blocked = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        let blocked = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/streams");
         std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
         std::fs::write(&blocked, b"").unwrap();
 
