@@ -648,13 +648,23 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # A Java archive in the image makes Trivy fetch its Java DB, close to 1 GB, and
+      # that download has no deadline of its own: the Astra base carries one jar
+      # (libintl.jar of gettext-base), and two releases in a row stalled on it until
+      # the step died. No NORA image ships a Java application, so Java archives are
+      # left out and the scan needs only the vulnerability DB. Their OS packages are
+      # still scanned, and secrets stay on, as nothing else looks inside the image.
+      # The Trivy release is pinned here rather than left to the action default (0.70.0).
       - name: Trivy — image scan (${{ matrix.name }})
         if: steps.img.outputs.present == 'true'
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         timeout-minutes: 15
         with:
           scan-type: image
           image-ref: ghcr.io/${{ github.repository }}:${{ steps.ver.outputs.tag }}${{ matrix.suffix }}
+          version: v0.77.0
+          scanners: vuln,secret
+          skip-files: "**/*.jar,**/*.war,**/*.ear,**/*.par"
           format: sarif
           output: trivy-image-${{ matrix.name }}.sarif
           severity: HIGH,CRITICAL
