@@ -3130,15 +3130,18 @@ mod tests {
             .await
             .unwrap();
 
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        // Each reader stops after 10 reads, and the writer stops when every reader has. A count,
+        // not a duration: a 32 MiB read on a shared CI runner can take longer than 300 ms.
+        const READERS: usize = 4;
+        let readers_done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let writer = {
-            let (storage, src) = (storage.clone(), src.clone());
+            let (storage, src, readers_done) = (storage.clone(), src.clone(), readers_done.clone());
             tokio::spawn(async move {
                 let mut writes = 0usize;
                 // Starts with the second version: a rename onto a link to the same file
                 // changes nothing and leaves the source behind.
                 for (path, sha256) in versions.iter().cycle().skip(1) {
-                    if std::time::Instant::now() >= until {
+                    if readers_done.load(std::sync::atomic::Ordering::Acquire) == READERS {
                         break;
                     }
                     std::fs::hard_link(path, &src).unwrap();
@@ -3151,30 +3154,36 @@ mod tests {
                 writes
             })
         };
-        let readers: Vec<_> = (0..4)
+        let readers: Vec<_> = (0..READERS)
             .map(|_| {
-                let storage = storage.clone();
+                let (storage, readers_done) = (storage.clone(), readers_done.clone());
                 tokio::spawn(async move {
-                    let (mut reads, mut wrong) = (0usize, 0usize);
-                    while std::time::Instant::now() < until {
+                    let mut wrong = 0usize;
+                    for _ in 0..10 {
                         let (bytes, pin) = storage.get("raw/k").await.unwrap();
-                        reads += 1;
                         if pin.as_deref() != Some(sha(&bytes).as_str()) {
                             wrong += 1;
                         }
                     }
-                    (reads, wrong)
+                    readers_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    (10, wrong)
                 })
             })
             .collect();
 
-        let writes = writer.await.unwrap();
-        let (mut reads, mut wrong) = (0, 0);
-        for reader in readers {
-            let (r, w) = reader.await.unwrap();
-            reads += r;
-            wrong += w;
-        }
+        // A hang fails the test instead of stalling the suite.
+        let (writes, reads, wrong) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                let (mut reads, mut wrong) = (0, 0);
+                for reader in readers {
+                    let (r, w) = reader.await.unwrap();
+                    reads += r;
+                    wrong += w;
+                }
+                (writer.await.unwrap(), reads, wrong)
+            })
+            .await
+            .expect("readers and writer finish within 60 s");
         assert!(writes > 10 && reads > 10, "{writes} writes, {reads} reads");
         assert_eq!(
             wrong, 0,
