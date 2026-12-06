@@ -47,18 +47,37 @@ pub struct NugetConfig {
     /// reason is logged at startup.
     #[serde(default)]
     pub push: bool,
+    /// What one push may take (`[nuget.push_limits]`).
+    #[serde(default)]
+    pub push_limits: PushLimits,
+}
+
+/// What one NuGet push may take: its size, its time, and how many run at once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushLimits {
     /// The largest .nupkg a push stores, in bytes. A larger one is answered 413.
     #[serde(default = "default_push_max_size")]
-    pub push_max_size: u64,
+    pub max_size: u64,
     /// Seconds a push may send nothing before it is answered 408 and its slot freed.
     #[serde(default = "default_push_idle_timeout")]
-    pub push_idle_timeout: u64,
+    pub idle_timeout: u64,
     /// Seconds a push may take to send its whole package before it is answered 408.
     #[serde(default = "default_push_deadline")]
-    pub push_deadline: u64,
+    pub deadline: u64,
     /// Pushes received at once; one more is answered 503 with `Retry-After`.
     #[serde(default = "default_push_slots")]
-    pub push_slots: usize,
+    pub slots: usize,
+}
+
+impl Default for PushLimits {
+    fn default() -> Self {
+        Self {
+            max_size: default_push_max_size(),
+            idle_timeout: default_push_idle_timeout(),
+            deadline: default_push_deadline(),
+            slots: default_push_slots(),
+        }
+    }
 }
 
 /// nuget.org's own limit on a package.
@@ -109,10 +128,7 @@ impl Default for NugetConfig {
             autocomplete: default_nuget_autocomplete(),
             hosted_ids: Vec::new(),
             push: false,
-            push_max_size: default_push_max_size(),
-            push_idle_timeout: default_push_idle_timeout(),
-            push_deadline: default_push_deadline(),
-            push_slots: default_push_slots(),
+            push_limits: PushLimits::default(),
         }
     }
 }
@@ -163,20 +179,32 @@ impl NugetConfig {
             self.push = val.to_lowercase() == "true" || val == "1";
         }
         if let Ok(val) = env::var("NORA_NUGET_PUSH_MAX_SIZE") {
-            super::super::parse_env_warn("NORA_NUGET_PUSH_MAX_SIZE", &val, &mut self.push_max_size);
+            super::super::parse_env_warn(
+                "NORA_NUGET_PUSH_MAX_SIZE",
+                &val,
+                &mut self.push_limits.max_size,
+            );
         }
         if let Ok(val) = env::var("NORA_NUGET_PUSH_IDLE_TIMEOUT") {
             super::super::parse_env_warn(
                 "NORA_NUGET_PUSH_IDLE_TIMEOUT",
                 &val,
-                &mut self.push_idle_timeout,
+                &mut self.push_limits.idle_timeout,
             );
         }
         if let Ok(val) = env::var("NORA_NUGET_PUSH_DEADLINE") {
-            super::super::parse_env_warn("NORA_NUGET_PUSH_DEADLINE", &val, &mut self.push_deadline);
+            super::super::parse_env_warn(
+                "NORA_NUGET_PUSH_DEADLINE",
+                &val,
+                &mut self.push_limits.deadline,
+            );
         }
         if let Ok(val) = env::var("NORA_NUGET_PUSH_SLOTS") {
-            super::super::parse_env_warn("NORA_NUGET_PUSH_SLOTS", &val, &mut self.push_slots);
+            super::super::parse_env_warn(
+                "NORA_NUGET_PUSH_SLOTS",
+                &val,
+                &mut self.push_limits.slots,
+            );
         }
         if let Ok(val) = env::var("NORA_NUGET_SEARCH_SERVICE") {
             if !val.is_empty() {

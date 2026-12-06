@@ -353,7 +353,7 @@ fn build_context_full(
             .expect("push settled")
         });
     }
-    let nuget_push_slots = config.nuget.push_slots;
+    let nuget_push_slots = config.nuget.push_limits.slots;
 
     let auth = if auth_enabled && !users.is_empty() {
         let htpasswd_path = tempdir.path().join("users.htpasswd");

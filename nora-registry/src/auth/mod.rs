@@ -549,9 +549,18 @@ pub async fn auth_middleware(
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok());
 
+    // `dotnet nuget push -k` sends its key as `X-NuGet-ApiKey` and no Authorization (#1210): on
+    // the publish resource, while push is on, the key is a Bearer token and is checked as one.
+    let api_key;
     let auth_header = match auth_header {
         Some(h) => h,
-        None => return deny("Authentication required"),
+        None => match nuget_api_key(&state, &request) {
+            Some(key) => {
+                api_key = format!("Bearer {key}");
+                api_key.as_str()
+            }
+            None => return deny("Authentication required"),
+        },
     };
 
     // Try Bearer token first (NORA Docker tokens, then opaque nra_ tokens, then OIDC JWT)
@@ -752,6 +761,21 @@ pub async fn auth_middleware(
         }
         BasicDecision::NotConfigured => deny("Basic auth not configured"),
     }
+}
+
+/// The key `dotnet nuget push -k` sends in `X-NuGet-ApiKey`, on a request to the NuGet publish
+/// resource while push is on (#1210); `None` anywhere else, where the header is not read, as
+/// before push existed.
+fn nuget_api_key<'a>(state: &AppState, request: &'a Request<Body>) -> Option<&'a str> {
+    if !state.config.nuget.push || !request.uri().path().starts_with("/nuget/api/v2/package") {
+        return None;
+    }
+    request
+        .headers()
+        .get("x-nuget-apikey")?
+        .to_str()
+        .ok()
+        .filter(|key| !key.is_empty())
 }
 
 /// Check Basic credentials (`encoded`, the header value after `Basic `) for a request with

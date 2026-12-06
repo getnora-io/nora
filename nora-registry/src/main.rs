@@ -556,7 +556,7 @@ pub struct AppState {
     pub(crate) maintenance: Arc<supervise::Heartbeat>,
     /// Cache writes running after their response; a graceful stop waits for them.
     pub(crate) cache_writes: cache_writes::CacheWrites,
-    /// Pushes of NuGet packages received at once (`nuget.push_slots`).
+    /// Pushes of NuGet packages received at once (`nuget.push_limits.slots`).
     pub(crate) nuget_push_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -3792,7 +3792,7 @@ async fn run_server(
 
     // NuGet push stays on only over a store whose conditional create holds (#1210).
     registry::nuget::settle_push(&mut config, &storage).await;
-    let nuget_push_slots = config.nuget.push_slots;
+    let nuget_push_slots = config.nuget.push_limits.slots;
 
     // Registry routes — only merge enabled registries
     let registry_routes = registry_routes(&enabled_registries, config.nuget.push);
@@ -4112,6 +4112,8 @@ async fn run_server(
     if state.config.raw.enabled || state.config.rpm.enabled || state.config.deb.enabled {
         registry::cleanup_stream_temp_dir(&state.config.storage.path);
     }
+    // ...and NuGet pushes spooled when a crash or a lost commit ended them.
+    registry::nuget::cleanup_push_temp_dir(&state.config.storage.path);
     // ...and Hugging Face cache fills a crash cut off mid-file.
     if state.config.hf.enabled {
         registry::hf::cleanup_fill_temp_dir(&state.config.storage.path);
@@ -4420,6 +4422,7 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
             // so in-progress uploads are never reaped.
             registry::docker::cleanup_upload_temp_dir(&storage_path);
             registry::cleanup_stream_temp_dir(&storage_path);
+            registry::nuget::cleanup_push_temp_dir(&storage_path);
         });
     }
 }
@@ -5681,7 +5684,8 @@ fn build_curation_engine(config: &Config) -> Result<curation::CurationEngine, St
 
 /// The routes of the enabled registries — one assembly for the server and the tests, so a test
 /// reaches every route a client does (the NuGet aliases included).
-fn registry_routes(enabled: &HashSet<RegistryType>, _nuget_push: bool) -> Router<AppState> {
+/// `nuget_push`: whether NuGet push is on, as [`registry::nuget::settle_push`] left it.
+fn registry_routes(enabled: &HashSet<RegistryType>, nuget_push: bool) -> Router<AppState> {
     let mut registry_routes = Router::new();
     for reg in enabled {
         match reg {
@@ -5713,7 +5717,10 @@ fn registry_routes(enabled: &HashSet<RegistryType>, _nuget_push: bool) -> Router
             RegistryType::Nuget => {
                 registry_routes = registry_routes
                     .merge(registry::nuget_routes())
-                    .merge(registry::nuget_alias_routes())
+                    .merge(registry::nuget_alias_routes());
+                if nuget_push {
+                    registry_routes = registry_routes.merge(registry::nuget_push_routes());
+                }
             }
             RegistryType::PubDart => {
                 registry_routes = registry_routes.merge(registry::pub_dart_routes())

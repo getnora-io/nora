@@ -34,6 +34,7 @@ use axum::{
     Router,
 };
 use serde::Deserialize;
+use std::sync::Arc;
 use std::time::Duration;
 
 const UPSTREAM_DEFAULT: &str = "https://api.nuget.org";
@@ -353,6 +354,37 @@ pub fn alias_routes() -> Router<AppState> {
     routes_with_prefix("chocolatey").merge(routes_with_prefix("pwsh"))
 }
 
+/// Where the NuGet client pushes, under `/nuget`: the `@id` of `PackagePublish/2.0.0`. The client
+/// appends a `/` to it, and deletes at `{id}/{version}` beneath it.
+const PUSH_PATH: &str = "/api/v2/package";
+
+/// The publish resource (#1210), routed only while push is on: with it off NORA has no such path,
+/// as before push existed. `PUT` pushes; `DELETE` and `POST` — a delete, an unlist, a replace —
+/// are 405, on the resource and beneath it: a pushed version is not removed or replaced.
+pub fn push_routes() -> Router<AppState> {
+    use axum::routing::{any, put};
+    let refused = || async { StatusCode::METHOD_NOT_ALLOWED };
+    Router::new()
+        .route(
+            &format!("/nuget{PUSH_PATH}"),
+            put(push_package).delete(refused).post(refused),
+        )
+        .route(
+            &format!("/nuget{PUSH_PATH}/"),
+            put(push_package).delete(refused).post(refused),
+        )
+        .route(
+            &format!("/nuget{PUSH_PATH}/{{*rest}}"),
+            any(|method: axum::http::Method| async move {
+                if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::METHOD_NOT_ALLOWED
+                }
+            }),
+        )
+}
+
 fn routes_with_prefix(prefix: &str) -> Router<AppState> {
     Router::new()
         .route(&format!("/{prefix}/v3/index.json"), get(service_index))
@@ -380,7 +412,7 @@ fn routes_with_prefix(prefix: &str) -> Router<AppState> {
 
 async fn service_index(State(state): State<AppState>) -> Response {
     let base_url = nora_base_url(&state);
-    let index = generate_service_index(&base_url);
+    let index = generate_service_index(&base_url, state.config.nuget.push);
 
     state.metrics.record_download("nuget");
     state.activity.push(ActivityEntry::new(
@@ -2835,7 +2867,9 @@ async fn local_autocomplete_results(
 /// only see resources with real handlers behind them. (#404)
 ///
 /// `base_url` is the full NORA base URL including scheme (e.g. `https://artifact.company.local`).
-fn generate_service_index(base_url: &str) -> String {
+/// The service index NORA serves. With `push` on (#1210) it names the publish resource as well;
+/// with push off it is the document NORA served before push existed.
+fn generate_service_index(base_url: &str, push: bool) -> String {
     let nora_nuget = format!("{}/nuget", base_url.trim_end_matches('/'));
 
     let mut resources = vec![
@@ -2869,6 +2903,13 @@ fn generate_service_index(base_url: &str) -> String {
                 "comment": comment,
             }));
         }
+    }
+    if push {
+        resources.push(serde_json::json!({
+            "@id": format!("{nora_nuget}{PUSH_PATH}"),
+            "@type": "PackagePublish/2.0.0",
+            "comment": "dotnet nuget push of a hosted package",
+        }));
     }
     let index = serde_json::json!({ "version": "3.0.0", "resources": resources });
 
@@ -3515,46 +3556,380 @@ pub(crate) fn imported_package(
     })
 }
 
-/// A pushed .nupkg read before anything of it is stored: the id and version are its .nuspec's.
-pub(crate) fn pushed_package(
-    nupkg: impl std::io::Read + std::io::Seek,
+/// A pushed .nupkg read before anything of it is stored: the id and version are its .nuspec's,
+/// whatever the form or the URL calls it, as a package key names them (#1210).
+pub(crate) fn pushed_package<R: std::io::Read + std::io::Seek>(
+    mut nupkg: R,
 ) -> Result<ImportedPackage, ImportedPackageError> {
-    let record = parse_nuspec(&root_nuspec(nupkg)?)?;
-    Ok(ImportedPackage {
-        id_lower: record.id.to_lowercase(),
-        version: crate::curation::nuget_version_key(&record.version).unwrap_or_default(),
-        record,
-    })
+    let record = parse_nuspec(&root_nuspec(&mut nupkg)?)?;
+    let key = package_key(&record.id, &record.version).ok_or_else(|| {
+        ImportedPackageError::NotAPackageKey(format!("{} {}", record.id, record.version))
+    })?;
+    nupkg.seek(std::io::SeekFrom::Start(0))?;
+    imported_package(&key, nupkg)
 }
 
 /// Why a push is refused before anything of it is stored.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PushRefused {
+    /// The caller has no role that writes, or no role at all.
     NoWriteRole,
+    /// NORA does not host the id: a push never makes an id hosted.
     NotHosted,
+    /// The caller's namespace scope does not hold the id.
     OutOfScope,
 }
 
-/// A pushed package its caller may write.
+/// A pushed package its caller may write: made only by [`authorize_push`].
 pub(crate) struct AuthorizedPush {
     package: ImportedPackage,
 }
 
-/// Whether the caller may push `package`.
+/// Whether a caller of `role` and `authority` may push `package`, of an id that is `hosted`
+/// already: a role that writes, an id NORA hosts before the push, and a namespace scope that
+/// holds the lowercase id — enforced, even where the provider of the identity only audits its
+/// scope, since a pushed version is never replaced.
 pub(crate) fn authorize_push(
-    _role: Option<&crate::tokens::Role>,
-    _authority: &crate::auth::NamespaceAuthority,
-    _hosted: bool,
+    role: Option<&crate::tokens::Role>,
+    authority: &crate::auth::NamespaceAuthority,
+    hosted: bool,
     package: ImportedPackage,
 ) -> Result<AuthorizedPush, PushRefused> {
+    if !role.is_some_and(crate::tokens::Role::can_write) {
+        return Err(PushRefused::NoWriteRole);
+    }
+    if !hosted {
+        return Err(PushRefused::NotHosted);
+    }
+    if crate::auth::enforce_namespace_scope(&authority.enforced(), &package.id_lower).is_err() {
+        return Err(PushRefused::OutOfScope);
+    }
     Ok(AuthorizedPush { package })
 }
 
-/// Whether push stays on over `storage`.
+/// Leave `nuget.push` on only over a store a pushed version can be committed into: one whose
+/// conditional create is known to hold and passes the probe ([`hosted_writes`]). Otherwise push
+/// is turned off and the reason logged; NORA serves as it does without push. The server and the
+/// tests settle it the same way, before the routes are built.
 pub(crate) async fn settle_push(
-    _config: &mut crate::config::Config,
-    _storage: &crate::storage::Storage,
+    config: &mut crate::config::Config,
+    storage: &crate::storage::Storage,
 ) {
+    if !config.nuget.push || !config.nuget.enabled {
+        return;
+    }
+    match hosted_writes(storage).await {
+        Ok(()) => tracing::info!(registry = "nuget", "nuget: push is on"),
+        Err(why) => {
+            tracing::error!(registry = "nuget", reason = %why, "nuget: push is off: the store cannot hold a pushed version");
+            config.nuget.push = false;
+        }
+    }
+}
+
+/// Where a push is spooled before it is committed, under the storage path: on a local store the
+/// commit is then a rename on one filesystem.
+const PUSH_TEMP_SUBDIR: &str = "tmp/nuget-pushes";
+
+/// Idle age after which a spooled push is an orphan, as for streamed raw uploads.
+const PUSH_TEMP_MAX_AGE: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Remove spooled pushes a crash or a lost commit left behind. Called at startup and with the
+/// other temp files; a push in progress keeps writing its file, so it is never this old.
+pub fn cleanup_push_temp_dir(data_dir: &str) {
+    let dir = std::path::PathBuf::from(data_dir).join(PUSH_TEMP_SUBDIR);
+    let removed = super::remove_stale_temp_files(&dir, PUSH_TEMP_MAX_AGE);
+    if removed > 0 {
+        tracing::info!(removed, dir = %dir.display(), "Cleaned up stale NuGet push temp files");
+    }
+}
+
+/// A push received whole into a temp file: the file, its SHA-256 and its size.
+struct Spooled {
+    guard: super::TempFileGuard,
+    path: std::path::PathBuf,
+    sha256: String,
+}
+
+/// Why a push was not received whole.
+#[derive(Debug, thiserror::Error)]
+enum SpoolError {
+    #[error("the package is larger than {0} bytes")]
+    TooLarge(u64),
+    #[error("the push sent nothing for {0} s, or did not end within its deadline")]
+    Timeout(u64),
+    #[error("{0}")]
+    Malformed(String),
+    #[error("the push cannot be spooled: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Receive the first file of the multipart form into a temp file, hashing it as it comes: at
+/// most `nuget.push_limits.max_size` bytes, nothing for at most `nuget.push_limits.idle_timeout` seconds, and
+/// all of it within `nuget.push_limits.deadline` seconds. The NuGet client sends one field, `package`.
+async fn spool_push(
+    state: &AppState,
+    mut form: axum::extract::Multipart,
+) -> Result<Spooled, SpoolError> {
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    let config = &state.config.nuget;
+    let idle = Duration::from_secs(config.push_limits.idle_timeout);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(config.push_limits.deadline);
+    let timeout = || SpoolError::Timeout(config.push_limits.idle_timeout);
+    // The next part of the body, within the idle time and the deadline.
+    async fn within<T>(
+        idle: Duration,
+        deadline: tokio::time::Instant,
+        next: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        // CANCEL-SAFETY: `next` reads the request body; dropped on a timeout, the push is
+        // answered 408 and its body is never read again, so the bytes it would have read are lost
+        // with it, and the temp file is removed by its guard.
+        tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + idle), next)
+            .await
+            .ok()
+    }
+
+    let mut field = match within(idle, deadline, form.next_field()).await {
+        None => return Err(timeout()),
+        Some(Ok(Some(field))) => field,
+        Some(Ok(None)) => return Err(SpoolError::Malformed("the form has no package".into())),
+        Some(Err(e)) => return Err(SpoolError::Malformed(format!("the form: {e}"))),
+    };
+    let dir = std::path::PathBuf::from(&state.config.storage.path).join(PUSH_TEMP_SUBDIR);
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(uuid::Uuid::new_v4().to_string());
+    let guard = super::TempFileGuard::new(path.clone());
+    let mut file = tokio::fs::File::create(&path).await?;
+    let mut hasher = sha2::Sha256::new();
+    let mut size: u64 = 0;
+    loop {
+        let chunk = match within(idle, deadline, field.chunk()).await {
+            None => return Err(timeout()),
+            Some(Ok(Some(chunk))) => chunk,
+            Some(Ok(None)) => break,
+            Some(Err(e)) => return Err(SpoolError::Malformed(format!("the package: {e}"))),
+        };
+        size += chunk.len() as u64;
+        if size > config.push_limits.max_size {
+            return Err(SpoolError::TooLarge(config.push_limits.max_size));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    Ok(Spooled {
+        guard,
+        path,
+        sha256: hex::encode(hasher.finalize()),
+    })
+}
+
+/// `PUT /nuget/api/v2/package/` — `dotnet nuget push` (#1210). The caller's role must write; the
+/// package is received whole and read; its .nuspec names the id and version, the id must be one
+/// NORA hosts already, and the caller's namespace scope must hold it, enforced. The version is
+/// then committed by the one writer of hosted versions, in a task of its own that a client gone
+/// mid-push does not stop: 201 when this push recorded it, 200 when it was recorded before as
+/// the same bytes, 409 when as other bytes, which stay. Every answer is audited.
+async fn push_package(
+    State(state): State<AppState>,
+    role: Option<axum::Extension<crate::auth::AuthenticatedRole>>,
+    user: Option<axum::Extension<crate::auth::AuthenticatedUser>>,
+    authority: Option<axum::Extension<crate::auth::NamespaceAuthority>>,
+    form: Result<axum::extract::Multipart, axum::extract::multipart::MultipartRejection>,
+) -> Response {
+    let actor = crate::auth::audit_actor(&user).to_string();
+    let answer = Answer {
+        state: &state,
+        actor: &actor,
+    };
+    let role = role.map(|axum::Extension(crate::auth::AuthenticatedRole(role))| role);
+    if !role.as_ref().is_some_and(crate::tokens::Role::can_write) {
+        return answer.refused(StatusCode::FORBIDDEN, "", "", "no role that writes");
+    }
+    let form = match form {
+        Ok(form) => form,
+        Err(e) => return answer.refused(StatusCode::BAD_REQUEST, "", "", &e.body_text()),
+    };
+    let Ok(slot) = Arc::clone(&state.nuget_push_slots).try_acquire_owned() else {
+        let mut resp = answer.refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "",
+            "",
+            "every push slot is taken",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return resp;
+    };
+    let spooled = match spool_push(&state, form).await {
+        Ok(spooled) => spooled,
+        Err(e) => {
+            let status = match e {
+                SpoolError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+                SpoolError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
+                SpoolError::Malformed(_) => StatusCode::BAD_REQUEST,
+                SpoolError::Io(ref io) => {
+                    tracing::error!(registry = "nuget", error = %io, "nuget: a push cannot be spooled");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            return answer.refused(status, "", "", &e.to_string());
+        }
+    };
+    let sha256 = spooled.sha256.clone();
+    let read = {
+        let path = spooled.path.clone();
+        tokio::task::spawn_blocking(move || pushed_package(std::fs::File::open(path)?)).await
+    };
+    let package = match read {
+        Ok(Ok(package)) => package,
+        Ok(Err(e)) => return answer.refused(StatusCode::BAD_REQUEST, "", &sha256, &e.to_string()),
+        Err(e) => {
+            tracing::error!(registry = "nuget", error = %e, "nuget: reading a pushed package failed");
+            return answer.refused(StatusCode::INTERNAL_SERVER_ERROR, "", &sha256, "");
+        }
+    };
+    let artifact = format!("{}@{}", package.id_lower, package.version);
+    let Some(versions) = hosted_versions(&state, &package.id_lower).await else {
+        return answer.refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &artifact,
+            &sha256,
+            "the hosted records cannot be listed",
+        );
+    };
+    let authority = authority
+        .map(|axum::Extension(a)| a)
+        .unwrap_or(crate::auth::NamespaceAuthority::Unrestricted);
+    let authorized = match authorize_push(role.as_ref(), &authority, versions.hosted(), package) {
+        Ok(authorized) => authorized,
+        Err(refused) => {
+            let why = match refused {
+                PushRefused::NoWriteRole => "no role that writes",
+                PushRefused::NotHosted => {
+                    "NORA does not host this id; a push does not make it hosted"
+                }
+                PushRefused::OutOfScope => "the id is outside the caller's namespace scope",
+            };
+            return answer.refused(StatusCode::FORBIDDEN, &artifact, &sha256, why);
+        }
+    };
+
+    // The commit runs in a task of its own, holding the version's lock and the slot: a client
+    // gone mid-commit does not stop it, and its repeat then finds the version recorded.
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    let task_state = state.clone();
+    let lock = state.publish_lock(&format!("nuget/hosted/{artifact}"));
+    state.cache_writes.spawn("nuget", async move {
+        let _slot = slot;
+        let spooled = spooled;
+        let _locked = lock.lock().await;
+        let result = commit_imported_package(
+            &task_state.storage,
+            &authorized.package,
+            &spooled.path,
+            &spooled.sha256,
+        )
+        .await;
+        drop(spooled.guard);
+        let answer = Answer {
+            state: &task_state,
+            actor: &actor,
+        };
+        let artifact = format!(
+            "{}@{}",
+            authorized.package.id_lower, authorized.package.version
+        );
+        let resp = answer.committed(&artifact, &spooled.sha256, result);
+        let _ = done.send(resp);
+    });
+    match outcome.await {
+        Ok(resp) => resp.into_response(),
+        Err(_) => {
+            tracing::error!(registry = "nuget", package = %artifact, "nuget: a push commit ended without an answer");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the push failed; see the server log",
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The answer to a push, audited.
+struct Answer<'a> {
+    state: &'a AppState,
+    actor: &'a str,
+}
+
+impl Answer<'_> {
+    fn audit(&self, action: &str, status: StatusCode, artifact: &str, sha256: &str, why: &str) {
+        let mut detail = format!("status={}", status.as_u16());
+        if !sha256.is_empty() {
+            detail.push_str(&format!(" sha256={sha256}"));
+        }
+        if !why.is_empty() {
+            detail.push_str(&format!(" reason={why}"));
+        }
+        self.state.audit.log(AuditEntry::new(
+            action, self.actor, artifact, "nuget", &detail,
+        ));
+    }
+
+    /// A push refused with `status` before anything of it is stored.
+    fn refused(&self, status: StatusCode, artifact: &str, sha256: &str, why: &str) -> Response {
+        self.audit("push_refused", status, artifact, sha256, why);
+        let body = if why.is_empty() {
+            status.canonical_reason().unwrap_or_default().to_string()
+        } else {
+            why.to_string()
+        };
+        (status, body).into_response()
+    }
+
+    /// The answer to the commit of `artifact`: the index is rebuilt on any success, the one of a
+    /// version recorded before included, since its first answer may have been lost.
+    fn committed(
+        &self,
+        artifact: &str,
+        sha256: &str,
+        result: Result<Committed, CommitError>,
+    ) -> (StatusCode, String) {
+        let (status, why) = match &result {
+            Ok(Committed::Recorded) => (StatusCode::CREATED, String::new()),
+            Ok(Committed::AlreadyRecorded) => (StatusCode::OK, String::new()),
+            Err(e @ CommitError::OtherBytes { .. }) => (StatusCode::CONFLICT, e.to_string()),
+            Err(e @ (CommitError::StoredDamaged { .. } | CommitError::StoredOtherBytes { .. })) => {
+                tracing::error!(registry = "nuget", package = %artifact, error = %e, "nuget: a pushed version's stored copy is damaged");
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            }
+            Err(e @ CommitError::Storage(_)) => {
+                tracing::error!(registry = "nuget", package = %artifact, error = %e, "nuget: a push was not committed");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the store failed; push again".to_string(),
+                )
+            }
+        };
+        if result.is_ok() {
+            self.state.repo_index.invalidate("nuget");
+            self.audit("push", status, artifact, sha256, "");
+            if status == StatusCode::CREATED {
+                self.state.metrics.record_upload("nuget");
+                self.state.activity.push(ActivityEntry::new(
+                    ActionType::Push,
+                    artifact.to_string(),
+                    RegistryType::Nuget,
+                    "LOCAL",
+                ));
+            }
+        } else {
+            self.audit("push_refused", status, artifact, sha256, &why);
+        }
+        (status, why)
+    }
 }
 
 /// What [`commit_imported_package`] did with a version.
@@ -4581,7 +4956,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_http() {
-        let result = generate_service_index("http://nora:4000");
+        let result = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(json["version"], "3.0.0");
         let resources = json["resources"].as_array().unwrap();
@@ -4595,7 +4970,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_https() {
-        let result = generate_service_index("https://artifact.company.local");
+        let result = generate_service_index("https://artifact.company.local", false);
         assert!(result.contains("https://artifact.company.local/nuget/v3/flatcontainer/"));
         assert!(result.contains("https://artifact.company.local/nuget/v3/registration/"));
         assert!(!result.contains("http://artifact.company.local"));
@@ -4603,7 +4978,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_no_upstream_urls() {
-        let result = generate_service_index("http://nora:4000");
+        let result = generate_service_index("http://nora:4000", false);
         assert!(!result.contains("api.nuget.org"));
         assert!(!result.contains("azuresearch-usnc.nuget.org"));
         assert!(!result.contains("azuresearch-ussc.nuget.org"));
@@ -4613,7 +4988,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_only_implemented_resources() {
-        let result = generate_service_index("http://nora:4000");
+        let result = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         let types: Vec<&str> = json["resources"]
             .as_array()
@@ -4638,7 +5013,7 @@ mod tests {
     /// service!" while `/v3/query` answered (#1215).
     #[test]
     fn every_resource_resolves_by_a_type_the_client_knows() {
-        let result = generate_service_index("http://nora:4000");
+        let result = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         let resources: Vec<(&str, &str)> = json["resources"]
             .as_array()
@@ -4693,7 +5068,7 @@ mod tests {
     /// The whole index, type by type: what a client is told is a reviewed artifact.
     #[test]
     fn test_generated_service_index_resources_snapshot() {
-        let generated = generate_service_index("http://nora:4000");
+        let generated = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
         let resources: Vec<String> = json["resources"]
             .as_array()
@@ -4712,7 +5087,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_trailing_slash() {
-        let result = generate_service_index("http://nora:4000/");
+        let result = generate_service_index("http://nora:4000/", false);
         // Should not produce double slashes
         assert!(!result.contains("http://nora:4000//"));
         assert!(result.contains("http://nora:4000/nuget/v3/flatcontainer/"));
@@ -6174,7 +6549,7 @@ mod spec_conformance_tests {
 
     #[test]
     fn test_generated_service_index_no_upstream_leak() {
-        let generated = generate_service_index("https://registry.airgap.local");
+        let generated = generate_service_index("https://registry.airgap.local", false);
         assert_no_upstream_urls(&generated, "generated service-index");
 
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
@@ -6184,7 +6559,7 @@ mod spec_conformance_tests {
 
     #[test]
     fn test_generated_service_index_all_ids_point_to_nora() {
-        let generated = generate_service_index("http://nora:4000");
+        let generated = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
         let resources = json["resources"].as_array().unwrap();
 
@@ -6203,7 +6578,7 @@ mod spec_conformance_tests {
 
     #[test]
     fn test_generated_service_index_snapshot() {
-        let generated = generate_service_index("http://nora:4000");
+        let generated = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
 
         let ids: Vec<&str> = json["resources"]
@@ -9143,10 +9518,8 @@ mod push {
         let package = nupkg("Acme.Tools", "1.0.0", b"one");
 
         let hold = outage.hold_write_of("/version.json", b"sha256");
-        let first = {
-            let (app, key, package) = (ctx.app.clone(), key.clone(), package.clone());
-            tokio::spawn(async move { push(&app, &key, &package).await })
-        };
+        let (app, owned_key, owned_package) = (ctx.app.clone(), key.clone(), package.clone());
+        let first = tokio::spawn(async move { push(&app, &owned_key, &owned_package).await });
         // CANCEL-SAFETY: `reached` only waits on a notification; dropping it on the deadline
         // fails the test and leaves nothing behind.
         tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
@@ -9162,6 +9535,37 @@ mod push {
         assert_eq!(status, StatusCode::OK);
         assert!(String::from_utf8_lossy(&body).contains("1.0.0"), "{body:?}");
         assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Readiness 12: a version another writer recorded — `nora import` in a process of its own —
+    /// is unknown to the server's search until the server rebuilds its index; a push of the same
+    /// bytes is answered 200 and makes search find it.
+    #[tokio::test]
+    async fn a_repeat_of_a_version_another_writer_recorded_makes_search_find_it() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let search = || get(&ctx, "/nuget/v3/query?q=acme.tools");
+        let (_, before) = search().await;
+        assert!(!String::from_utf8_lossy(&before).contains("1.0.0"));
+
+        let staged = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(staged.path(), &package).unwrap();
+        let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&package));
+        let imported = super::pushed_package(std::io::Cursor::new(package.clone())).unwrap();
+        super::commit_imported_package(&ctx.state.storage, &imported, staged.path(), &sha256)
+            .await
+            .unwrap();
+        let (_, stale) = search().await;
+        assert!(!String::from_utf8_lossy(&stale).contains("1.0.0"));
+
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::OK);
+        let (_, after) = search().await;
+        assert!(
+            String::from_utf8_lossy(&after).contains("1.0.0"),
+            "{after:?}"
+        );
     }
 
     /// Readiness 13: with push off the service index is the one NORA served before push existed,
@@ -9237,8 +9641,9 @@ mod push {
         let uri = upstream.uri();
         let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
             configure(cfg, &uri);
-            cfg.nuget.push_max_size = 4096;
-            cfg.nuget.push_idle_timeout = 1;
+            cfg.audit.mode = crate::audit::AuditMode::File;
+            cfg.nuget.push_limits.max_size = 4096;
+            cfg.nuget.push_limits.idle_timeout = 1;
         });
         let key = token(&ctx, Role::Write);
         let first = nupkg("Acme.Tools", "1.0.0", b"one");
@@ -9315,21 +9720,19 @@ mod push {
     /// answered 503 with `Retry-After`.
     #[tokio::test]
     async fn pushes_that_send_nothing_free_their_slots() {
-        use futures::StreamExt;
         let upstream = upstream().await;
         let uri = upstream.uri();
         let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
             configure(cfg, &uri);
-            cfg.nuget.push_slots = 2;
-            cfg.nuget.push_idle_timeout = 1;
+            cfg.nuget.push_limits.slots = 2;
+            cfg.nuget.push_limits.idle_timeout = 1;
         });
         let key = token(&ctx, Role::Write);
-        let stalled: Vec<_> = (0..2)
-            .map(|_| {
-                let (app, key) = (ctx.app.clone(), key.clone());
-                tokio::spawn(async move { stalled_push(&app, &key).await })
-            })
-            .collect();
+        let mut stalled = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let (app, key) = (ctx.app.clone(), key.clone());
+            stalled.spawn(async move { stalled_push(&app, &key).await });
+        }
         // Both slots are held once each stalled push has started its form.
         let mut waited = 0;
         while ctx.state.nuget_push_slots.available_permits() > 0 {
@@ -9347,11 +9750,7 @@ mod push {
         .await;
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(busy.headers().contains_key("retry-after"));
-        for stalled in futures::stream::iter(stalled)
-            .then(|h| h)
-            .collect::<Vec<_>>()
-            .await
-        {
+        while let Some(stalled) = stalled.join_next().await {
             assert_eq!(stalled.unwrap(), StatusCode::REQUEST_TIMEOUT);
         }
         assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
