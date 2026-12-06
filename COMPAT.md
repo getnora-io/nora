@@ -16,7 +16,7 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Cargo | ✅ | ✅ | `crates.io` (sparse index) | hosted + proxy (sparse index) |
 | PyPI | ✅ | ✅ | `pypi.org/simple/` | hosted + proxy |
 | Go Modules | ✅ | — | `proxy.golang.org` | proxy only (modules immutable, push not in protocol) |
-| Raw files | ❌ | ✅ | — (no upstream) | hosted only; conditional `PUT`/`GET` (ETag, `If-Match`, `If-None-Match`) on every backend; upload verification via `Repr-Digest` (RFC 9530) |
+| Raw files | ⚠️ | ✅ | — (none by default) | hosted; pull-through per path prefix via `[raw.proxies]` / `NORA_RAW_PROXIES` (off by default); conditional `PUT`/`GET` (ETag, `If-Match`, `If-None-Match`) on every backend; upload verification via `Repr-Digest` (RFC 9530) |
 | RubyGems | ✅ | ❌ | `rubygems.org` | proxy only — `gem push` not implemented |
 | Terraform | ✅ | — | `registry.terraform.io` | proxy only; client configuration notes in COMPAT.md |
 | Ansible Galaxy | ✅ | ❌ | `galaxy.ansible.com` | proxy only — `ansible-galaxy collection publish` not implemented |
@@ -173,6 +173,74 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Create-only (`If-None-Match: *`) | Full | Returns 412 if resource exists |
 | Directory listing | — | Not implemented |
 | Immutability | Full | Default; re-upload returns 409 unless conditional headers used |
+| Pull-through proxy | Full | Per path prefix via `[raw.proxies]` / `NORA_RAW_PROXIES`; off by default |
+
+Pull-through: `[raw.proxies]` maps a path prefix to an upstream URL, in the form of
+`[rpm.proxies]` (a URL, or a table with `url` and `auth`; `NORA_RAW_PROXIES=name=url|user:pass,…`).
+
+```toml
+[raw.proxies]
+hashicorp = "https://releases.hashicorp.com"
+github = "https://github.com"
+```
+
+`GET /raw/hashicorp/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip` is fetched on a miss from
+`https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`, stored with
+its sha-256 pin, and served as a stored file is (ETag, `If-None-Match`, `Range`, streamed pin
+check). A path below the base URL's own path keeps that path; no query string is sent.
+
+Measured with curl 7.88.1 and GNU Wget 1.21.3 against a fixture upstream on local storage (an
+HTTP server that logs each request with its `Range` and conditional headers, and redirects a
+release path to a second host name), `raw.max_file_size` 1 MiB. With both clients:
+
+- First `GET`: one upstream `GET`, no `Range` or conditional header; the client gets 200 and the
+  upstream bytes. Second `GET`: 200 from storage, no upstream request.
+- `HEAD` of a stored file: 200 with `Content-Length` and the sha-256 `ETag`, no upstream request.
+- Resumed download (`curl -C -`, `wget -c`, 20000 bytes on disk) of a stored file: 206, the
+  completed file is identical to the upstream file, no upstream request. Of a file not stored yet:
+  one upstream `GET` without `Range` for the whole file, then 206 to the client.
+- A 2 MiB file: one upstream `GET`, 413 to the client, nothing stored.
+- A file the upstream answers 404: one upstream `GET`, 404 to the client, nothing stored.
+- A release path that redirects: one `GET` to the first host, one to the second host name; the
+  client gets 200 and the file, no `Location`.
+
+With curl 7.88.1 and `github = "https://github.com"`, a GitHub release asset
+(`/raw/github/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz.sha256`,
+which GitHub redirects to its asset host): 200 with the 114-byte file and its sha-256 `ETag`; the
+second `GET` is the same file from storage.
+
+- A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
+  with `.`, and not `-`. Any other key stops the start.
+- A stored file is immutable: it is never fetched again unless it is deleted, and never
+  revalidated.
+- Redirects are followed (GitHub release assets redirect to another host); the client gets the
+  file, never the `Location`.
+- `raw.max_file_size` applies: a larger upstream file is answered 413 and not stored.
+  `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds one download.
+- An upstream 404 is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
+  open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
+- `PUT` under a prefix answers 409. `DELETE` removes the stored copy, so the next `GET` fetches the
+  file again; `DELETE` of a file not stored is 404. `HEAD` answers from storage only: a file not
+  fetched yet is 404.
+- A path keeps the sha-256 of its first download in an internal record. A later download whose
+  sha-256 differs (after a `DELETE`, the upstream replaced the file) is answered 502 with both
+  hashes and the clear step, logged as an error, and not stored. `DELETE` leaves the record.
+  `POST /api/v1/admin/raw/unpin?path=<prefix>/<path>` (admin token) removes the record only: 204,
+  404 when there is none, the path is not under a prefix or `raw.enabled = false`, 400 for an
+  invalid path. Backup and
+  migrate carry the records.
+- The curation blocklist applies before the upstream is asked. A path in an internal namespace is
+  served from storage only and never asked of the upstream.
+- Retention does not touch a key under a prefix: a `raw` rule removes hosted versions only, in
+  `retention-plan`, `retention-apply` and the scheduled run.
+- No digest quarantine: `curation.quarantine` does not hold raw files.
+- A global `curation.min_release_age` is refused at startup while `[raw.proxies]` is set, even with
+  a quarantine: an upstream file has no publish date NORA reads.
+- Parallel first requests for one file share one upstream download while `server.proxy_coalesce`
+  is on (the default); the others wait for it and are served the stored file. When that download
+  is refused (413, 502, a differing sha-256, …), each request that waited gets the same status and
+  text and asks no upstream itself; one that waited past its budget downloads on its own.
+  With `server.proxy_coalesce = false` each request downloads, and the first stored copy is kept.
 
 ## RubyGems
 
