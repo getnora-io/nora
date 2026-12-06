@@ -123,6 +123,15 @@ pub fn create_test_context_with_auth_and_config(
     build_context(true, users, false, customize)
 }
 
+/// [`create_test_context_with_auth_and_config`] over `storage`.
+pub fn create_test_context_with_auth_storage_and_config(
+    users: &[(&str, &str)],
+    storage: Storage,
+    customize: impl FnOnce(&mut Config),
+) -> TestContext {
+    build_context_with(true, users, false, customize, Some(storage))
+}
+
 pub fn create_test_context_with_anonymous_read_and_config(
     users: &[(&str, &str)],
     customize: impl FnOnce(&mut Config),
@@ -329,6 +338,22 @@ fn build_context_full(
     customize(&mut config);
 
     let storage = storage.unwrap_or_else(|| Storage::new_local(&storage_path));
+    // NuGet push as the server settles it at startup, on a runtime of its own: the probe of the
+    // store is async, and this builder is not.
+    if config.nuget.push {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("probe runtime")
+                    .block_on(crate::registry::nuget::settle_push(&mut config, &storage))
+            })
+            .join()
+            .expect("push settled")
+        });
+    }
+    let nuget_push_slots = config.nuget.push_slots;
 
     let auth = if auth_enabled && !users.is_empty() {
         let htpasswd_path = tempdir.path().join("users.htpasswd");
@@ -464,12 +489,13 @@ fn build_context_full(
         tasks,
         maintenance,
         cache_writes: crate::cache_writes::CacheWrites::default(),
+        nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
     };
 
     // Build router identical to run_server() but without TcpListener / rate-limiting
     // Dynamic route merging based on enabled registries
     // The server's own assembly of the registry routes (main.rs `registry_routes`).
-    let registry_routes = crate::registry_routes(&enabled_registries);
+    let registry_routes = crate::registry_routes(&enabled_registries, state.config.nuget.push);
 
     let public_routes = Router::new()
         .merge(crate::health::routes())
@@ -1146,6 +1172,10 @@ impl crate::storage::StorageBackend for OutageBackend {
     ) -> crate::storage::Result<crate::storage::Created> {
         self.outage.wait_answer().await;
         self.check()?;
+        if let Some(hold) = self.outage.take_hold(key, data) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
         if self.outage.write_fails(key) {
             return Err(network_error());
         }

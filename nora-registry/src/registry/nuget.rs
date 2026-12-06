@@ -3515,6 +3515,48 @@ pub(crate) fn imported_package(
     })
 }
 
+/// A pushed .nupkg read before anything of it is stored: the id and version are its .nuspec's.
+pub(crate) fn pushed_package(
+    nupkg: impl std::io::Read + std::io::Seek,
+) -> Result<ImportedPackage, ImportedPackageError> {
+    let record = parse_nuspec(&root_nuspec(nupkg)?)?;
+    Ok(ImportedPackage {
+        id_lower: record.id.to_lowercase(),
+        version: crate::curation::nuget_version_key(&record.version).unwrap_or_default(),
+        record,
+    })
+}
+
+/// Why a push is refused before anything of it is stored.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PushRefused {
+    NoWriteRole,
+    NotHosted,
+    OutOfScope,
+}
+
+/// A pushed package its caller may write.
+pub(crate) struct AuthorizedPush {
+    package: ImportedPackage,
+}
+
+/// Whether the caller may push `package`.
+pub(crate) fn authorize_push(
+    _role: Option<&crate::tokens::Role>,
+    _authority: &crate::auth::NamespaceAuthority,
+    _hosted: bool,
+    package: ImportedPackage,
+) -> Result<AuthorizedPush, PushRefused> {
+    Ok(AuthorizedPush { package })
+}
+
+/// Whether push stays on over `storage`.
+pub(crate) async fn settle_push(
+    _config: &mut crate::config::Config,
+    _storage: &crate::storage::Storage,
+) {
+}
+
 /// What [`commit_imported_package`] did with a version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Committed {
@@ -8711,5 +8753,665 @@ mod review_1233_third_pass {
             upstream.received_requests().await.unwrap_or_default().len(),
             0
         );
+    }
+}
+
+/// `dotnet nuget push` (#1210): `PUT /nuget/api/v2/package/` with the package as the one
+/// `package` field of a multipart form, as the NuGet client sends it. A version is pushed only
+/// into an id NORA already hosts, by a caller whose role writes and whose namespace scope holds
+/// the id; the first bytes of a version are its bytes for good.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod push {
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_auth_and_config, send_with_headers, TestContext,
+    };
+    use crate::tokens::Role;
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) const PUSH: &str = "/nuget/api/v2/package/";
+    const BOUNDARY: &str = "nuget-push-boundary";
+    const FILE: &str = "/nuget/v3/flatcontainer/acme.tools/1.0.0/acme.tools.1.0.0.nupkg";
+
+    /// A zip archive of `entries`, stored (not deflated).
+    pub(super) fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            let offset = out.len() as u32;
+            let mut common = Vec::new();
+            common.extend_from_slice(&20u16.to_le_bytes());
+            common.extend_from_slice(&0u16.to_le_bytes());
+            common.extend_from_slice(&0u16.to_le_bytes());
+            common.extend_from_slice(&[0; 4]);
+            common.extend_from_slice(&crc.sum().to_le_bytes());
+            common.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            common.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            common.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            common.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&common);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&common);
+            central.extend_from_slice(&[0; 10]);
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let (cd_offset, cd_size) = (out.len() as u32, central.len() as u32);
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// A .nupkg whose .nuspec names `id` at `version`, with `content` as its one library file.
+    pub(super) fn nupkg(id: &str, version: &str, content: &[u8]) -> Vec<u8> {
+        let nuspec = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>{id}</id>
+    <version>{version}</version>
+    <authors>Acme</authors>
+    <description>Acme tools</description>
+  </metadata>
+</package>"#
+        );
+        zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            (&format!("{id}.nuspec"), nuspec.as_bytes()),
+            ("lib/net8.0/x.txt", content),
+        ])
+    }
+
+    /// The multipart form the NuGet client sends: one `package` field, named `package.nupkg`
+    /// whatever the package is.
+    pub(super) fn form(filename: &str, package: &[u8]) -> Vec<u8> {
+        let mut body = format!(
+            "--{BOUNDARY}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: form-data; name=package; filename={filename}; filename*=utf-8''{filename}\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(package);
+        body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+        body
+    }
+
+    pub(super) fn content_type() -> String {
+        format!("multipart/form-data; boundary=\"{BOUNDARY}\"")
+    }
+
+    /// An upstream that answers everything 404, to count what is asked of it.
+    pub(super) async fn upstream() -> MockServer {
+        let upstream = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
+    /// NuGet with push on, authentication on (user `alice`, password `secret`), `acme.tools`
+    /// and `acme.other` hosted, and `upstream` as every upstream.
+    pub(super) fn configure(cfg: &mut crate::config::Config, upstream: &str) {
+        cfg.nuget.enabled = true;
+        cfg.nuget.push = true;
+        cfg.nuget.proxy = Some(upstream.to_string());
+        cfg.nuget.search_service = format!("{upstream}/query");
+        cfg.nuget.autocomplete = format!("{upstream}/autocomplete");
+        cfg.nuget.hosted_ids = vec!["acme.tools".to_string(), "acme.other".to_string()];
+    }
+
+    fn context(upstream: &MockServer) -> TestContext {
+        let uri = upstream.uri();
+        create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri)
+        })
+    }
+
+    pub(super) fn token(ctx: &TestContext, role: Role) -> String {
+        ctx.state
+            .tokens
+            .as_ref()
+            .unwrap()
+            .create_token("ci", 30, None, role)
+            .unwrap()
+    }
+
+    /// `PUT` of `package` as `filename` with `headers`.
+    pub(super) async fn push_as(
+        app: &axum::Router,
+        headers: Vec<(&str, &str)>,
+        filename: &str,
+        package: &[u8],
+    ) -> axum::http::Response<axum::body::Body> {
+        let ct = content_type();
+        let mut all = vec![("content-type", ct.as_str())];
+        all.extend(headers);
+        send_with_headers(app, Method::PUT, PUSH, all, form(filename, package)).await
+    }
+
+    /// `PUT` of `package` with `key` as `X-NuGet-ApiKey`.
+    pub(super) async fn push(app: &axum::Router, key: &str, package: &[u8]) -> StatusCode {
+        push_as(app, vec![("x-nuget-apikey", key)], "package.nupkg", package)
+            .await
+            .status()
+    }
+
+    async fn nuget_keys(ctx: &TestContext) -> Vec<String> {
+        let mut keys = ctx.state.storage.list("nuget/").await.unwrap();
+        keys.sort();
+        keys
+    }
+
+    async fn get(ctx: &TestContext, path: &str) -> (StatusCode, Vec<u8>) {
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            path,
+            vec![("authorization", "Basic YWxpY2U6c2VjcmV0")],
+            "",
+        )
+        .await;
+        (resp.status(), body_bytes(resp).await.to_vec())
+    }
+
+    /// Readiness 1: a write token pushes a version of a hosted id, 201; the version is then
+    /// served as the bytes pushed, listed in the version list, and the service index names the
+    /// publish resource. No upstream is asked anything.
+    #[tokio::test]
+    async fn a_pushed_version_is_served_as_the_bytes_pushed() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
+
+        let (status, body) = get(&ctx, FILE).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, package);
+        let (status, body) = get(&ctx, "/nuget/v3/flatcontainer/acme.tools/index.json").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("\"1.0.0\""));
+        let (_, index) = get(&ctx, "/nuget/v3/index.json").await;
+        let index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+        let publish: Vec<&serde_json::Value> = index["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["@type"] == "PackagePublish/2.0.0")
+            .collect();
+        assert_eq!(publish.len(), 1, "{index}");
+        assert!(publish[0]["@id"]
+            .as_str()
+            .unwrap()
+            .ends_with("/nuget/api/v2/package"));
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Readiness 2: the same bytes again are answered 200 and change nothing; other bytes of the
+    /// same version are answered 409 and the version keeps its first bytes.
+    #[tokio::test]
+    async fn a_version_keeps_the_bytes_first_pushed() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let first = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        assert_eq!(push(&ctx.app, &key, &first).await, StatusCode::CREATED);
+        let stored = nuget_keys(&ctx).await;
+        assert_eq!(push(&ctx.app, &key, &first).await, StatusCode::OK);
+        assert_eq!(nuget_keys(&ctx).await, stored);
+
+        let other = nupkg("Acme.Tools", "1.0.0", b"two");
+        assert_eq!(push(&ctx.app, &key, &other).await, StatusCode::CONFLICT);
+        assert_eq!(nuget_keys(&ctx).await, stored);
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, first));
+    }
+
+    /// Readiness 3: a push does not make an id hosted. A version of an id NORA does not host is
+    /// refused 403; nothing is stored and no upstream is asked.
+    #[tokio::test]
+    async fn a_push_of_an_id_not_hosted_is_refused_and_stores_nothing() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let before = nuget_keys(&ctx).await;
+
+        let package = nupkg("Newtonsoft.Json", "99.0.0", b"mine now");
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::FORBIDDEN);
+
+        assert_eq!(nuget_keys(&ctx).await, before);
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Readiness 4: the id and version are the .nuspec's, never the file name's. A form named
+    /// as another package is stored as what its .nuspec says; a package whose .nuspec names an
+    /// id NORA does not host is refused whatever the form calls it.
+    #[tokio::test]
+    async fn the_nuspec_names_what_is_pushed() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let header = vec![("x-nuget-apikey", key.as_str())];
+
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let resp = push_as(&ctx.app, header.clone(), "public.lib.9.9.9.nupkg", &package).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+
+        let foreign = nupkg("Public.Lib", "9.9.9", b"x");
+        let resp = push_as(&ctx.app, header, "acme.tools.2.0.0.nupkg", &foreign).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let keys = nuget_keys(&ctx).await;
+        assert!(
+            keys.iter()
+                .all(|k| !k.contains("public.lib") && !k.contains("2.0.0")),
+            "{keys:?}"
+        );
+    }
+
+    /// Readiness 5: credentials as the NuGet client sends them. `X-NuGet-ApiKey` carries a token;
+    /// a read token is refused 403 and an unknown one 401. Without credentials the answer is 401
+    /// with a Basic challenge, and Basic credentials then push. `DELETE` and `POST` of the
+    /// publish resource are 405: a version is never removed or replaced through it.
+    #[tokio::test]
+    async fn a_push_takes_the_credentials_nuget_sends() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        let read = token(&ctx, Role::Read);
+        assert_eq!(push(&ctx.app, &read, &package).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            push(&ctx.app, "nra_00000000000000000000000000000000", &package).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let resp = push_as(&ctx.app, vec![], "package.nupkg", &package).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let challenge = resp.headers()["www-authenticate"].to_str().unwrap();
+        assert!(challenge.starts_with("Basic"), "{challenge}");
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+
+        let basic = vec![("authorization", "Basic YWxpY2U6c2VjcmV0")];
+        let resp = push_as(&ctx.app, basic.clone(), "package.nupkg", &package).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        for (method, path) in [
+            (Method::DELETE, "/nuget/api/v2/package/acme.tools/1.0.0"),
+            (Method::DELETE, "/nuget/api/v2/package/Acme.Tools/1.0.0/"),
+            (Method::DELETE, PUSH),
+            (Method::DELETE, "/nuget/api/v2/package"),
+            (Method::POST, PUSH),
+            (Method::POST, "/nuget/api/v2/package"),
+            (Method::POST, "/nuget/api/v2/package/acme.tools/1.0.0"),
+            (Method::PUT, "/nuget/api/v2/package/acme.tools/1.0.0"),
+        ] {
+            let resp = send_with_headers(&ctx.app, method.clone(), path, basic.clone(), "").await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+    }
+
+    /// Readiness 6: a request that reaches the push without a role that writes — as with
+    /// authentication off, which NORA does not start with push on — is refused 403 and stores
+    /// nothing.
+    #[tokio::test]
+    async fn a_push_without_a_role_is_refused() {
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx =
+            crate::test_helpers::create_test_context_with_config(move |cfg| configure(cfg, &uri));
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let resp = push_as(&ctx.app, vec![], "package.nupkg", &package).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+    }
+
+    /// Readiness 9 (server): push is on only over a store whose conditional create is known to
+    /// hold and passes the probe. Over any other store NORA serves as without push: the index
+    /// names no publish resource and the publish path is not there.
+    #[tokio::test]
+    async fn push_is_off_over_a_store_whose_conditional_create_is_not_known() {
+        let upstream = upstream().await;
+        for (verdict, on) in [
+            (
+                crate::storage::ConditionalCreate::Unknown("not on the list".to_string()),
+                false,
+            ),
+            (crate::storage::ConditionalCreate::Known, true),
+        ] {
+            let (storage, _, _) =
+                crate::test_helpers::list_counting_storage_with("s3", verdict.clone());
+            let uri = upstream.uri();
+            let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+                &[("alice", "secret")],
+                storage,
+                move |cfg| configure(cfg, &uri),
+            );
+            let basic = vec![("authorization", "Basic YWxpY2U6c2VjcmV0")];
+            let package = nupkg("Acme.Tools", "1.0.0", b"one");
+            let status = push_as(&ctx.app, basic, "package.nupkg", &package)
+                .await
+                .status();
+            let (_, index) = get(&ctx, "/nuget/v3/index.json").await;
+            let named = String::from_utf8_lossy(&index).contains("PackagePublish");
+            if on {
+                assert_eq!(status, StatusCode::CREATED, "{verdict:?}");
+                assert!(named, "{verdict:?}");
+            } else {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{verdict:?}");
+                assert!(!named, "{verdict:?}");
+                assert_eq!(
+                    ctx.state.storage.list("nuget/").await.unwrap(),
+                    Vec::<String>::new()
+                );
+            }
+        }
+    }
+
+    /// Readiness 12: a push whose client is gone before the answer is still recorded whole, and
+    /// the repeat the client makes is answered 200; search then finds the version.
+    #[tokio::test]
+    async fn a_push_whose_answer_is_lost_is_recorded_and_its_repeat_is_200() {
+        let upstream = upstream().await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let uri = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+            &[("alice", "secret")],
+            storage,
+            move |cfg| configure(cfg, &uri),
+        );
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        let hold = outage.hold_write_of("/version.json", b"sha256");
+        let first = {
+            let (app, key, package) = (ctx.app.clone(), key.clone(), package.clone());
+            tokio::spawn(async move { push(&app, &key, &package).await })
+        };
+        // CANCEL-SAFETY: `reached` only waits on a notification; dropping it on the deadline
+        // fails the test and leaves nothing behind.
+        tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+            .await
+            .expect("the push never reached its record");
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        hold.release();
+        ctx.state.cache_writes.settled().await;
+
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::OK);
+        let (status, body) = get(&ctx, "/nuget/v3/query?q=acme.tools").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("1.0.0"), "{body:?}");
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Readiness 13: with push off the service index is the one NORA served before push existed,
+    /// byte for byte; with push on it names the publish resource besides.
+    #[tokio::test]
+    async fn the_service_index_names_the_publish_resource_only_with_push_on() {
+        let upstream = upstream().await;
+        for push in [false, true] {
+            let uri = upstream.uri();
+            let ctx =
+                create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+                    configure(cfg, &uri);
+                    cfg.nuget.push = push;
+                });
+            let (status, index) = get(&ctx, "/nuget/v3/index.json").await;
+            assert_eq!(status, StatusCode::OK);
+            let index = String::from_utf8(index).unwrap();
+            if push {
+                insta::assert_snapshot!("nuget_service_index_push_on", index);
+            } else {
+                insta::assert_snapshot!("nuget_service_index_push_off", index);
+            }
+        }
+    }
+
+    /// Readiness 13: the flags, one by one. Push off — whatever the role or id — answers a push
+    /// as NORA did before push and stores nothing: `X-NuGet-ApiKey` is not read (401), and with
+    /// Basic credentials the publish path is not there (404). Push on answers as the caller and
+    /// the id decide.
+    #[tokio::test]
+    async fn push_answers_as_its_flags_decide() {
+        let upstream = upstream().await;
+        for push_on in [false, true] {
+            for (role, id, expected_on) in [
+                (Role::Write, "Acme.Tools", StatusCode::CREATED),
+                (Role::Admin, "Acme.Other", StatusCode::CREATED),
+                (Role::Read, "Acme.Tools", StatusCode::FORBIDDEN),
+                (Role::Write, "Not.Hosted", StatusCode::FORBIDDEN),
+            ] {
+                let uri = upstream.uri();
+                let ctx =
+                    create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+                        configure(cfg, &uri);
+                        cfg.nuget.push = push_on;
+                    });
+                let key = token(&ctx, role.clone());
+                let status = push(&ctx.app, &key, &nupkg(id, "1.0.0", b"one")).await;
+                // With push off `X-NuGet-ApiKey` is not read, as before push: no credentials.
+                let expected = if push_on {
+                    expected_on
+                } else {
+                    StatusCode::UNAUTHORIZED
+                };
+                assert_eq!(status, expected, "push={push_on} {role:?} {id}");
+                if !push_on {
+                    let basic = vec![("authorization", "Basic YWxpY2U6c2VjcmV0")];
+                    let package = nupkg(id, "1.0.0", b"one");
+                    let resp = push_as(&ctx.app, basic, "package.nupkg", &package).await;
+                    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{id}");
+                }
+                if expected != StatusCode::CREATED {
+                    assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+                }
+            }
+        }
+    }
+
+    /// Readiness 15: every answer to a push leaves one audit entry naming who pushed, the id and
+    /// version the .nuspec gives, the answer, and the digest of what was sent.
+    #[tokio::test]
+    async fn every_push_answer_is_audited() {
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_max_size = 4096;
+            cfg.nuget.push_idle_timeout = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let first = nupkg("Acme.Tools", "1.0.0", b"one");
+        let other = nupkg("Acme.Tools", "1.0.0", b"two");
+        let foreign = nupkg("Public.Lib", "1.0.0", b"one");
+        let large = nupkg("Acme.Tools", "2.0.0", &[7u8; 8192]);
+        assert_eq!(push(&ctx.app, &key, &first).await, StatusCode::CREATED);
+        assert_eq!(push(&ctx.app, &key, &first).await, StatusCode::OK);
+        assert_eq!(push(&ctx.app, &key, &other).await, StatusCode::CONFLICT);
+        assert_eq!(push(&ctx.app, &key, &foreign).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            push(&ctx.app, &key, &large).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let stalled = stalled_push(&ctx.app, &key).await;
+        assert_eq!(stalled, StatusCode::REQUEST_TIMEOUT);
+        ctx.state.cache_writes.settled().await;
+
+        let path = ctx.state.audit.path().clone();
+        ctx.state.audit.shutdown().await;
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|e: &serde_json::Value| e["registry"] == "nuget")
+            .collect();
+        let sha = |b: &[u8]| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b));
+        for (status, artifact, digest) in [
+            ("201", "acme.tools@1.0.0", Some(sha(&first))),
+            ("200", "acme.tools@1.0.0", Some(sha(&first))),
+            ("409", "acme.tools@1.0.0", Some(sha(&other))),
+            ("403", "public.lib@1.0.0", Some(sha(&foreign))),
+            ("413", "", None),
+            ("408", "", None),
+        ] {
+            let found = entries.iter().filter(|e| {
+                let detail = e["detail"].as_str().unwrap_or_default();
+                detail.contains(&format!("status={status}"))
+                    && e["artifact"] == artifact
+                    && e["actor"] == "ci"
+                    && digest
+                        .as_ref()
+                        .is_none_or(|d| detail.contains(&format!("sha256={d}")))
+            });
+            assert_eq!(found.count(), 1, "{status} {artifact}: {entries:#?}");
+        }
+    }
+
+    /// A push whose form starts and then sends nothing more.
+    async fn stalled_push(app: &axum::Router, key: &str) -> StatusCode {
+        let head = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\n\r\nPK"
+        );
+        use futures::StreamExt;
+        let stream =
+            futures::stream::once(
+                async move { Ok::<_, std::io::Error>(axum::body::Bytes::from(head)) },
+            )
+            .chain(futures::stream::pending());
+        let ct = content_type();
+        send_with_headers(
+            app,
+            Method::PUT,
+            PUSH,
+            vec![("content-type", ct.as_str()), ("x-nuget-apikey", key)],
+            axum::body::Body::from_stream(stream),
+        )
+        .await
+        .status()
+    }
+
+    /// Readiness 16: pushes that send nothing hold their slots only until the idle timeout, are
+    /// answered 408, and the next push takes a freed slot. While every slot is held, one more is
+    /// answered 503 with `Retry-After`.
+    #[tokio::test]
+    async fn pushes_that_send_nothing_free_their_slots() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_slots = 2;
+            cfg.nuget.push_idle_timeout = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let stalled: Vec<_> = (0..2)
+            .map(|_| {
+                let (app, key) = (ctx.app.clone(), key.clone());
+                tokio::spawn(async move { stalled_push(&app, &key).await })
+            })
+            .collect();
+        // Both slots are held once each stalled push has started its form.
+        let mut waited = 0;
+        while ctx.state.nuget_push_slots.available_permits() > 0 {
+            assert!(waited < 500, "the stalled pushes never took their slots");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let busy = push_as(
+            &ctx.app,
+            vec![("x-nuget-apikey", key.as_str())],
+            "package.nupkg",
+            &package,
+        )
+        .await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(busy.headers().contains_key("retry-after"));
+        for stalled in futures::stream::iter(stalled)
+            .then(|h| h)
+            .collect::<Vec<_>>()
+            .await
+        {
+            assert_eq!(stalled.unwrap(), StatusCode::REQUEST_TIMEOUT);
+        }
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
+    }
+
+    /// The authorization of a push, one rule at a time: a role that writes, an id already
+    /// hosted, and the caller's namespace scope holding the id — enforced even where the
+    /// provider only audits its scope.
+    #[test]
+    fn a_push_is_authorized_by_role_hosting_and_scope() {
+        use crate::auth::NamespaceAuthority;
+        use crate::config::ScopeEnforcement;
+        let package = || {
+            super::pushed_package(std::io::Cursor::new(nupkg("Acme.Tools", "1.0.0", b"one")))
+                .unwrap()
+        };
+        let scoped = |scope: &str, mode| {
+            NamespaceAuthority::from_oidc_scopes("ci", [&[scope.to_string()][..]], mode)
+        };
+        let free = NamespaceAuthority::Unrestricted;
+        let refused = |r: Result<super::AuthorizedPush, super::PushRefused>| r.err();
+        use super::PushRefused::*;
+        for (role, authority, hosted, expected) in [
+            (Some(Role::Write), free.clone(), true, None),
+            (Some(Role::Admin), free.clone(), true, None),
+            (Some(Role::Read), free.clone(), true, Some(NoWriteRole)),
+            (None, free.clone(), true, Some(NoWriteRole)),
+            (Some(Role::Write), free.clone(), false, Some(NotHosted)),
+            (
+                Some(Role::Write),
+                scoped("acme.*", ScopeEnforcement::Enforce),
+                true,
+                None,
+            ),
+            (
+                Some(Role::Write),
+                scoped("other.*", ScopeEnforcement::Enforce),
+                true,
+                Some(OutOfScope),
+            ),
+            (
+                Some(Role::Write),
+                scoped("other.*", ScopeEnforcement::Audit),
+                true,
+                Some(OutOfScope),
+            ),
+            (
+                Some(Role::Write),
+                scoped("acme.*", ScopeEnforcement::Audit),
+                true,
+                None,
+            ),
+        ] {
+            let got = refused(super::authorize_push(
+                role.as_ref(),
+                &authority,
+                hosted,
+                package(),
+            ));
+            assert_eq!(got, expected, "{role:?} {authority:?} hosted={hosted}");
+        }
     }
 }

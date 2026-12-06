@@ -1,0 +1,49 @@
+---
+source: nora-registry/src/registry/nuget.rs
+expression: index
+---
+{
+  "resources": [
+    {
+      "@id": "http://127.0.0.1:0/nuget/v3/flatcontainer/",
+      "@type": "PackageBaseAddress/3.0.0",
+      "comment": "Base URL of NuGet package storage"
+    },
+    {
+      "@id": "http://127.0.0.1:0/nuget/v3/registration/",
+      "@type": "RegistrationsBaseUrl/3.6.0",
+      "comment": "Base URL of NuGet package registration info"
+    },
+    {
+      "@id": "http://127.0.0.1:0/nuget/v3/query",
+      "@type": "SearchQueryService",
+      "comment": "NuGet search endpoint"
+    },
+    {
+      "@id": "http://127.0.0.1:0/nuget/v3/query",
+      "@type": "SearchQueryService/3.0.0-beta",
+      "comment": "NuGet search endpoint"
+    },
+    {
+      "@id": "http://127.0.0.1:0/nuget/v3/query",
+      "@type": "SearchQueryService/3.0.0-rc",
+      "comment": "NuGet search endpoint"
+    },
+    {
+      "@id": "http://127.0.0.1:0/nuget/v3/autocomplete",
+      "@type": "SearchAutocompleteService",
+      "comment": "NuGet autocomplete endpoint"
+    },
+    {
+      "@id": "http://127.0.0.1:0/nuget/v3/autocomplete",
+      "@type": "SearchAutocompleteService/3.0.0-beta",
+      "comment": "NuGet autocomplete endpoint"
+    },
+    {
+      "@id": "http://127.0.0.1:0/nuget/v3/autocomplete",
+      "@type": "SearchAutocompleteService/3.0.0-rc",
+      "comment": "NuGet autocomplete endpoint"
+    }
+  ],
+  "version": "3.0.0"
+}

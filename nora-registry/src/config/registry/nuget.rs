@@ -41,6 +41,41 @@ pub struct NugetConfig {
     /// autocomplete. Read at startup only: a SIGHUP does not change it.
     #[serde(default)]
     pub hosted_ids: Vec<String>,
+    /// Accept `dotnet nuget push` of a new version of a hosted id (#1210). Off by default; it
+    /// needs `auth.enabled` (NORA does not start with it on and authentication off), and a store
+    /// whose create-if-absent holds (local, AWS S3): on any other store push stays off and the
+    /// reason is logged at startup.
+    #[serde(default)]
+    pub push: bool,
+    /// The largest .nupkg a push stores, in bytes. A larger one is answered 413.
+    #[serde(default = "default_push_max_size")]
+    pub push_max_size: u64,
+    /// Seconds a push may send nothing before it is answered 408 and its slot freed.
+    #[serde(default = "default_push_idle_timeout")]
+    pub push_idle_timeout: u64,
+    /// Seconds a push may take to send its whole package before it is answered 408.
+    #[serde(default = "default_push_deadline")]
+    pub push_deadline: u64,
+    /// Pushes received at once; one more is answered 503 with `Retry-After`.
+    #[serde(default = "default_push_slots")]
+    pub push_slots: usize,
+}
+
+/// nuget.org's own limit on a package.
+fn default_push_max_size() -> u64 {
+    250 * 1024 * 1024
+}
+
+fn default_push_idle_timeout() -> u64 {
+    30
+}
+
+fn default_push_deadline() -> u64 {
+    900
+}
+
+fn default_push_slots() -> usize {
+    8
 }
 
 fn default_nuget_proxy() -> Option<String> {
@@ -73,6 +108,11 @@ impl Default for NugetConfig {
             search_service: default_nuget_search(),
             autocomplete: default_nuget_autocomplete(),
             hosted_ids: Vec::new(),
+            push: false,
+            push_max_size: default_push_max_size(),
+            push_idle_timeout: default_push_idle_timeout(),
+            push_deadline: default_push_deadline(),
+            push_slots: default_push_slots(),
         }
     }
 }
@@ -118,6 +158,25 @@ impl NugetConfig {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect();
+        }
+        if let Ok(val) = env::var("NORA_NUGET_PUSH") {
+            self.push = val.to_lowercase() == "true" || val == "1";
+        }
+        if let Ok(val) = env::var("NORA_NUGET_PUSH_MAX_SIZE") {
+            super::super::parse_env_warn("NORA_NUGET_PUSH_MAX_SIZE", &val, &mut self.push_max_size);
+        }
+        if let Ok(val) = env::var("NORA_NUGET_PUSH_IDLE_TIMEOUT") {
+            super::super::parse_env_warn(
+                "NORA_NUGET_PUSH_IDLE_TIMEOUT",
+                &val,
+                &mut self.push_idle_timeout,
+            );
+        }
+        if let Ok(val) = env::var("NORA_NUGET_PUSH_DEADLINE") {
+            super::super::parse_env_warn("NORA_NUGET_PUSH_DEADLINE", &val, &mut self.push_deadline);
+        }
+        if let Ok(val) = env::var("NORA_NUGET_PUSH_SLOTS") {
+            super::super::parse_env_warn("NORA_NUGET_PUSH_SLOTS", &val, &mut self.push_slots);
         }
         if let Ok(val) = env::var("NORA_NUGET_SEARCH_SERVICE") {
             if !val.is_empty() {

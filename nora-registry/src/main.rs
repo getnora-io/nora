@@ -556,6 +556,8 @@ pub struct AppState {
     pub(crate) maintenance: Arc<supervise::Heartbeat>,
     /// Cache writes running after their response; a graceful stop waits for them.
     pub(crate) cache_writes: cache_writes::CacheWrites,
+    /// Pushes of NuGet packages received at once (`nuget.push_slots`).
+    pub(crate) nuget_push_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Whether a proxied answer is left uncached: the object store left the current request
@@ -3788,8 +3790,12 @@ async fn run_server(
     // the enabled registries (matching the dashboard body). Set once, immutable.
     ui::components::set_enabled_registries(enabled_registries.clone());
 
+    // NuGet push stays on only over a store whose conditional create holds (#1210).
+    registry::nuget::settle_push(&mut config, &storage).await;
+    let nuget_push_slots = config.nuget.push_slots;
+
     // Registry routes — only merge enabled registries
-    let registry_routes = registry_routes(&enabled_registries);
+    let registry_routes = registry_routes(&enabled_registries, config.nuget.push);
 
     // Routes WITHOUT rate limiting (health, metrics, UI)
     let public_routes = Router::new()
@@ -3921,6 +3927,7 @@ async fn run_server(
         tasks,
         maintenance,
         cache_writes: cache_writes::CacheWrites::default(),
+        nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
     };
 
     // Initialize circuit breaker gauge to 0 (Closed) for every breaker key (#441)
@@ -5674,7 +5681,7 @@ fn build_curation_engine(config: &Config) -> Result<curation::CurationEngine, St
 
 /// The routes of the enabled registries — one assembly for the server and the tests, so a test
 /// reaches every route a client does (the NuGet aliases included).
-fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
+fn registry_routes(enabled: &HashSet<RegistryType>, _nuget_push: bool) -> Router<AppState> {
     let mut registry_routes = Router::new();
     for reg in enabled {
         match reg {
