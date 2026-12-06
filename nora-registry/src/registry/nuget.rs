@@ -240,7 +240,7 @@ pub const INDEX_PATTERN: (&str, &str) = ("nuget/flatcontainer/", ".nupkg");
 /// Only runs if search_service/autocomplete are still at their default values
 /// (user overrides via env vars take precedence). Falls back silently on error.
 pub async fn discover_search_endpoints(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     config: &mut crate::config::NugetConfig,
 ) {
     let proxy_url = match &config.proxy {
@@ -509,7 +509,8 @@ async fn search_query(
             | ProxyError::Network(_)
             | ProxyError::Upstream(_)
             | ProxyError::CredentialsRefused
-            | ProxyError::RateLimited { .. }),
+            | ProxyError::RateLimited { .. }
+            | ProxyError::Refused),
         ) => {
             if state.config.nuget.serve_stale {
                 match local_search_results(
@@ -692,7 +693,8 @@ async fn autocomplete_query(
             | ProxyError::Network(_)
             | ProxyError::Upstream(_)
             | ProxyError::CredentialsRefused
-            | ProxyError::RateLimited { .. }),
+            | ProxyError::RateLimited { .. }
+            | ProxyError::Refused),
         ) => {
             if state.config.nuget.serve_stale {
                 match local_autocomplete_results(

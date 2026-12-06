@@ -14,7 +14,26 @@ pub(crate) struct SpoolStatus {
     pub written: u64,
     /// `Some` once the spool has finished: the upstream body is complete and verified
     /// (`Ok`) or the fetch failed and the file is being discarded (`Err`).
-    pub done: Option<Result<(), String>>,
+    pub done: Option<Result<(), SpoolFailure>>,
+}
+
+/// Why a spool ended without the blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SpoolFailure {
+    /// The guard refused where the fill was led (a late refusal): the answer of every
+    /// request on the fill, which asks no upstream after it.
+    Refused,
+    /// Any other failure: a request that finds it starts a fill of its own.
+    Failed(String),
+}
+
+impl std::fmt::Display for SpoolFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpoolFailure::Refused => f.write_str("upstream refused"),
+            SpoolFailure::Failed(reason) => f.write_str(reason),
+        }
+    }
 }
 
 /// Temp file a spool writes into. Created by the caller so a follower can open its own
@@ -226,7 +245,11 @@ mod tests {
         let first = follower.next().await.unwrap().unwrap();
         assert_eq!(first.len(), data.len() - 1);
 
-        tx.send_modify(|s| s.done = Some(Err("SHA-256 mismatch".to_string())));
+        tx.send_modify(|s| {
+            s.done = Some(Err(super::SpoolFailure::Failed(
+                "SHA-256 mismatch".to_string(),
+            )))
+        });
         let err = follower.next().await.unwrap().unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
     }

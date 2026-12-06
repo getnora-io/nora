@@ -359,7 +359,7 @@ async fn compact_index(
 /// Best-effort per-version `created_at` from the RubyGems API (the compact index
 /// has no dates). Any failure → `None` (quarantine falls back to NORA's clock).
 async fn fetch_gems_date(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     proxy: &str,
     name: &str,
     version: &str,
@@ -2037,7 +2037,7 @@ mod platform_gem_curation {
             ])))
             .mount(&upstream)
             .await;
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         let date = |platform| {
             let (client, uri) = (client.clone(), upstream.uri());
             async move { fetch_gems_date(&client, &uri, "nokogiri", "1.13.0", platform, 5).await }

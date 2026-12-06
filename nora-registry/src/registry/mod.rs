@@ -221,6 +221,9 @@ pub(crate) enum ProxyError {
         retry_after: u64,
         until: tokio::time::Instant,
     },
+    /// The guard refused the destination an upstream gave: final for the request — no
+    /// retry, no next upstream, no stale copy; 502, and the breaker is left as it was.
+    Refused,
 }
 
 /// The `Authorization` value for an upstream request, built before the breaker is
@@ -251,6 +254,9 @@ fn upstream_auth_header(
 /// shortest `Retry-After` among them, since clients retry a 429 and not a 5xx (#1191).
 #[derive(Debug, Default)]
 pub(crate) struct UpstreamMiss {
+    /// An upstream sent NORA where the guard refuses to go: decides the miss over every other
+    /// answer (502).
+    guard_refused: bool,
     not_found: bool,
     failed: bool,
     refused: bool,
@@ -269,6 +275,12 @@ impl UpstreamMiss {
         miss
     }
 
+    /// Whether an upstream sent NORA where the guard refuses to go: the miss is then final
+    /// for every request that shares it.
+    pub(crate) fn guard_refused(&self) -> bool {
+        self.guard_refused
+    }
+
     /// Record one upstream's answer. Any 4xx is an answer, even where a fetch reports it as
     /// `Upstream(4xx)` rather than `NotFound` (Docker manifests); 5xx and network errors are
     /// failures; a refused credential and an open breaker are kinds of their own.
@@ -282,6 +294,7 @@ impl UpstreamMiss {
                 self.open.get_or_insert_with(|| key.clone());
             }
             ProxyError::RateLimited { key, until, .. } => self.limit(key, *until),
+            ProxyError::Refused => self.guard_refused = true,
         }
     }
 
@@ -306,6 +319,7 @@ impl UpstreamMiss {
         for (key, until) in &asked.limited {
             self.limit(key, *until);
         }
+        self.guard_refused |= asked.guard_refused;
         if asked.failed || asked.refused || asked.open.is_some() {
             self.failed |= asked.failed;
             self.refused |= asked.refused;
@@ -328,6 +342,7 @@ impl UpstreamMiss {
     /// the repository as absent.
     pub(crate) fn for_listing(&self) -> UpstreamMiss {
         UpstreamMiss {
+            guard_refused: self.guard_refused,
             not_found: false,
             failed: self.failed,
             refused: self.refused,
@@ -340,7 +355,9 @@ impl UpstreamMiss {
     /// upstream said "not found" or none was asked; otherwise 503 when one was skipped for its
     /// open breaker, 502 when every one failed or refused NORA's credentials.
     pub(crate) fn status(&self) -> StatusCode {
-        if !self.limited.is_empty() {
+        if self.guard_refused {
+            StatusCode::BAD_GATEWAY
+        } else if !self.limited.is_empty() {
             StatusCode::TOO_MANY_REQUESTS
         } else if self.not_found {
             StatusCode::NOT_FOUND
@@ -599,7 +616,7 @@ pub(crate) enum Hopped {
 /// [`proxy_fetch`] of one URL of a redirect chain: a redirect the client hands back is the
 /// answer, [`Hopped::Redirect`].
 pub(crate) async fn proxy_fetch_hop(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -623,7 +640,7 @@ pub(crate) async fn proxy_fetch_hop(
 
 #[allow(clippy::too_many_arguments)]
 async fn proxy_fetch_core<T, F, Fut>(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -694,7 +711,7 @@ impl Retry {
 /// unfollowed is answered by `redirected` when it makes something of it, else an `Upstream`
 /// error of its status.
 async fn proxy_fetch_core_with<T, F, Fut, R>(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     (timeout, retry, on_429): (Duration, Retry, On429),
     auth: Option<UpstreamAuth<'_>>,
@@ -760,10 +777,20 @@ where
                     UPSTREAM_REQUEST_DURATION
                         .with_label_values(&[registry_str, "3xx"])
                         .observe(elapsed);
-                    // The upstream answered, and pointed elsewhere: not asked again, and alive
-                    // to the breaker. What follows is the caller's.
-                    cb.record_alive(&cb_key, probe);
-                    return redirected(&response).ok_or(ProxyError::Upstream(status));
+                    // The upstream answered, and pointed elsewhere: not asked again. A hop the
+                    // caller walks on (a chain NORA follows itself) is no outcome of the upstream:
+                    // the probe slot is given back as it was, and the chain's last answer decides.
+                    // A 3xx that ends the request is an answer: alive.
+                    return match redirected(&response) {
+                        Some(next) => {
+                            cb.release_probe(&cb_key, probe);
+                            Ok(next)
+                        }
+                        None => {
+                            cb.record_alive(&cb_key, probe);
+                            Err(ProxyError::Upstream(status))
+                        }
+                    };
                 }
                 if (400..500).contains(&status) {
                     UPSTREAM_REQUEST_DURATION
@@ -820,6 +847,12 @@ where
             }
             Err(e) => {
                 let elapsed = upstream_start.elapsed().as_secs_f64();
+                if e.is_refused() {
+                    // Not the upstream failing: the guard's refusal. Not sent again, and the
+                    // breaker neither records it nor keeps the probe slot.
+                    cb.release_probe(&cb_key, probe);
+                    return Err(ProxyError::Refused);
+                }
                 let status_label = if e.is_timeout() { "timeout" } else { "error" };
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
@@ -840,7 +873,7 @@ where
 
 /// Fetch binary content from upstream proxy with timeout and 1 retry.
 pub(crate) async fn proxy_fetch(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -862,7 +895,7 @@ pub(crate) async fn proxy_fetch(
 
 /// [`proxy_fetch`] with what an upstream `429` is chosen by the caller (#1325).
 pub(crate) async fn proxy_fetch_on_429(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -889,7 +922,7 @@ pub(crate) async fn proxy_fetch_on_429(
 /// answers from a stored copy when the upstream fails asks it once ([`Retry::Never`]), so the copy
 /// comes within one timeout (#1230).
 pub(crate) async fn proxy_fetch_text_with_retry(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     (timeout, retry): (Duration, Retry),
     auth: Option<UpstreamAuth<'_>>,
@@ -914,7 +947,7 @@ pub(crate) async fn proxy_fetch_text_with_retry(
 
 /// Fetch text content from upstream proxy with timeout and 1 retry.
 pub(crate) async fn proxy_fetch_text(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -1136,7 +1169,7 @@ pub(crate) async fn repo_proxy_download(
 /// `fwd_headers` (allowlist). The body is not inspected or decompressed here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn proxy_forward_post(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -1212,6 +1245,12 @@ pub(crate) async fn proxy_forward_post(
             }
             Err(e) => {
                 let elapsed = upstream_start.elapsed().as_secs_f64();
+                if e.is_refused() {
+                    // Not the upstream failing: the guard's refusal. Not sent again, and the
+                    // breaker neither records it nor keeps the probe slot.
+                    cb.release_probe(&cb_key, probe);
+                    return Err(ProxyError::Refused);
+                }
                 let status_label = if e.is_timeout() { "timeout" } else { "error" };
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
@@ -1431,7 +1470,7 @@ fn header_string(resp: &reqwest::Response, name: reqwest::header::HeaderName) ->
 /// `proxy_fetch_core`). No retry — revalidation is a lightweight check and the
 /// caller falls back to a full fetch on error.
 pub(crate) async fn proxy_fetch_conditional(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -1455,7 +1494,7 @@ pub(crate) async fn proxy_fetch_conditional(
 /// before its `Retry-After`, and an upstream still inside such a window is not asked at all.
 /// For a format whose callers tell those apart from a missing document.
 pub(crate) async fn proxy_fetch_conditional_refusals(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -1474,7 +1513,7 @@ pub(crate) async fn proxy_fetch_conditional_refusals(
 }
 
 async fn conditional_fetch(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     (timeout, auth, validators): (Duration, Option<UpstreamAuth<'_>>, &Validators),
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
@@ -1556,6 +1595,11 @@ async fn conditional_fetch(
             }
             cb.record_failure(&cb_key, probe);
             Err(ProxyError::Upstream(code))
+        }
+        // The guard's refusal: not the upstream failing; the probe goes back as it was.
+        Err(e) if e.is_refused() => {
+            cb.release_probe(&cb_key, probe);
+            Err(ProxyError::Refused)
         }
         Err(e) => {
             cb.record_failure(&cb_key, probe);
@@ -1991,7 +2035,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_fetch_invalid_url() {
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         let cb = crate::circuit_breaker::CircuitBreakerRegistry::new(
             crate::config::CircuitBreakerConfig::default(),
         );
@@ -2042,7 +2086,7 @@ mod tests {
             .with_label_values(&[reg.as_str(), "geo"])
             .get();
         let r = proxy_fetch_text(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &blocked.uri(),
             Duration::from_secs(5),
             None,
@@ -2071,7 +2115,7 @@ mod tests {
             .with_label_values(&[reg2.as_str(), "geo"])
             .get();
         let r2 = proxy_fetch_text(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &plain.uri(),
             Duration::from_secs(5),
             None,
@@ -2116,7 +2160,7 @@ mod tests {
 
         let cb = noop_cb();
         let out = proxy_fetch_conditional(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &upstream.uri(),
             Duration::from_secs(5),
             None,
@@ -2158,7 +2202,7 @@ mod tests {
         };
         let cb = noop_cb();
         let out = proxy_fetch_conditional(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &upstream.uri(),
             Duration::from_secs(5),
             None,
@@ -2200,7 +2244,7 @@ mod tests {
 
         cb.record_failure("npm", crate::circuit_breaker::ProbeToken::BACKGROUND);
         cb.expire_open_for_test("npm");
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         let validators = Validators::default();
         let fetch = proxy_fetch_conditional(
             &client,
@@ -2296,7 +2340,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
                 .mount(&upstream)
                 .await;
-            let client = reqwest::Client::new();
+            let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
             let cb = noop_cb();
             let url = upstream.uri();
             let t = Duration::from_secs(5);
@@ -2338,6 +2382,59 @@ mod tests {
         }
     }
 
+    /// A hop of a chain NORA walks itself answers 3xx: the chain goes on, and that hop
+    /// says nothing about the upstream — a half-open breaker is not closed by it, the failures it
+    /// counted stay, and the next hop gets the probe. Only the chain's last answer is the outcome.
+    #[tokio::test]
+    async fn a_3xx_hop_of_a_manual_chain_does_not_close_a_half_open_breaker() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/elsewhere"))
+            .mount(&upstream)
+            .await;
+        let client = crate::upstream_client::UpstreamClient::unguarded(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let cb = CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig {
+            enabled: true,
+            failure_threshold: 2,
+            reset_timeout: 0,
+            overrides: Default::default(),
+        });
+        let key = crate::circuit_breaker::BreakerScope::from(RegistryType::Npm).key();
+        cb.record_failure(&key, crate::circuit_breaker::ProbeToken::BACKGROUND);
+        cb.record_failure(&key, crate::circuit_breaker::ProbeToken::BACKGROUND);
+        let hop = proxy_fetch_hop(
+            &client,
+            &upstream.uri(),
+            Duration::from_secs(5),
+            None,
+            &cb,
+            RegistryType::Npm,
+        )
+        .await;
+        assert!(matches!(hop, Ok(Hopped::Redirect(_))), "{hop:?}");
+        let health = cb.health_snapshot("npm").expect("breaker recorded");
+        assert_ne!(
+            health.status, "closed",
+            "a 3xx hop closed the half-open breaker"
+        );
+        assert_eq!(
+            health.failure_count, 2,
+            "a 3xx hop reset the failures counted"
+        );
+        assert!(
+            cb.check(&key).is_ok(),
+            "the next hop of the chain gets the probe"
+        );
+    }
+
     /// A credential that cannot be a header never reaches the wire and is not an
     /// upstream outage: with a breaker that opens on the first failure, repeated
     /// bad-credential calls leave it closed. Control: one real network failure under
@@ -2352,7 +2449,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
             .mount(&upstream)
             .await;
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         let t = Duration::from_secs(5);
         let strict = || {
             CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig {
@@ -4432,7 +4529,7 @@ mod retry_choice {
     #[tokio::test]
     async fn a_failed_request_is_asked_again_unless_the_caller_has_a_copy() {
         let cb = CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig::default());
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         for (retry, times) in [(None, 2), (Some(Retry::Once), 2), (Some(Retry::Never), 1)] {
             let server = failing().await;
             let url = format!("{}/thing", server.uri());

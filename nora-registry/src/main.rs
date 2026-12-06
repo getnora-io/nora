@@ -77,6 +77,7 @@ mod store_answer;
 mod supervise;
 mod tokens;
 mod ui;
+mod upstream_client;
 mod url_userinfo;
 mod validation;
 
@@ -496,13 +497,13 @@ pub struct AppState {
     /// The Docker token service's signing key, when `docker_anon_pull` runs it (#1226).
     pub(crate) docker_tokens: Option<Arc<auth::docker_token::DockerTokens>>,
     pub repo_index: Arc<RepoIndex>,
-    pub http_client: reqwest::Client,
+    pub http_client: upstream_client::UpstreamClient,
     /// The same client, except that it never follows a redirect: for a format whose answer
     /// depends on what each hop said (hf: the commit rides on the Hub's redirect).
-    pub http_client_no_redirect: reqwest::Client,
+    pub http_client_no_redirect: upstream_client::UpstreamClient,
     /// The same client, except that it follows a redirect only on the origin of the URL asked
     /// (npm tarballs: a private package's name goes to no other host).
-    pub http_client_same_origin: reqwest::Client,
+    pub http_client_same_origin: upstream_client::UpstreamClient,
     /// Canonical repo ids the Hugging Face upstream named, for curation of aliases (#579).
     pub hf_canonical_ids: Arc<registry::hf::CanonicalIds>,
     pub upload_sessions: Arc<RwLock<HashMap<String, registry::docker::UploadSession>>>,
@@ -518,9 +519,9 @@ pub struct AppState {
     /// Single-flight coalescer for the proxy cache-miss path: collapses a
     /// thundering herd of concurrent requests for the same key into one
     /// upstream fetch (#595). In-memory and rebuildable (empty after restart).
-    pub(crate) proxy_coalesce: proxy_coalesce::InflightMap<Bytes>,
+    pub(crate) proxy_coalesce: proxy_coalesce::InflightMap<registry::npm::Revalidated>,
     /// Docker blob fills in flight, shared by every request for the blob (#1003).
-    pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::SpoolShare>,
+    pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::BlobShare>,
     /// Docker manifest misses in flight: concurrent requests for a tag no upstream has share one
     /// round of upstream requests (#1192). In-memory and rebuildable.
     pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
@@ -699,6 +700,20 @@ fn build_http_client(
     no_proxy: bool,
     redirect: reqwest::redirect::Policy,
 ) -> reqwest::Client {
+    http_client_builder(tls, timeout, no_proxy, redirect)
+        .build()
+        .expect("Failed to build HTTP client")
+}
+
+/// The builder [`build_http_client`] finishes: user agent, redirect policy, timeout, proxy
+/// settings and custom CA. The upstream clients of `nora serve` finish it themselves
+/// ([`upstream_client::upstream_clients`]).
+fn http_client_builder(
+    tls: &TlsConfig,
+    timeout: Option<std::time::Duration>,
+    no_proxy: bool,
+    redirect: reqwest::redirect::Policy,
+) -> reqwest::ClientBuilder {
     let mut builder = reqwest::ClientBuilder::new()
         .user_agent(USER_AGENT)
         .redirect(redirect);
@@ -733,7 +748,7 @@ fn build_http_client(
         }
     }
 
-    builder.build().expect("Failed to build HTTP client")
+    builder
 }
 
 /// The `[tls] ca_cert` certificates for the S3 or GCS client, read where a store is built so a
@@ -756,23 +771,6 @@ fn storage_root_certificates(tls: &TlsConfig) -> Result<Vec<storage::RootCertifi
             Err(Exit(config::EXIT_CONFIG))
         }
     }
-}
-
-/// The client that never follows a redirect, for a format whose answer depends on what each
-/// hop said (hf: the commit rides on the Hub's redirect). Built by [`build_http_client`]
-/// (custom CA, user agent, proxy settings); the test context builds it here too, so the
-/// tests run against the very client the server uses.
-pub(crate) fn build_no_redirect_client(tls: &TlsConfig) -> reqwest::Client {
-    build_http_client(tls, None, false, reqwest::redirect::Policy::none())
-}
-
-/// The client that follows a redirect only on the origin (scheme, host and port) of the URL
-/// asked, up to reqwest's default ten hops, for a format whose upstream names a private package
-/// in the path: a hop to another origin is handed back unfollowed, so that name and the request
-/// go to no host NORA was not given. Built by [`build_http_client`], here for the test context
-/// too.
-pub(crate) fn build_same_origin_client(tls: &TlsConfig) -> reqwest::Client {
-    build_http_client(tls, None, false, same_origin_redirects())
 }
 
 /// Each redirect is decided by [`nora_registry::npm_links::next_hop`]: one the credential may go
@@ -2387,7 +2385,8 @@ async fn run(
     // Dispatch to command
     match cli.command {
         None | Some(Commands::Serve) => {
-            run_server(config, storage, exit_hook, open_files).await?;
+            // Boxed: the server future is larger than the large-future lint allows on the stack.
+            Box::pin(run_server(config, storage, exit_hook, open_files)).await?;
         }
         Some(Commands::Backup { output }) => {
             if let Err(e) = backup::create_backup(&storage, &output).await {
@@ -3663,15 +3662,25 @@ async fn run_server(
     // Warn about plaintext credentials in config.toml
     config.warn_plaintext_credentials();
 
-    let http_client = build_http_client(
-        &config.tls,
-        None,
-        false,
-        reqwest::redirect::Policy::default(),
-    );
-    let http_client_no_redirect = build_no_redirect_client(&config.tls);
-    let http_client_same_origin = build_same_origin_client(&config.tls);
     log_outbound_proxy();
+    // Built before NuGet discovery writes into the configuration: what discovery finds is not
+    // the operator's.
+    let clients = match upstream_client::upstream_clients(
+        &config,
+        upstream_client::ProxySource::Env,
+        &[],
+        |redirect| http_client_builder(&config.tls, None, false, redirect.unwrap_or_default()),
+    ) {
+        Ok(clients) => clients,
+        Err(e) => {
+            error!(error = %e, "Cannot start with this configuration");
+            eprintln!("nora: {e}");
+            return Err(Exit(config::EXIT_CONFIG));
+        }
+    };
+    let http_client = clients.follow;
+    let http_client_no_redirect = clients.no_redirect;
+    let http_client_same_origin = clients.same_origin;
 
     // Initialize Docker auth with shared HTTP client (includes custom CA certs)
     let docker_auth = registry::DockerAuth::new(http_client.clone(), config.docker.proxy_timeout);
@@ -5685,6 +5694,8 @@ fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
     // HTML, SVG, an XML document with a stylesheet — a browser runs no script from it, on any
     // format and any type the format serves it as. Package clients ignore the header; the
     // UI's own pages are not under these routes.
+    let registry_routes =
+        registry_routes.layer(axum::middleware::from_fn(upstream_client::refusal_latch));
     registry_routes.layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
         axum::http::header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox"),

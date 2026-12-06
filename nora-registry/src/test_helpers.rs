@@ -192,6 +192,9 @@ fn build_context_full(
             max_connections: 4096,
             maintenance_stall_secs: 300,
             trust_upstream_dates: true,
+            upstream_inside: "refuse".to_string(),
+            upstream_inside_hosts: Vec::new(),
+            nat64_prefixes: Vec::new(),
         },
         storage: StorageConfig {
             mode: StorageMode::Local,
@@ -354,9 +357,6 @@ fn build_context_full(
         )
     });
 
-    let docker_auth =
-        registry::DockerAuth::new(reqwest::Client::new(), config.docker.proxy_timeout);
-
     // The curation engine is the one the server builds (main.rs `build_curation_engine`), so a
     // test sees exactly the filters production installs. A list that does not parse fails the
     // test in every mode: main.rs refuses it only in enforce, and a test that silently runs
@@ -395,36 +395,31 @@ fn build_context_full(
     } else {
         None
     };
-    let (http_client, http_client_no_redirect, http_client_same_origin) = match egress_proxy {
-        Some(url) => {
-            let proxy = || reqwest::Proxy::all(url).expect("egress proxy url");
-            (
-                // No idle connections: every request opens its own, so the recorder sees each one.
-                reqwest::Client::builder()
-                    .proxy(proxy())
-                    .pool_max_idle_per_host(0)
-                    .build()
-                    .expect("egress client"),
-                reqwest::Client::builder()
-                    .proxy(proxy())
-                    .pool_max_idle_per_host(0)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .expect("egress client"),
-                reqwest::Client::builder()
-                    .proxy(proxy())
-                    .pool_max_idle_per_host(0)
-                    .redirect(crate::same_origin_redirects())
-                    .build()
-                    .expect("egress client"),
-            )
-        }
-        None => (
-            reqwest::Client::new(),
-            crate::build_no_redirect_client(&config.tls),
-            crate::build_same_origin_client(&config.tls),
-        ),
-    };
+    // The very clients `nora serve` builds: the guard on, and the test servers on loopback
+    // literals named as the operator's own, as a test's upstream is.
+    let egress = egress_proxy.is_some();
+    let clients = crate::upstream_client::upstream_clients(
+        &config,
+        match egress_proxy {
+            Some(url) => crate::upstream_client::ProxySource::All(url.to_string()),
+            None => crate::upstream_client::ProxySource::Env,
+        },
+        &["127.0.0.0/8", "::1/128"],
+        |redirect| {
+            let builder =
+                crate::http_client_builder(&config.tls, None, false, redirect.unwrap_or_default());
+            // No idle connections: every request opens its own, so the recorder sees each one.
+            if egress {
+                builder.pool_max_idle_per_host(0)
+            } else {
+                builder
+            }
+        },
+    )
+    .expect("test upstream clients");
+    let (http_client, http_client_no_redirect, http_client_same_origin) =
+        (clients.follow, clients.no_redirect, clients.same_origin);
+    let docker_auth = registry::DockerAuth::new(http_client.clone(), config.docker.proxy_timeout);
     let (tasks, maintenance) = crate::supervision(&config.server);
     let state = AppState {
         storage,
