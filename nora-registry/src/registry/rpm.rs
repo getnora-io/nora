@@ -1051,7 +1051,7 @@ async fn reindex(
     let keys = match state.storage.list(&prefix).await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = %e, repo = %repo, "rpm reindex: list failed");
+            tracing::error!(error = %e.operator_detail(), repo = %repo, "rpm reindex: list failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };

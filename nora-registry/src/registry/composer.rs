@@ -1540,7 +1540,11 @@ async fn repository_root(State(state): State<AppState>) -> Response {
     });
     // Hosted only: name the packages there are, so Composer asks for no other.
     if state.config.composer.upstreams().is_empty() {
-        if let Ok(keys) = state.storage.list("composer/hosted/").await {
+        let listed = state.storage.list("composer/hosted/").await;
+        if let Err(e) = &listed {
+            tracing::warn!(registry = REGISTRY, error = %e.operator_detail(), "composer: hosted packages not listed; root served without available-packages");
+        }
+        if let Ok(keys) = listed {
             let mut names: Vec<String> = keys
                 .iter()
                 .filter_map(|k| k.strip_prefix("composer/hosted/"))

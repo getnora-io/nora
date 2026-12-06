@@ -3249,7 +3249,7 @@ async fn hosted_versions(state: &AppState, id_lower: &str) -> Option<hosted::Ver
                 .reserved(reserved),
         ),
         Err(e) => {
-            tracing::warn!(registry = "nuget", package = %id_lower, error = %e, "nuget: hosted records not listed");
+            tracing::warn!(registry = "nuget", package = %id_lower, error = %e.operator_detail(), "nuget: hosted records not listed");
             None
         }
     }
@@ -3266,7 +3266,7 @@ pub(crate) async fn hosted_index(
     let keys = match storage.list(ROOT).await {
         Ok(keys) => keys,
         Err(e) => {
-            tracing::warn!(registry = "nuget", error = %e, "nuget: hosted records not listed");
+            tracing::warn!(registry = "nuget", error = %e.operator_detail(), "nuget: hosted records not listed");
             return None;
         }
     };

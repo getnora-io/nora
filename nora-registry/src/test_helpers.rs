@@ -2194,3 +2194,181 @@ pub async fn assert_served_upstream(label: &str, uri: &str, configure: impl Fn(&
         "{label}: {uri} never reached upstream"
     );
 }
+
+/// A listing fault of a [`MutationProbe`]: listings of exactly `prefix` fail — every one when
+/// `nth` is 0, else only the `nth` (counting from 1).
+struct ListingFault {
+    prefix: String,
+    nth: usize,
+    seen: usize,
+}
+
+/// What a [`MutationProbe`] store records and fails, shared with the test.
+#[derive(Clone, Default)]
+pub struct ProbeHandle {
+    mutations: Arc<tokio::sync::Mutex<Vec<(&'static str, String)>>>,
+    faults: Arc<tokio::sync::Mutex<Vec<ListingFault>>>,
+}
+
+impl ProbeHandle {
+    /// Fail every listing of exactly `prefix` with an I/O error.
+    pub async fn fail_listings_of(&self, prefix: &str) {
+        self.fail_nth_listing_of(prefix, 0).await;
+    }
+
+    /// Fail only the `nth` listing (from 1) of exactly `prefix`; the others answer.
+    pub async fn fail_nth_listing_of(&self, prefix: &str, nth: usize) {
+        self.faults.lock().await.push(ListingFault {
+            prefix: prefix.to_string(),
+            nth,
+            seen: 0,
+        });
+    }
+
+    /// How many listings of exactly `prefix` the faults set on it have met so far: a test that
+    /// fails the `nth` sees here whether a request listed it that many times at all.
+    pub async fn listings_of(&self, prefix: &str) -> usize {
+        let faults = self.faults.lock().await;
+        let seen = faults.iter().filter(|f| f.prefix == prefix).map(|f| f.seen);
+        seen.max().unwrap_or(0)
+    }
+
+    /// Clear every fault: the store answers again.
+    pub async fn heal(&self) {
+        self.faults.lock().await.clear();
+    }
+
+    /// Every change asked of the store so far (`put`, `delete`, `copy`, `put_from_path`), with
+    /// its key, in order — attempts, whether or not they succeeded.
+    pub async fn mutations(&self) -> Vec<(&'static str, String)> {
+        self.mutations.lock().await.clone()
+    }
+
+    /// Forget the changes recorded so far (call it after seeding).
+    pub async fn forget_mutations(&self) {
+        self.mutations.lock().await.clear();
+    }
+
+    async fn mutated(&self, op: &'static str, key: &str) {
+        self.mutations.lock().await.push((op, key.to_string()));
+    }
+
+    async fn listing(&self, prefix: &str) -> crate::storage::Result<()> {
+        let mut faults = self.faults.lock().await;
+        for fault in faults.iter_mut().filter(|f| f.prefix == prefix) {
+            fault.seen += 1;
+            if fault.nth == 0 || fault.nth == fault.seen {
+                return Err(crate::storage::StorageError::Io(std::io::Error::other(
+                    "injected listing failure",
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A local store that records every change asked of it and fails the listings a test names:
+/// for proving that an operation whose input listing failed attempts no change at all.
+pub struct MutationProbe {
+    inner: Arc<dyn crate::storage::StorageBackend>,
+    probe: ProbeHandle,
+}
+
+/// A local [`Storage`] at `path` behind a [`MutationProbe`].
+pub fn mutation_probe(path: &str) -> (Storage, ProbeHandle) {
+    let probe = ProbeHandle::default();
+    let backend = MutationProbe {
+        inner: Arc::new(crate::storage::LocalStorage::new(path)),
+        probe: probe.clone(),
+    };
+    (Storage::from_backend(Arc::new(backend)), probe)
+}
+
+#[async_trait::async_trait]
+impl crate::storage::StorageBackend for MutationProbe {
+    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+        self.probe.mutated("put", key).await;
+        self.inner.put(key, data, sha256).await
+    }
+    async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn pin(&self, key: &str) -> Option<String> {
+        self.inner.pin(key).await
+    }
+    async fn delete(&self, key: &str) -> crate::storage::Result<()> {
+        self.probe.mutated("delete", key).await;
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
+        self.probe.listing(prefix).await?;
+        self.inner.list(prefix).await
+    }
+    async fn stat(&self, key: &str) -> Option<crate::storage::FileMeta> {
+        self.inner.stat(key).await
+    }
+    async fn list_with_meta(
+        &self,
+        prefix: &str,
+    ) -> crate::storage::Result<Vec<(String, crate::storage::FileMeta)>> {
+        self.probe.listing(prefix).await?;
+        self.inner.list_with_meta(prefix).await
+    }
+    async fn list_with_meta_as_read(
+        &self,
+        prefix: &str,
+    ) -> crate::storage::Result<crate::storage::ListedAsRead> {
+        self.probe.listing(prefix).await?;
+        self.inner.list_with_meta_as_read(prefix).await
+    }
+    async fn health_check(&self) -> bool {
+        self.inner.health_check().await
+    }
+    async fn require_present(&self) -> crate::storage::Result<()> {
+        self.inner.require_present().await
+    }
+    async fn total_size(&self) -> u64 {
+        self.inner.total_size().await
+    }
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+    async fn prepare(&self) {
+        self.inner.prepare().await
+    }
+    async fn put_from_path(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        sha256: Option<&str>,
+    ) -> crate::storage::Result<()> {
+        self.probe.mutated("put_from_path", key).await;
+        self.inner.put_from_path(key, src, sha256).await
+    }
+    async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
+        self.probe.mutated("copy", dst).await;
+        self.inner.copy(src, dst, sha256).await
+    }
+    async fn get_reader(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(
+        u64,
+        Option<String>,
+        std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    )> {
+        self.inner.get_reader(key).await
+    }
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> crate::storage::Result<(
+        u64,
+        Option<String>,
+        std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    )> {
+        self.inner.get_range(key, start, end).await
+    }
+}

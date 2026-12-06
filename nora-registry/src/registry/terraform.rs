@@ -1617,7 +1617,17 @@ async fn resolve_upstream_download_url(
         // For shasums/sig files, scan any cached metadata for this provider version
         // (shasums URLs are the same regardless of os/arch)
         let prefix = format!("terraform/providers/{}/{}/{}/", ns, ptype, ver);
-        let keys = state.storage.list(&prefix).await.unwrap_or_default();
+        // A metadata listing that failed is not "none cached": the file is not fetched, and
+        // so not cached, on a guess about what is stored here.
+        let keys = match state.storage.list(&prefix).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::warn!(registry = "terraform", prefix = %prefix, error = %e.operator_detail(), "terraform: provider metadata not listed; not fetching");
+                return Err(ProxyError::Network(
+                    "local provider metadata not listed".into(),
+                ));
+            }
+        };
         for key in keys {
             if key.ends_with(".json") {
                 if let Ok(data) = state.storage.get(&key).await {
@@ -3085,6 +3095,46 @@ mod integration_tests {
             assert_eq!(resp.status(), StatusCode::OK, "{suffix}");
             assert_eq!(body_bytes(resp).await.as_ref(), body, "{suffix}");
         }
+    }
+
+    /// A checksums file asked for while the release's stored metadata cannot be listed is not
+    /// fetched, and so not cached: no write, no request for the file upstream, no path in the
+    /// answer.
+    #[tokio::test]
+    async fn a_checksums_file_is_not_fetched_while_its_metadata_cannot_be_listed() {
+        let server = provider_upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+        let url = server.uri();
+        let ctx =
+            crate::test_helpers::create_test_context_with_storage_and_config(storage, move |cfg| {
+                cfg.terraform.enabled = true;
+                cfg.terraform.proxy = Some(url);
+                cfg.terraform.proxy_timeout = 2;
+            });
+        probe
+            .fail_listings_of("terraform/providers/selectel/selectel/9.3.2/")
+            .await;
+        let sums = "/terraform/v1/providers/download/selectel/selectel/9.3.2/terraform-provider-selectel_9.3.2_SHA256SUMS";
+        let resp = send(&ctx.app, Method::GET, sums, "").await;
+        let status = resp.status();
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(
+            !body.contains("terraform/providers"),
+            "no path in the body: {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            probe.mutations().await.is_empty(),
+            "{:?}",
+            probe.mutations().await
+        );
+        let asked = server.received_requests().await.unwrap();
+        assert!(
+            asked.iter().all(|r| !r.url.path().starts_with("/gh/")),
+            "the file was fetched upstream: {asked:?}"
+        );
     }
 
     /// #1150: metadata fetched for a file is stored like the download metadata handlers store it,

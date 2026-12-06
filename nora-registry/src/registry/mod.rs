@@ -136,7 +136,7 @@ pub(crate) async fn read_json_sidecars<T: serde::de::DeserializeOwned>(
     let keys = storage
         .list(prefix)
         .await
-        .map_err(|e| format!("list sidecars: {e}"))?;
+        .map_err(|e| format!("list sidecars: {}", e.operator_detail()))?;
     futures::stream::iter(keys)
         .map(|key| async move {
             let data = storage
@@ -533,7 +533,7 @@ pub(crate) fn local_copy_unreadable(
         )
             .into_response();
     }
-    tracing::warn!(registry, key, error = %error, "storage read failed");
+    tracing::warn!(registry, key, error = %error.operator_detail(), "storage read failed");
     storage_unavailable(registry, key)
 }
 

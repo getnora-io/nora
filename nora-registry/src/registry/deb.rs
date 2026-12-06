@@ -623,7 +623,7 @@ pub(crate) async fn regenerate_indexes(
     let existing = storage
         .list(&format!("{repo_prefix}dists/"))
         .await
-        .map_err(|e| format!("list dists: {e}"))?;
+        .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
     for key in existing {
         let stale = match key.strip_prefix(&repo_prefix) {
             Some(rel) => !desired.contains(rel),
@@ -989,7 +989,7 @@ async fn reindex(
     let keys = match state.storage.list(&prefix).await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = %e, repo = %repo, "deb reindex: list failed");
+            tracing::error!(error = %e.operator_detail(), repo = %repo, "deb reindex: list failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
