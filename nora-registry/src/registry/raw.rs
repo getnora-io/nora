@@ -142,16 +142,14 @@ async fn download(
                 if let Some(tag) = etag {
                     extra.push((header::ETAG, tag));
                 }
-                // A raw client checks no digest of its own, so a range of a pinned file is cut from
-                // bytes that passed the pin (GHSA-x5jx-6r5j-hjj9). A pinned file above the size limit is not
-                // read whole for a range: the range is ignored and the full response streams through
-                // the pin check below.
+                // A raw client checks no digest of its own, so a range of a pinned file is sent only
+                // once the whole file passed its pin (GHSA-x5jx-6r5j-hjj9).
                 let ranged = match pin.as_deref() {
-                    Some(pin) if len <= state.config.raw.max_file_size => {
+                    Some(pin) => {
                         crate::registry::range::verified_range_response(
                             &state.storage,
                             "raw",
-                            &key,
+                            (&key, &raw_upload_temp_dir(&state.config.storage.path)),
                             &headers,
                             (len, pin),
                             content_type,
@@ -159,7 +157,6 @@ async fn download(
                         )
                         .await
                     }
-                    Some(_) => None,
                     None => {
                         crate::registry::range::range_response_of(
                             &state.storage,
@@ -1780,7 +1777,9 @@ mod integration_tests {
     /// #1153: a ranged GET answers from the version its headers describe. An object replaced
     /// between the read that set the ETag and the ranged read is served whole from the first
     /// read, under that read's ETag — never one version's ETag over another's bytes; an object
-    /// rewritten with the same bytes, and an unchanged one, are served as a 206.
+    /// rewritten with the same bytes, and an unchanged one, are served as a 206. An object
+    /// replaced after the ranged read opened its reader sends the 206 of the version read, or
+    /// no byte.
     #[tokio::test]
     async fn a_range_is_served_only_from_the_version_its_etag_names() {
         use crate::storage::{FileMeta, ObjectStorage, Result as SResult, StorageBackend};
@@ -1788,25 +1787,31 @@ mod integration_tests {
         use sha2::Digest;
         use std::path::Path;
         use std::pin::Pin;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         use tokio::io::AsyncRead;
 
-        /// Writes `next` under the key just before a ranged read, once armed.
-        struct WrittenBeforeRange(ObjectStorage, AtomicBool, Mutex<Vec<u8>>);
-        #[async_trait::async_trait]
-        impl StorageBackend for WrittenBeforeRange {
-            async fn put(&self, k: &str, d: &[u8], s: &str) -> SResult<()> {
-                self.0.put(k, d, s).await
-            }
-            // The ranged read of a pinned raw file is a whole, checked read (GHSA-x5jx-6r5j-hjj9): the
-            // replacement lands just before it as it lands before a `get_range`.
-            async fn get(&self, k: &str) -> SResult<(Bytes, Option<String>)> {
-                if self.1.swap(false, Ordering::SeqCst) {
+        /// Writes `next` under the key just before, or just after, the n-th `get_reader` from
+        /// when it is armed.
+        struct Replaced(ObjectStorage, AtomicUsize, Mutex<Vec<u8>>, AtomicUsize);
+        impl Replaced {
+            async fn on(&self, countdown: &AtomicUsize, k: &str) -> SResult<()> {
+                if countdown.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    == Ok(1)
+                {
                     let next = self.2.lock().unwrap().clone();
                     let sha = hex::encode(sha2::Sha256::digest(&next));
                     self.0.put(k, &next, &sha).await?;
                 }
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl StorageBackend for Replaced {
+            async fn put(&self, k: &str, d: &[u8], s: &str) -> SResult<()> {
+                self.0.put(k, d, s).await
+            }
+            async fn get(&self, k: &str) -> SResult<(Bytes, Option<String>)> {
                 self.0.get(k).await
             }
             async fn pin(&self, k: &str) -> Option<String> {
@@ -1841,27 +1846,17 @@ mod integration_tests {
                 k: &str,
             ) -> SResult<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)>
             {
-                self.0.get_reader(k).await
-            }
-            async fn get_range(
-                &self,
-                k: &str,
-                start: u64,
-                end: u64,
-            ) -> SResult<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)>
-            {
-                if self.1.swap(false, Ordering::SeqCst) {
-                    let next = self.2.lock().unwrap().clone();
-                    let sha = hex::encode(sha2::Sha256::digest(&next));
-                    self.0.put(k, &next, &sha).await?;
-                }
-                self.0.get_range(k, start, end).await
+                self.on(&self.1, k).await?;
+                let opened = self.0.get_reader(k).await?;
+                self.on(&self.3, k).await?;
+                Ok(opened)
             }
         }
-        let backend = Arc::new(WrittenBeforeRange(
+        let backend = Arc::new(Replaced(
             ObjectStorage::in_memory(),
-            AtomicBool::new(false),
+            AtomicUsize::new(0),
             Mutex::new(Vec::new()),
+            AtomicUsize::new(0),
         ));
         let ctx = crate::test_helpers::create_test_context_with_storage(Storage::from_backend(
             backend.clone(),
@@ -1887,14 +1882,14 @@ mod integration_tests {
 
         // Replaced by other bytes between the two reads: the first read is served whole.
         *backend.2.lock().unwrap() = v2.to_vec();
-        backend.1.store(true, Ordering::SeqCst);
+        backend.1.store(2, Ordering::SeqCst);
         let (status, tag, body) = ranged().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(tag, etag(v1));
         assert_eq!(&body[..], v1);
 
         // Rewritten with the same bytes: the same version, a 206.
-        backend.1.store(true, Ordering::SeqCst);
+        backend.1.store(2, Ordering::SeqCst);
         let (status, tag, body) = ranged().await;
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(tag, etag(v2));
@@ -1905,6 +1900,25 @@ mod integration_tests {
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(tag, etag(v2));
         assert_eq!(&body[..], &v2[..7]);
+
+        // Replaced after the ranged read opened its reader: the 206 of the version read, or no
+        // byte. Never a byte of the new object.
+        let v3: &[u8] = b"third version !!!";
+        *backend.2.lock().unwrap() = v3.to_vec();
+        backend.3.store(2, Ordering::SeqCst);
+        let (status, tag, body) = ranged().await;
+        assert_eq!(
+            backend.3.load(Ordering::SeqCst),
+            0,
+            "the object was replaced"
+        );
+        if status == StatusCode::PARTIAL_CONTENT {
+            assert_eq!(tag, etag(v2));
+            assert_eq!(&body[..], &v2[..7]);
+        } else {
+            assert!(!body.windows(7).any(|w| w == &v3[..7]), "{body:?}");
+            assert!(!body.windows(7).any(|w| w == &v2[..7]), "{body:?}");
+        }
     }
 
     /// on an object store a name is never taken, so a write that fails for
@@ -2375,5 +2389,83 @@ mod ranged_read_checks_pin_tests {
                 "{range}: no byte of the file is sent"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_range_whose_temp_file_cannot_be_written_is_the_full_checked_file() {
+        let ctx = create_test_context();
+        ctx.state
+            .storage
+            .put("raw/f.bin", b"0123456789")
+            .await
+            .unwrap();
+        let blocked = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, b"").unwrap();
+
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/f.bin",
+            vec![("range", "bytes=2-5")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pin = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"0123456789"));
+        assert_eq!(resp.headers()["etag"], format!("\"{pin}\"").as_str());
+        assert_eq!(&body_bytes(resp).await[..], b"0123456789");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_file_above_the_size_limit_answers_a_range() {
+        let ctx = create_test_context();
+        let content = vec![b'a'; ctx.state.config.raw.max_file_size as usize + 1];
+        ctx.state
+            .storage
+            .put("raw/big.bin", &content)
+            .await
+            .unwrap();
+
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/big.bin",
+            vec![("range", "bytes=0-7")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(resp).await[..], b"aaaaaaaa");
+    }
+
+    #[tokio::test]
+    async fn a_ranged_read_of_a_pinned_file_makes_no_buffered_read_of_it() {
+        let (storage, counts) = crate::test_helpers::op_counting_storage();
+        let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+        let put = send(&ctx.app, Method::PUT, "/raw/f.bin", b"0123456789".to_vec()).await;
+        assert!(put.status().is_success(), "upload: {}", put.status());
+
+        counts.reset();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/f.bin",
+            vec![("range", "bytes=2-5")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(resp).await[..], b"2345");
+        assert!(
+            !counts.snapshot().contains_key("get"),
+            "{:?}",
+            counts.snapshot()
+        );
+        assert!(
+            !counts.snapshot().contains_key("get_range"),
+            "{:?}",
+            counts.snapshot()
+        );
     }
 }
