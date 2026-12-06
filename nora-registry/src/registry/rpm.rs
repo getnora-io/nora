@@ -833,22 +833,22 @@ async fn download(
             return StatusCode::BAD_REQUEST.into_response();
         }
         let lower = path.to_ascii_lowercase();
-        let immutable = lower.ends_with(".rpm") || lower.ends_with(".drpm");
-        let url = format!("{}/{}", entry.url().trim_end_matches('/'), path);
-        return crate::registry::repo_proxy_download(
-            &state,
-            "rpm",
-            crate::registry_type::RegistryType::Rpm,
-            format!("{repo}/{path}"),
+        let file = crate::registry::RepoProxyFile {
+            state: &state,
+            registry: "rpm",
+            rt: crate::registry_type::RegistryType::Rpm,
+            display: format!("{repo}/{path}"),
             key,
-            url,
-            entry.auth().map(UpstreamAuth::Basic),
-            state.config.rpm.proxy_timeout,
-            state.config.rpm.metadata_ttl,
-            immutable,
-            content_type(&path),
-        )
-        .await;
+            url: format!("{}/{}", entry.url().trim_end_matches('/'), path),
+            auth: entry.auth().map(UpstreamAuth::Basic),
+            timeout_secs: state.config.rpm.proxy_timeout,
+            content_type: content_type(&path),
+        };
+        return if lower.ends_with(".rpm") || lower.ends_with(".drpm") {
+            file.package(state.config.rpm.max_file_size).await
+        } else {
+            file.metadata(state.config.rpm.metadata_ttl).await
+        };
     }
     if path == format!("{REPODATA}/repomd.xml.key") {
         return match &state.signer {
@@ -2322,6 +2322,372 @@ mod proxy_tests {
         // A hosted repo (not in the proxies map) is untouched by the guard.
         let resp = send(&ctx.app, Method::PUT, "/rpm/hosted/not-an-rpm.txt", "x").await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod package_proxy_tests {
+    use crate::config::registry::RepoProxyEntry;
+    use crate::config::Config;
+    use crate::digest_quarantine::QuarantineMode;
+    use crate::test_helpers::{
+        body_bytes, breaking_upstream, chunked_upstream, counting_upstream,
+        create_test_context_with_config, create_test_context_with_storage_and_config,
+        op_counting_storage, outage_storage, send, OpCounts, TestContext,
+    };
+    use axum::http::{header, Method, StatusCode};
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const URI: &str = "/rpm/fedora/Packages/foo-1.0-1.x86_64.rpm";
+    const KEY: &str = "rpm/fedora/Packages/foo-1.0-1.x86_64.rpm";
+    const BODY: &[u8] = b"rpmbytes";
+
+    fn sha256(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    fn proxying(uri: String, customize: impl FnOnce(&mut Config)) -> impl FnOnce(&mut Config) {
+        move |cfg| {
+            cfg.rpm.enabled = true;
+            cfg.rpm
+                .proxies
+                .insert("fedora".to_string(), RepoProxyEntry::Simple(uri));
+            customize(cfg);
+        }
+    }
+
+    fn counted(uri: String, customize: impl FnOnce(&mut Config)) -> (TestContext, Arc<OpCounts>) {
+        let (storage, counts) = op_counting_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, proxying(uri, customize));
+        (ctx, counts)
+    }
+
+    async fn upstream(asked: u64) -> MockServer {
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/Packages/foo-1.0-1.x86_64.rpm"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(BODY.to_vec())
+                    .set_delay(std::time::Duration::from_millis(200)),
+            )
+            .expect(asked)
+            .mount(&up)
+            .await;
+        up
+    }
+
+    fn temp_files(ctx: &TestContext) -> usize {
+        std::fs::read_dir(crate::registry::stream_temp_dir(
+            &ctx.state.config.storage.path,
+        ))
+        .unwrap()
+        .count()
+    }
+
+    #[tokio::test]
+    async fn a_stored_package_streams_with_no_buffered_read() {
+        let up = upstream(0).await;
+        let (ctx, counts) = counted(up.uri(), |_| {});
+        ctx.state.storage.put(KEY, BODY).await.unwrap();
+        counts.reset();
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &BODY.len().to_string()
+        );
+        assert!(resp.headers().get(header::CACHE_CONTROL).is_none());
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        let ops = counts.snapshot();
+        assert_eq!(ops.get("get"), None, "{ops:?}");
+        assert_eq!(ops.get("get_reader"), Some(&1), "{ops:?}");
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_package_is_stored_with_its_pin_and_streamed_from_storage() {
+        let up = upstream(1).await;
+        let (ctx, counts) = counted(up.uri(), |_| {});
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        let ops = counts.snapshot();
+        assert_eq!(ops.get("get"), None, "{ops:?}");
+        assert_eq!(ops.get("put_from_path"), Some(&1), "{ops:?}");
+        assert_eq!(ctx.state.storage.pin(KEY).await, Some(sha256(BODY)));
+        assert_eq!(temp_files(&ctx), 0);
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn parallel_requests_for_a_missing_package_share_one_download() {
+        let up = upstream(1).await;
+        let (ctx, _) = counted(up.uri(), |cfg| cfg.server.proxy_coalesce = true);
+
+        let requests = (0..8).map(|_| send(&ctx.app, Method::GET, URI, ""));
+        for resp in futures::future::join_all(requests).await {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], BODY);
+        }
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_package_the_store_refuses_is_served_whole_from_the_download_to_each_request() {
+        let up = upstream(1).await;
+        let (storage, outage) = outage_storage();
+        outage.fail_writes_of(KEY);
+        let ctx = create_test_context_with_storage_and_config(
+            storage,
+            proxying(up.uri(), |cfg| cfg.server.proxy_coalesce = true),
+        );
+
+        let requests = (0..8).map(|_| send(&ctx.app, Method::GET, URI, ""));
+        for resp in futures::future::join_all(requests).await {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], BODY);
+        }
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_package_that_declares_a_length_above_the_limit_is_refused_and_not_stored() {
+        let up = upstream(1).await;
+        let ctx =
+            create_test_context_with_config(proxying(up.uri(), |cfg| cfg.rpm.max_file_size = 4));
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("rpm.max_file_size"), "{body}");
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn a_package_body_that_passes_the_limit_is_refused_and_not_stored() {
+        let up = chunked_upstream(b"0123456789").await;
+        let ctx = create_test_context_with_config(proxying(up, |cfg| cfg.rpm.max_file_size = 4));
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("rpm.max_file_size"), "{body}");
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+    }
+
+    #[tokio::test]
+    async fn quarantine_holds_a_new_package_on_the_miss_and_on_a_pinned_hit_without_reading_it() {
+        let up = upstream(1).await;
+        let (ctx, counts) = counted(up.uri(), |cfg| {
+            cfg.curation.rpm.quarantine = Some(QuarantineMode::Enforce)
+        });
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(ctx.state.storage.pin(KEY).await, Some(sha256(BODY)));
+
+        counts.reset();
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let ops = counts.snapshot();
+        assert_eq!(ops.get("get"), None, "{ops:?}");
+        assert_eq!(ops.get("get_reader"), Some(&1), "{ops:?}");
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_stored_package_with_no_pin_is_hashed_for_the_quarantine_then_read_again() {
+        let up = upstream(0).await;
+        let (ctx, counts) = counted(up.uri(), |cfg| {
+            cfg.curation.rpm.quarantine = Some(QuarantineMode::Observe)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pkg");
+        std::fs::write(&src, BODY).unwrap();
+        ctx.state
+            .storage
+            .put_from_path(KEY, &src, None)
+            .await
+            .unwrap();
+        assert_eq!(ctx.state.storage.pin(KEY).await, None);
+        counts.reset();
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        let ops = counts.snapshot();
+        assert_eq!(ops.get("get"), None, "{ops:?}");
+        assert_eq!(ops.get("get_reader"), Some(&2), "{ops:?}");
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_stored_package_whose_bytes_fail_its_pin_never_arrives_whole() {
+        let up = upstream(1).await;
+        let ctx = create_test_context_with_config(proxying(up.uri(), |_| {}));
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+
+        let on_disk = std::path::Path::new(&ctx.state.config.storage.path).join(KEY);
+        let mut tampered = std::fs::read(&on_disk).unwrap();
+        tampered[0] ^= 0xFF;
+        std::fs::write(&on_disk, &tampered).unwrap();
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        match axum::body::to_bytes(resp.into_body(), usize::MAX).await {
+            Err(_) => {}
+            Ok(bytes) => assert!(bytes.len() < BODY.len(), "{} bytes arrived", bytes.len()),
+        }
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_package_the_store_refuses_is_held_by_the_quarantine() {
+        let up = upstream(1).await;
+        let (storage, outage) = outage_storage();
+        outage.fail_writes_of(KEY);
+        let ctx = create_test_context_with_storage_and_config(
+            storage,
+            proxying(up.uri(), |cfg| {
+                cfg.curation.rpm.quarantine = Some(QuarantineMode::Enforce)
+            }),
+        );
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_pinned_package_whose_bytes_fail_its_pin_under_quarantine_never_arrives_whole() {
+        let up = upstream(1).await;
+        let ctx = create_test_context_with_config(proxying(up.uri(), |cfg| {
+            cfg.curation.rpm.quarantine = Some(QuarantineMode::Observe)
+        }));
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        assert_eq!(ctx.state.storage.pin(KEY).await, Some(sha256(BODY)));
+
+        let on_disk = std::path::Path::new(&ctx.state.config.storage.path).join(KEY);
+        let mut tampered = std::fs::read(&on_disk).unwrap();
+        tampered[0] ^= 0xFF;
+        std::fs::write(&on_disk, &tampered).unwrap();
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        match axum::body::to_bytes(resp.into_body(), usize::MAX).await {
+            Err(_) => {}
+            Ok(bytes) => assert!(bytes.len() < BODY.len(), "{} bytes arrived", bytes.len()),
+        }
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_package_whose_upstream_breaks_off_is_not_found_and_leaves_no_temp_file() {
+        let up = breaking_upstream(BODY).await;
+        let ctx = create_test_context_with_config(proxying(up, |_| {}));
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        assert_eq!(temp_files(&ctx), 0);
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        assert_eq!(ctx.state.storage.pin(KEY).await, Some(sha256(BODY)));
+    }
+
+    #[tokio::test]
+    async fn a_package_that_declares_a_length_above_the_limit_is_refused_before_its_body_is_read() {
+        const LIMIT: u64 = 32 * 1024 * 1024;
+        let (up, counted) = counting_upstream(LIMIT + 1).await;
+        let ctx =
+            create_test_context_with_config(proxying(up, |cfg| cfg.rpm.max_file_size = LIMIT));
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(60), counted)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sent <= LIMIT, "the upstream sent {sent} bytes");
+    }
+
+    fn block_temp_files(ctx: &TestContext) -> std::path::PathBuf {
+        let dir = crate::registry::stream_temp_dir(&ctx.state.config.storage.path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_package_with_no_temp_file_is_streamed_from_the_upstream_and_not_stored() {
+        let up = upstream(1).await;
+        let ctx = create_test_context_with_config(proxying(up.uri(), |_| {}));
+        let blocked = block_temp_files(&ctx);
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &BODY.len().to_string()
+        );
+        assert_eq!(&body_bytes(resp).await[..], BODY);
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
+        assert!(blocked.is_file());
+        up.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_package_with_no_temp_file_under_quarantine_is_refused_and_not_stored() {
+        for mode in [QuarantineMode::Enforce, QuarantineMode::Observe] {
+            let up = upstream(1).await;
+            let ctx = create_test_context_with_config(proxying(up.uri(), |cfg| {
+                cfg.curation.rpm.quarantine = Some(mode.clone())
+            }));
+            block_temp_files(&ctx);
+
+            let resp = send(&ctx.app, Method::GET, URI, "").await;
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{mode:?}");
+            assert!(ctx.state.storage.stat(KEY).await.is_none(), "{mode:?}");
+            up.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chunked_package_with_no_temp_file_breaks_off_at_the_limit() {
+        use http_body_util::BodyExt;
+        let up = chunked_upstream(b"0123456789").await;
+        let ctx = create_test_context_with_config(proxying(up, |cfg| cfg.rpm.max_file_size = 4));
+        block_temp_files(&ctx);
+
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        let mut body = resp.into_body();
+        let mut sent = 0;
+        let broke = loop {
+            match body.frame().await {
+                Some(Ok(frame)) => sent += frame.data_ref().map_or(0, |data| data.len()),
+                Some(Err(_)) => break true,
+                None => break false,
+            }
+        };
+        assert!(broke, "{sent} bytes arrived with a clean end");
+        assert!(sent <= 4, "{sent} bytes arrived");
+        assert!(ctx.state.storage.stat(KEY).await.is_none());
     }
 }
 
