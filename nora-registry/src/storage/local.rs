@@ -10,7 +10,9 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::{FileMeta, Result, ServerPresence, StorageBackend, StorageError};
+use super::{
+    ConditionalCreate, Created, FileMeta, Result, ServerPresence, StorageBackend, StorageError,
+};
 use crate::hash_pin_store::HashPinStore;
 
 /// The hash-pin sidecar is backend bookkeeping, not a stored artifact: it is
@@ -565,6 +567,87 @@ async fn sync_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// fsync a directory or file: its data, and for a directory the entries in it.
+fn sync_path(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// The directory `path` names, `.` for an empty relative path (the parent of `data` is `.`).
+fn as_dir(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
+
+/// Create `dir` and any missing directory above it so that their names survive a power loss: after
+/// the directories are made, the parent of every new one is fsync'd, up to the nearest directory
+/// that was there already — the first that was not made now, whose own entry is as durable as
+/// whatever made it. Fails closed: a parent that cannot be fsync'd is an error, and a caller that
+/// acknowledges what it writes under `dir` must not do so.
+fn create_dir_all_durable(
+    dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut at = dir;
+    loop {
+        match std::fs::symlink_metadata(as_dir(at)) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(at.to_path_buf());
+                match at.parent() {
+                    Some(parent) => at = parent,
+                    None => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    // Outermost first: the entry of each new directory, in the directory above it.
+    for new in missing.iter().rev() {
+        sync(as_dir(new.parent().unwrap_or_else(|| Path::new(""))))?;
+    }
+    Ok(())
+}
+
+/// Create the store's directory `dir` so that its name, and the name of every directory made above
+/// it, survive a power loss ([`create_dir_all_durable`]).
+pub fn create_store_dir(dir: &Path) -> std::io::Result<()> {
+    create_dir_all_durable(dir, &mut |at| sync_path(at))
+}
+
+/// fsync `file` and every directory from its parent up to and including `root`: every entry on the
+/// way to it inside the store. `file` must lie under `root`.
+fn sync_up_to_root(
+    root: &Path,
+    file: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !file.starts_with(root) || file == root {
+        return Err(std::io::Error::other(format!(
+            "{} is not under the store root {}",
+            file.display(),
+            root.display()
+        )));
+    }
+    sync(file)?;
+    let mut dir = file.parent();
+    while let Some(at) = dir {
+        sync(as_dir(at))?;
+        if at == root {
+            break;
+        }
+        dir = at.parent();
+    }
+    Ok(())
+}
+
 /// Local filesystem storage backend (zero-config default). Hash pins live in an
 /// NDJSON sidecar next to the artifacts.
 pub struct LocalStorage {
@@ -1001,6 +1084,71 @@ impl StorageBackend for LocalStorage {
         self.record_pin(key, sha256).await
     }
 
+    fn conditional_create(&self) -> ConditionalCreate {
+        ConditionalCreate::Known
+    }
+
+    /// A new name for a durable temp file, made with `link`, which never replaces a file at the
+    /// name: of two writers of one key exactly one links, the other finds the key taken. The
+    /// directories on the way are made durably first, the data and pin before the name, and the
+    /// whole path up to the store's root is fsync'd before `New` is returned.
+    async fn put_if_absent(&self, key: &str, data: &[u8], sha256: &str) -> Result<Created> {
+        let path = self.key_to_path(key);
+        if let Some(parent) = path.parent() {
+            let parent = parent.to_path_buf();
+            let made = tokio::task::spawn_blocking(move || {
+                create_dir_all_durable(&parent, &mut |dir| sync_path(dir))
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            if let Err(e) = made {
+                return Err(write_failure(&self.base_path, &path, e).await);
+            }
+        }
+        let lock = self.commit_lock(key);
+        let _commit = lock.lock().await;
+        // CANCEL-SAFETY: the guard removes the temp name however the write ends; once the link
+        // is made the key holds the data under its own name, and the temp name goes with the guard.
+        let tmp = self.write_tmp(&path, data, TmpPlace::Staging).await?;
+        let linked = match fs::hard_link(tmp.path(), &path).await {
+            Err(e) if e.raw_os_error() == Some(EXDEV) => {
+                drop(tmp);
+                let beside = self.write_tmp(&path, data, TmpPlace::BesideKey).await?;
+                let linked = fs::hard_link(beside.path(), &path).await;
+                drop(beside);
+                linked
+            }
+            other => {
+                drop(tmp);
+                other
+            }
+        };
+        match linked {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Ok(Created::Existing)
+            }
+            Err(e) => return Err(write_failure(&self.base_path, &path, e).await),
+        }
+        self.record_pin(key, sha256).await?;
+        self.sync_key(key).await?;
+        Ok(Created::New)
+    }
+
+    async fn sync_key(&self, key: &str) -> Result<()> {
+        let (root, path) = (self.base_path.clone(), self.key_to_path(key));
+        tokio::task::spawn_blocking(move || sync_up_to_root(&root, &path, &mut |p| sync_path(p)))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+            .map_err(|e| {
+                if is_missing(&e) {
+                    StorageError::NotFound
+                } else {
+                    StorageError::Io(e)
+                }
+            })
+    }
+
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
         // `open_version` returns the pin with the file (#1153). A pin looked up after the read
         // can belong to the previous body, because a write renames the new body into place
@@ -1337,6 +1485,145 @@ impl StorageBackend for LocalStorage {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    /// The store root on a fresh path (#1210): every directory made is created, and the directory
+    /// above each new one is fsync'd, outermost first, up to the first that was there already. A
+    /// root that is there already syncs nothing.
+    #[test]
+    fn a_fresh_store_root_is_durable_up_to_the_first_directory_that_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a/b/store");
+        let mut synced = Vec::new();
+        super::create_dir_all_durable(&root, &mut |p| {
+            synced.push(p.to_path_buf());
+            super::sync_path(p)
+        })
+        .unwrap();
+        assert!(root.is_dir());
+        assert_eq!(
+            synced,
+            [
+                dir.path().to_path_buf(),
+                dir.path().join("a"),
+                dir.path().join("a/b")
+            ]
+        );
+        let mut again = Vec::new();
+        super::create_dir_all_durable(&root, &mut |p| {
+            again.push(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(again.is_empty(), "{again:?}");
+        super::create_store_dir(&dir.path().join("c/store")).unwrap();
+        assert!(dir.path().join("c/store").is_dir());
+    }
+
+    /// A store root whose entry cannot be made durable is an error: the directory above it — above
+    /// the root — fails its fsync, and the root is not taken for one.
+    #[test]
+    fn a_store_root_whose_entry_cannot_be_synced_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a/store");
+        for failing in [dir.path().to_path_buf(), dir.path().join("a")] {
+            let _ = std::fs::remove_dir_all(dir.path().join("a"));
+            let err = super::create_dir_all_durable(&root, &mut |p| {
+                if p == failing {
+                    Err(std::io::Error::other("fsync failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "fsync failed", "{}", failing.display());
+        }
+    }
+
+    /// A key is made durable with every directory on its way, up to and including the store root;
+    /// any of them failing its fsync fails it, and a path outside the root is refused.
+    #[test]
+    fn a_key_is_synced_with_every_directory_up_to_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("s");
+        std::fs::create_dir_all(root.join("nuget/x")).unwrap();
+        std::fs::write(root.join("nuget/x/f"), b"1").unwrap();
+        let file = root.join("nuget/x/f");
+        let mut synced = Vec::new();
+        super::sync_up_to_root(&root, &file, &mut |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            synced,
+            [
+                file.clone(),
+                root.join("nuget/x"),
+                root.join("nuget"),
+                root.clone()
+            ]
+        );
+        for failing in &synced {
+            let failed = super::sync_up_to_root(&root, &file, &mut |p| {
+                if p == failing {
+                    Err(std::io::Error::other("fsync failed"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(failed.is_err(), "{}", failing.display());
+        }
+        assert!(super::sync_up_to_root(&root, &dir.path().join("f"), &mut |_| Ok(())).is_err());
+        assert!(super::sync_up_to_root(&root, &root, &mut |_| Ok(())).is_err());
+    }
+
+    /// Writers at once creating one key (#1210): exactly one of them does, the key holds its
+    /// bytes, and the others are told the key is there.
+    #[tokio::test]
+    async fn writers_at_once_creating_one_key_one_of_them_does() {
+        use crate::storage::{Created, StorageBackend};
+        use sha2::Digest as _;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = super::LocalStorage::new(dir.path().join("s").to_str().unwrap());
+        for round in 0..8 {
+            let key = format!("nuget/hosted/x/{round}/version.json");
+            let bodies: Vec<Vec<u8>> = (0..8).map(|n| format!("writer {n}").into_bytes()).collect();
+            let shas: Vec<String> = bodies
+                .iter()
+                .map(|b| hex::encode(sha2::Sha256::digest(b)))
+                .collect();
+            let outcomes = futures::future::join_all(
+                bodies
+                    .iter()
+                    .zip(&shas)
+                    .map(|(b, sha)| storage.put_if_absent(&key, b, sha)),
+            )
+            .await;
+            let created: Vec<usize> = outcomes
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| matches!(o, Ok(Created::New)))
+                .map(|(n, _)| n)
+                .collect();
+            assert_eq!(created.len(), 1, "{outcomes:?}");
+            assert!(outcomes
+                .iter()
+                .all(|o| matches!(o, Ok(Created::New) | Ok(Created::Existing))));
+            assert_eq!(
+                &storage.get(&key).await.unwrap().0[..],
+                &bodies[created[0]][..]
+            );
+            let again = storage
+                .put_if_absent(&key, b"later", &shas[0])
+                .await
+                .unwrap();
+            assert_eq!(again, Created::Existing);
+            assert_eq!(
+                &storage.get(&key).await.unwrap().0[..],
+                &bodies[created[0]][..]
+            );
+        }
+    }
+
     #[test]
     fn a_listing_starts_at_the_directory_its_prefix_names() {
         let base = std::path::Path::new("/s");

@@ -3571,9 +3571,11 @@ async fn run_server(
 
     // The local store directory exists from the start on: a listing takes a missing one for a
     // fault, not for an empty store. One that cannot be made, or is not a directory once
-    // made (a file, a dangling link), stops the server here with its path.
+    // made (a file, a dangling link), stops the server here with its path. A directory made
+    // here is made durably — its name and the names of those made above it are fsync'd — so
+    // nothing acknowledged under it is lost with the store's own name in a power loss.
     if config.storage.mode == StorageMode::Local {
-        if let Err(e) = std::fs::create_dir_all(&config.storage.path) {
+        if let Err(e) = storage::create_store_dir(std::path::Path::new(&config.storage.path)) {
             error!(path = %config.storage.path, error = %e, "the storage directory cannot be created; not starting");
             return Err(Exit(1));
         }

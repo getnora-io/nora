@@ -1330,7 +1330,36 @@ async fn flatcontainer_download(
         hosted::Version::Foreign => return StatusCode::NOT_FOUND.into_response(),
         hosted::Version::Proxied => false,
     };
-    if hosted {
+    // The digest the record of a version stored under its digest names: such a version is served
+    // only as bytes that hash to it, its .nuspec read from them (#1210).
+    let mut recorded_sha256: Option<String> = None;
+    if hosted && versions.in_digest_keys(&ver.to_lowercase()) {
+        let (ver_lower, name) = (ver.to_lowercase(), filename.to_lowercase());
+        if name != format!("{id_lower}.{ver_lower}.nupkg") && name != format!("{id_lower}.nuspec") {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let record_key = hosted_version_key(&id_lower, &ver_lower);
+        let record: VersionRecord = match state.storage.get(&record_key).await {
+            Ok(data) => match serde_json::from_slice(&data) {
+                Ok(record) => record,
+                Err(e) => {
+                    tracing::error!(key = %record_key, error = %e, "nuget: hosted record not readable");
+                    return crate::registry::storage_unavailable("nuget", &record_key);
+                }
+            },
+            // Deleted since the listing: the version is no longer hosted.
+            Err(crate::storage::StorageError::NotFound) => {
+                return StatusCode::NOT_FOUND.into_response()
+            }
+            Err(e) => return crate::registry::local_copy_unreadable("nuget", &record_key, &e),
+        };
+        if record.sha256.len() != 64 || !record.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            tracing::error!(key = %record_key, "nuget: hosted record names no SHA-256");
+            return crate::registry::storage_unavailable("nuget", &record_key);
+        }
+        storage_key = hosted_digest_key(&id_lower, &ver_lower, &record.sha256.to_ascii_lowercase());
+        recorded_sha256 = Some(record.sha256.to_ascii_lowercase());
+    } else if hosted {
         // Its own two files, from where they are stored, and nothing else (#1210).
         match hosted_file_key(&versions, &id_lower, &ver.to_lowercase(), filename) {
             Some(key) => storage_key = key,
@@ -1379,15 +1408,25 @@ async fn flatcontainer_download(
     };
 
     // Immutable cache. get_verified discharges the integrity witness at serve
-    // (compile-time guarantee — see crate::verified).
-    let (cached, read_failure) =
-        crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
-    if let Some(outcome) = cached {
-        use nora_registry::verified::{verified_body, GateOutcome};
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
+    // (compile-time guarantee — see crate::verified). A version stored under its digest is
+    // checked against the digest its record names instead, whatever pin this process holds.
+    let (cached, read_failure) = match &recorded_sha256 {
+        Some(sha256) => match recorded_bytes(&state, &storage_key, sha256, filename).await {
+            Ok(data) => (Some(data), None),
+            Err(response) => return response,
+        },
+        None => {
+            use nora_registry::verified::{verified_body, GateOutcome};
+            let (cached, failure) =
+                crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
+            let data = cached.map(|outcome| match outcome {
+                GateOutcome::Verified(blob) => verified_body(blob),
+                GateOutcome::Unpinned(blob) => blob.into_inner(),
+            });
+            (data, failure)
+        }
+    };
+    if let Some(data) = cached {
         if ends_with_ci(filename, ".nupkg") {
             if let Some(response) = crate::curation::verify_integrity(
                 &state.curation().curation_engine,
@@ -1457,19 +1496,26 @@ async fn flatcontainer_download(
         // hash the client verifies itself (docker did the same in #657). An
         // absent/malformed range falls through to the full 200.
         if ends_with_ci(filename, ".nupkg") {
-            if let Some(response) = crate::registry::range::range_response(
-                &state.storage,
-                &[&storage_key],
-                &headers,
-                data.len() as u64,
-                content_type,
-                &[(
-                    header::CACHE_CONTROL,
-                    "public, max-age=31536000, immutable".to_string(),
-                )],
-            )
-            .await
-            {
+            let extra = [(
+                header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            )];
+            // A version checked against its record: the range is cut from the bytes just checked,
+            // not read again from the store (#1210).
+            let ranged = if recorded_sha256.is_some() {
+                crate::registry::range::range_of_bytes(&headers, &data, content_type, &extra)
+            } else {
+                crate::registry::range::range_response(
+                    &state.storage,
+                    &[&storage_key],
+                    &headers,
+                    data.len() as u64,
+                    content_type,
+                    &extra,
+                )
+                .await
+            };
+            if let Some(response) = ranged {
                 return response;
             }
         }
@@ -3055,14 +3101,58 @@ fn rewrite_registration_urls(json_text: &str, upstream_url: &str, base_url: &str
     nora_registry::upstream_rewrite::rewrite_registration_urls(json_text, upstream_url, base_url)
 }
 
+/// The bytes a client gets for the file `filename` of a version stored under its digest: its .nupkg
+/// at `key` read whole and checked to hash to `sha256`, the digest its record names, or the .nuspec
+/// read from that checked package. A copy that does not hash to it sends nothing (500), and a store
+/// that cannot be read is unavailable (#1210).
+async fn recorded_bytes(
+    state: &AppState,
+    key: &str,
+    sha256: &str,
+    filename: &str,
+) -> Result<axum::body::Bytes, Response> {
+    let stored = match state.storage.get(key).await {
+        Ok(stored) => stored,
+        // The version is recorded and its package is gone: not found, as before, and not asked of
+        // an upstream.
+        Err(crate::storage::StorageError::NotFound) => {
+            tracing::error!(key = %key, "nuget: a recorded hosted package is missing from the store");
+            return Err(StatusCode::NOT_FOUND.into_response());
+        }
+        Err(e) => return Err(crate::registry::local_copy_unreadable("nuget", key, &e)),
+    };
+    if hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&stored)) != sha256 {
+        tracing::error!(key = %key, "nuget: a hosted package does not hash to the digest its record names; not served");
+        return Err(crate::registry::local_copy_unreadable(
+            "nuget",
+            key,
+            &crate::storage::StorageError::IntegrityViolation,
+        ));
+    }
+    if !ends_with_ci(filename, ".nuspec") {
+        return Ok(stored);
+    }
+    root_nuspec(std::io::Cursor::new(stored.as_ref()))
+        .map(axum::body::Bytes::from)
+        .map_err(|e| {
+            tracing::error!(key = %key, error = %e, "nuget: the .nuspec of a hosted package cannot be read");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+}
+
 // ── Hosted packages ─────────────────────────────────────────────────────
 //
 // NORA takes no push, but `nora import` brings packages in from the operator's own registry. An
-// imported version is stored under the flat-container keys a client reads — the .nupkg and its
-// .nuspec — and a record of it under `nuget/hosted/<id>/<version>.json`. Before it stores anything
-// of a package the import writes the marker `nuget/hosted/<id>/imported`. A package with the
-// marker or a record is NORA's own: its version list and registration are built from the
-// records, a version without one is not served, and no upstream is asked for the id.
+// imported version is stored under its package's own prefix: the .nupkg under a key named by its
+// SHA-256, `nuget/hosted/<id>/<version>/<sha256>/<id>.<version>.nupkg`, and one record,
+// `nuget/hosted/<id>/<version>/version.json`, that names the digest. The record is created only
+// where none is (`commit_imported_package`): the first writer of a version decides its bytes for
+// good. Before it stores anything of a package the import writes the marker
+// `nuget/hosted/<id>/imported`. A package with the marker or a record is NORA's own: its version
+// list and registration are built from the records, a version without one is not served, and no
+// upstream is asked for the id. Versions imported by earlier releases keep their records —
+// `<version>/record.json` beside the files, or `<version>.json` with the files under the
+// flat-container keys — and are served from there.
 
 /// The flat-container key of the .nupkg of `id` at `version`, as a client asks for it: the id and
 /// the normalized version, both in lowercase. `None` when either is not NuGet's. `nora import`
@@ -3081,8 +3171,20 @@ fn package_key_parts(key: &str) -> Option<(&str, &str)> {
     (file == format!("{id}.{version}.nupkg")).then_some((id, version))
 }
 
-fn nuspec_key(id_lower: &str, version: &str) -> String {
-    format!("{}{version}/{id_lower}.nuspec", hosted_prefix(id_lower))
+/// The record of a version stored under its digest: the one file whose creation makes the version
+/// NORA's, and which names the bytes it is (#1210). Neither `<version>.json` nor `record.json`, so
+/// a NORA of 1.4.12 or older does not take it for a version: after a rollback the version is not
+/// served, rather than served from keys that release reads.
+fn hosted_version_key(id_lower: &str, version: &str) -> String {
+    format!("{}{version}/version.json", hosted_prefix(id_lower))
+}
+
+/// The key of the .nupkg of a version whose bytes hash to `sha256`.
+fn hosted_digest_key(id_lower: &str, version: &str, sha256: &str) -> String {
+    format!(
+        "{}{version}/{sha256}/{id_lower}.{version}.nupkg",
+        hosted_prefix(id_lower)
+    )
 }
 
 fn hosted_prefix(id_lower: &str) -> String {
@@ -3099,7 +3201,9 @@ fn hosted_record_key(id_lower: &str, version: &str) -> String {
 /// Where the record of hosted version `version` is: beside its files, or, imported before,
 /// `<version>.json`.
 fn record_key_of(versions: &hosted::Versions, id_lower: &str, version: &str) -> String {
-    if versions.in_own_keys(version) {
+    if versions.in_digest_keys(version) {
+        hosted_version_key(id_lower, version)
+    } else if versions.in_own_keys(version) {
         hosted_record_key(id_lower, version)
     } else {
         format!("{}{version}.json", hosted_prefix(id_lower))
@@ -3116,7 +3220,9 @@ fn hosted_file_key(
     filename: &str,
 ) -> Option<String> {
     let filename = filename.to_lowercase();
-    if filename != format!("{id_lower}.{version}.nupkg") && filename != format!("{id_lower}.nuspec")
+    if versions.in_digest_keys(version)
+        || filename != format!("{id_lower}.{version}.nupkg")
+            && filename != format!("{id_lower}.nuspec")
     {
         return None;
     }
@@ -3162,6 +3268,9 @@ mod hosted {
         /// package's own prefix, where the proxy never writes (#1210). The others were imported
         /// before, under the flat-container keys, with a `<version>.json` record.
         own_keys: Vec<String>,
+        /// The versions whose record is `<version>/version.json`: their .nupkg is under a key
+        /// named by the digest the record holds (#1210).
+        digest_keys: Vec<String>,
     }
 
     impl Versions {
@@ -3172,6 +3281,7 @@ mod hosted {
                 reserved: false,
                 listed: Vec::new(),
                 own_keys: Vec::new(),
+                digest_keys: Vec::new(),
             }
         }
         /// The package as `nuget.hosted_ids` has it: a reserved id is hosted before anything of
@@ -3194,12 +3304,19 @@ mod hosted {
                 .filter(|v| version(v))
                 .map(str::to_string)
                 .collect();
+            let digest_keys: Vec<String> = names
+                .iter()
+                .filter_map(|name| name.strip_suffix("/version.json"))
+                .filter(|v| version(v))
+                .map(str::to_string)
+                .collect();
             let mut listed: Vec<String> = names
                 .iter()
                 .filter_map(|name| name.strip_suffix(".json"))
                 .filter(|v| version(v))
                 .map(str::to_string)
                 .chain(own_keys.iter().cloned())
+                .chain(digest_keys.iter().cloned())
                 .collect();
             listed.sort_by(|a, b| super::nuget_version_order(a, b).unwrap_or_else(|| a.cmp(b)));
             listed.dedup();
@@ -3208,6 +3325,7 @@ mod hosted {
                 reserved: false,
                 listed,
                 own_keys,
+                digest_keys,
             }
         }
 
@@ -3219,6 +3337,12 @@ mod hosted {
         /// Whether version `version` of the package is stored under the package's own prefix.
         pub(super) fn in_own_keys(&self, version: &str) -> bool {
             self.own_keys.iter().any(|v| v == version)
+        }
+
+        /// Whether version `version` of the package is stored under its digest, by a
+        /// `version.json` record.
+        pub(super) fn in_digest_keys(&self, version: &str) -> bool {
+            self.digest_keys.iter().any(|v| v == version)
         }
 
         /// The versions a hosted package serves: those it has records of, and no other.
@@ -3291,7 +3415,7 @@ pub(crate) async fn hosted_index(
 
 /// What NORA records of a hosted version: the .nuspec's id and version (normalized, in the case
 /// the package gives it) and what a registration leaf shows of it.
-#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Clone)]
 struct HostedRecord {
     id: String,
     version: String,
@@ -3303,7 +3427,7 @@ struct HostedRecord {
     dependency_groups: Vec<DependencyGroup>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Clone)]
 struct DependencyGroup {
     #[serde(
         rename = "targetFramework",
@@ -3315,22 +3439,28 @@ struct DependencyGroup {
     dependencies: Vec<Dependency>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Clone)]
 struct Dependency {
     id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     range: String,
 }
 
-/// What `nora import` stores beside an imported .nupkg: its .nuspec and its record, each with
-/// its key. The record is written last — it is what makes the version served.
+/// The record of a version stored under its digest, `<version>/version.json`: the SHA-256 of the
+/// version's .nupkg and what a registration leaf shows of it.
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+struct VersionRecord {
+    sha256: String,
+    #[serde(flatten)]
+    record: HostedRecord,
+}
+
+/// An imported .nupkg read before anything of it is stored: the id and version its .nuspec names,
+/// as NuGet reads them, and the record a registration leaf is built from.
 pub(crate) struct ImportedPackage {
-    /// The marker that makes the package hosted, written before anything of it is stored.
-    pub marker_key: String,
-    pub nuspec_key: String,
-    pub nuspec: Vec<u8>,
-    pub record_key: String,
-    pub record: Vec<u8>,
+    id_lower: String,
+    version: String,
+    record: HostedRecord,
 }
 
 /// Why a .nupkg is not imported.
@@ -3356,8 +3486,6 @@ pub(crate) enum ImportedPackageError {
     Mismatch { found: String, expected: String },
     #[error("reading the package: {0}")]
     Io(#[from] std::io::Error),
-    #[error("writing the record: {0}")]
-    Record(#[from] serde_json::Error),
 }
 
 /// The .nuspec and the record of the .nupkg read from `nupkg`, to be stored under `package_key`.
@@ -3381,12 +3509,232 @@ pub(crate) fn imported_package(
         return Err(ImportedPackageError::Mismatch { found, expected });
     }
     Ok(ImportedPackage {
-        marker_key: hosted_marker_key(id_lower),
-        nuspec_key: nuspec_key(id_lower, version),
-        nuspec,
-        record_key: hosted_record_key(id_lower, version),
-        record: serde_json::to_vec(&record)?,
+        id_lower: id_lower.to_string(),
+        version: version.to_string(),
+        record,
     })
+}
+
+/// What [`commit_imported_package`] did with a version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Committed {
+    /// The version is recorded now, as these bytes.
+    Recorded,
+    /// The version was recorded before as the very same bytes, which are stored whole and durable.
+    AlreadyRecorded,
+}
+
+/// Why a version was not committed. Nothing a client can see changed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CommitError {
+    #[error("version {version} is recorded as other bytes (sha256 {recorded}); a version's bytes are not replaced")]
+    OtherBytes { version: String, recorded: String },
+    #[error("version {version} is recorded, but the stored package no longer hashes to its record: restore it from a backup")]
+    StoredDamaged { version: String },
+    #[error("the store failed: {0}")]
+    Storage(String),
+}
+
+impl From<crate::storage::StorageError> for CommitError {
+    fn from(e: crate::storage::StorageError) -> Self {
+        CommitError::Storage(e.operator_detail())
+    }
+}
+
+/// Commit the .nupkg staged at `staged`, whose SHA-256 is `sha256`, as version `package` of a hosted
+/// package — the one writer of a hosted version (#1210). The marker first, so the id is hosted
+/// before any file of it is stored; then the .nupkg under its digest; then `version.json`, created
+/// only where no record is. The first writer of a version decides its bytes: a later commit of
+/// other bytes changes nothing and fails, and one of the same bytes succeeds only once the stored
+/// copy is read back whole as those bytes and made durable — so success never vouches for a
+/// copy that is damaged or that another process has not made durable yet. A version an earlier
+/// release recorded is compared the same way, and nothing is written for it.
+pub(crate) async fn commit_imported_package(
+    storage: &crate::storage::Storage,
+    package: &ImportedPackage,
+    staged: &std::path::Path,
+    sha256: &str,
+) -> Result<Committed, CommitError> {
+    let (id, version) = (package.id_lower.as_str(), package.version.as_str());
+    let sha256 = sha256.to_ascii_lowercase();
+    storage.put_if_absent(&hosted_marker_key(id), b"").await?;
+
+    let prefix = hosted_prefix(id);
+    let names = storage.list(&prefix).await?;
+    let versions =
+        hosted::Versions::from_listing(names.iter().filter_map(|k| k.strip_prefix(&prefix)));
+    if versions.in_digest_keys(version) {
+        return same_as_recorded(storage, id, version, &sha256).await;
+    }
+    if matches!(versions.version(version), hosted::Version::Own) {
+        // Recorded by an earlier release, beside its files or under the flat-container keys.
+        let key = if versions.in_own_keys(version) {
+            format!("{prefix}{version}/{id}.{version}.nupkg")
+        } else {
+            format!("nuget/flatcontainer/{id}/{version}/{id}.{version}.nupkg")
+        };
+        let stored = storage.get(&key).await.map_err(|e| match e {
+            crate::storage::StorageError::IntegrityViolation => CommitError::StoredDamaged {
+                version: version.to_string(),
+            },
+            other => other.into(),
+        })?;
+        let recorded = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&stored));
+        if recorded != sha256 {
+            return Err(CommitError::OtherBytes {
+                version: version.to_string(),
+                recorded,
+            });
+        }
+        storage.sync_key(&key).await?;
+        storage
+            .sync_key(&record_key_of(&versions, id, version))
+            .await?;
+        return Ok(Committed::AlreadyRecorded);
+    }
+
+    let file = hosted_digest_key(id, version, &sha256);
+    storage.put_from_path(&file, staged, Some(&sha256)).await?;
+    storage.sync_key(&file).await?;
+    let record = serde_json::to_vec(&VersionRecord {
+        sha256: sha256.clone(),
+        record: package.record.clone(),
+    })
+    .map_err(|e| CommitError::Storage(format!("writing the record: {e}")))?;
+    match storage
+        .put_if_absent(&hosted_version_key(id, version), &record)
+        .await?
+    {
+        crate::storage::Created::New => Ok(Committed::Recorded),
+        // Another writer recorded the version first: its bytes are the version's.
+        crate::storage::Created::Existing => same_as_recorded(storage, id, version, &sha256).await,
+    }
+}
+
+/// Whether `sha256` is the version recorded under `version.json`, and its .nupkg is stored whole as
+/// those bytes and durable: `AlreadyRecorded`, or why not.
+async fn same_as_recorded(
+    storage: &crate::storage::Storage,
+    id: &str,
+    version: &str,
+    sha256: &str,
+) -> Result<Committed, CommitError> {
+    let record_key = hosted_version_key(id, version);
+    let record: VersionRecord = serde_json::from_slice(&storage.get(&record_key).await?)
+        .map_err(|e| CommitError::Storage(format!("{record_key}: {e}")))?;
+    if record.sha256 != sha256 {
+        return Err(CommitError::OtherBytes {
+            version: version.to_string(),
+            recorded: record.sha256,
+        });
+    }
+    let file = hosted_digest_key(id, version, sha256);
+    let damaged = || CommitError::StoredDamaged {
+        version: version.to_string(),
+    };
+    let stored = match storage.get(&file).await {
+        Ok(bytes) => bytes,
+        Err(crate::storage::StorageError::IntegrityViolation)
+        | Err(crate::storage::StorageError::NotFound) => return Err(damaged()),
+        Err(e) => return Err(e.into()),
+    };
+    if hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&stored)) != sha256 {
+        return Err(damaged());
+    }
+    storage.sync_key(&file).await?;
+    storage.sync_key(&record_key).await?;
+    Ok(Committed::AlreadyRecorded)
+}
+
+/// Whether NORA may write hosted NuGet packages into `storage`, and if not, why (#1210). Only a store
+/// whose conditional create is known to hold may: the record of a version is created only where
+/// none is, and a store that might replace it under a fault would let a later writer change the
+/// bytes of a version clients already have. The store is then probed — writers at once creating
+/// one key, exactly one of them must, and what is read back by the key and by a listing must be
+/// that one — and a failed probe forbids writing too. A probe never allows a store that is not
+/// known: it passes on a healthy store and says nothing of the same store under a fault.
+pub(crate) async fn hosted_writes(
+    storage: &crate::storage::Storage,
+) -> Result<(), HostedWritesRefused> {
+    if let crate::storage::ConditionalCreate::Unknown(why) = storage.conditional_create() {
+        return Err(HostedWritesRefused(why));
+    }
+    const ROUNDS: usize = 3;
+    const WRITERS: usize = 8;
+    for _ in 0..ROUNDS {
+        let key = format!("{PROBE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let bodies: Vec<Vec<u8>> = (0..WRITERS)
+            .map(|n| format!("{key} writer {n}").into_bytes())
+            .collect();
+        let outcomes =
+            futures::future::join_all(bodies.iter().map(|body| storage.put_if_absent(&key, body)))
+                .await;
+        let verdict = probe_verdict(storage, &key, &bodies, &outcomes).await;
+        let _ = storage.delete(&key).await;
+        verdict?;
+    }
+    Ok(())
+}
+
+/// Why [`hosted_writes`] refuses a store: the reason, for the operator's log.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct HostedWritesRefused(pub(crate) String);
+
+/// Where [`hosted_writes`] probes the store: under `nuget/`, outside every package's prefix.
+const PROBE_PREFIX: &str = "nuget/.conditional-create-probe/";
+
+/// Whether one round of the probe of [`hosted_writes`] found what a conditional create must do.
+async fn probe_verdict(
+    storage: &crate::storage::Storage,
+    key: &str,
+    bodies: &[Vec<u8>],
+    outcomes: &[crate::storage::Result<crate::storage::Created>],
+) -> Result<(), HostedWritesRefused> {
+    let mut created = Vec::new();
+    for (n, outcome) in outcomes.iter().enumerate() {
+        match outcome {
+            Ok(crate::storage::Created::New) => created.push(n),
+            Ok(crate::storage::Created::Existing) => {}
+            Err(e) => {
+                return Err(HostedWritesRefused(format!(
+                    "a conditional create failed: {}",
+                    e.operator_detail()
+                )))
+            }
+        }
+    }
+    let [winner] = created[..] else {
+        return Err(HostedWritesRefused(format!(
+            "{} of {} writers at once created one key; a conditional create lets exactly one",
+            created.len(),
+            bodies.len()
+        )));
+    };
+    match storage.get(key).await {
+        Ok(read) if read[..] == bodies[winner][..] => {}
+        Ok(_) => {
+            return Err(HostedWritesRefused(
+                "the key holds other bytes than the one writer that created it".into(),
+            ))
+        }
+        Err(e) => {
+            return Err(HostedWritesRefused(format!(
+                "the created key cannot be read: {}",
+                e.operator_detail()
+            )))
+        }
+    }
+    match storage.list(PROBE_PREFIX).await {
+        Ok(keys) if keys.iter().any(|k| k == key) => Ok(()),
+        Ok(_) => Err(HostedWritesRefused(
+            "a listing does not name the key just created".into(),
+        )),
+        Err(e) => Err(HostedWritesRefused(format!(
+            "the probe cannot be listed: {}",
+            e.operator_detail()
+        ))),
+    }
 }
 
 /// The largest .nuspec read from a package. NuGet itself refuses a manifest a fraction this size.
@@ -7800,6 +8148,20 @@ mod review_1233_second_pass {
 
     #[async_trait::async_trait]
     impl StorageBackend for HostedListingFails {
+        fn conditional_create(&self) -> crate::storage::ConditionalCreate {
+            self.inner.conditional_create()
+        }
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            data: &[u8],
+            _sha256: &str,
+        ) -> crate::storage::Result<crate::storage::Created> {
+            self.inner.put_if_absent(key, data).await
+        }
+        async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
+            self.inner.sync_key(key).await
+        }
         async fn put(&self, key: &str, data: &[u8], _sha256: &str) -> crate::storage::Result<()> {
             self.inner.put(key, data).await
         }
