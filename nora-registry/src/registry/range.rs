@@ -425,6 +425,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!body.windows(4).any(|w| w == b"0123"), "{body:?}");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
     async fn verified_range_of_pinned_file(
