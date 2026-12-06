@@ -16,7 +16,7 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Cargo | ✅ | ✅ | `crates.io` (sparse index) | hosted + proxy (sparse index) |
 | PyPI | ✅ | ✅ | `pypi.org/simple/` | hosted + proxy |
 | Go Modules | ✅ | — | `proxy.golang.org` | proxy only (modules immutable, push not in protocol) |
-| Raw files | ❌ | ✅ | — (no upstream) | hosted only; conditional `PUT`/`GET` (ETag, `If-Match`, `If-None-Match`) on every backend; upload verification via `Repr-Digest` (RFC 9530) |
+| Raw files | ⚠️ | ✅ | — (none by default) | hosted; pull-through per path prefix via `[raw.proxies]` / `NORA_RAW_PROXIES` (off by default); conditional `PUT`/`GET` (ETag, `If-Match`, `If-None-Match`) on every backend; upload verification via `Repr-Digest` (RFC 9530) |
 | RubyGems | ✅ | ❌ | `rubygems.org` | proxy only — `gem push` not implemented |
 | Terraform | ✅ | — | `registry.terraform.io` | proxy only; client configuration notes in COMPAT.md |
 | Ansible Galaxy | ✅ | ❌ | `galaxy.ansible.com` | proxy only — `ansible-galaxy collection publish` not implemented |
@@ -173,6 +173,78 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Create-only (`If-None-Match: *`) | Full | Returns 412 if resource exists |
 | Directory listing | — | Not implemented |
 | Immutability | Full | Default; re-upload returns 409 unless conditional headers used |
+| Pull-through proxy | Full | Per path prefix via `[raw.proxies]` / `NORA_RAW_PROXIES`; off by default |
+
+Pull-through: `[raw.proxies]` maps a path prefix to an upstream URL, in the form of
+`[rpm.proxies]` (a URL, or a table with `url` and `auth`; `NORA_RAW_PROXIES=name=url|user:pass,…`).
+
+```toml
+[raw.proxies]
+hashicorp = "https://releases.hashicorp.com"
+github = "https://github.com"
+```
+
+`GET /raw/hashicorp/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip` is fetched on a miss from
+`https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`. The first
+request gets the file as it comes from the upstream, while NORA writes it and then stores it with
+its sha-256 pin; that response has no `ETag`, because the hash is known only at the end. Each
+later request asks the upstream whether the file changed, with the upstream's `ETag`
+(`If-None-Match`) or, without one, its `Last-Modified` (`If-Modified-Since`). On `304` it gets the
+stored file (ETag, `If-None-Match`, `Range`, streamed pin check); on `200` the new file is streamed
+as on a first request and replaces the stored copy and its pin. A path below the base URL's own
+path keeps that path; no query string is sent.
+
+- A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
+  with `.`, and not `-`. Any other key stops the start.
+- A stored file is checked once on each read, with no retry. An upstream `404` or `410` removes
+  a downloaded copy and answers 404; a file uploaded before the prefix became a proxy answers 404
+  and is kept, for `GET` and `HEAD`. Each other failure (unreachable, timeout, 5xx, 401, 403, any
+  other 4xx, 429, an open circuit breaker) serves the stored copy with `x-nora-stale: true`. A
+  changed file that declares a length above `raw.max_file_size` is 413, and the stored copy stays.
+  An upstream that sends neither `ETag` nor `Last-Modified` gets a plain `GET`, so the file is
+  downloaded again on each read.
+- The upstream validators are kept under `.nora-validators/`, outside `raw/`; a backup carries
+  them.
+- Redirects are followed (GitHub release assets redirect to another host); the client gets the
+  file, never the `Location`.
+- A `Range` request for a file not stored waits for the whole download, then gets its range of the
+  stored file. For a stored file that changed, a download that breaks off gives the range of the
+  stored copy with `x-nora-stale: true`.
+- A client that goes away does not stop the download: the file is stored, and the next request
+  gets the stored file.
+- `raw.max_file_size` applies: an upstream file that declares a larger length is answered 413. A
+  body with no declared length is stopped when it passes the limit, and its response fails. In
+  both cases nothing is stored.
+- `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds the whole download,
+  body included, so a large file needs a larger value. A download that fails mid-body fails its
+  response, stores nothing, and the next request downloads again.
+- `raw.revalidate_timeout` (seconds, default 5, `NORA_RAW_REVALIDATE_TIMEOUT`, never longer than
+  `raw.proxy_timeout`) bounds the time a check of a stored file (`GET` or `HEAD`) waits for the
+  upstream headers; when they have not come by then, the check failed and the stored copy is served.
+  The body of a changed file keeps `raw.proxy_timeout`. `0` is refused at startup.
+- For a file not stored, an upstream 4xx is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
+  open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
+- `PUT` under a prefix answers 409. `DELETE` removes the stored copy and its validators, so the
+  next `GET` fetches the file again; `DELETE` of a file not stored is 404.
+- `HEAD` of a file not stored sends `HEAD` to the upstream and answers with its `Content-Length`,
+  with no `ETag`; nothing is stored and no download starts. A declared length above
+  `raw.max_file_size` is 413. `HEAD` of a stored file sends `HEAD` to the upstream on the same
+  validators: `304` answers from the stored file, a failure from the stored file with
+  `x-nora-stale: true`; `200` answers with the upstream's `Content-Length` and no `ETag`, and
+  stores nothing; `404` or `410` removes the stored copy and answers 404.
+- The curation blocklist applies before the upstream is asked. A path in an internal namespace is
+  served from storage only and never asked of the upstream.
+- No digest quarantine: `curation.quarantine` does not hold raw files.
+- A global `curation.min_release_age` is refused at startup while `[raw.proxies]` is set, even with
+  a quarantine: an upstream file has no publish date NORA reads.
+- Parallel requests for one file share one upstream request (the check of a stored file, or the
+  download) while `server.proxy_coalesce` is on (the default): a request that comes during the
+  download gets the same bytes as they come, and the requests that wait on a check get its
+  answer. A request whose download was refused before its body (an upstream error, a declared length
+  above the limit) answers with its own refusal, and the requests that waited on it open one new
+  download. A request that joined a download that failed opens a new one. With
+  `server.proxy_coalesce = false` each request asks the upstream on its own, downloads and streams
+  its own copy, and the last copy stored is kept.
 
 ## RubyGems
 

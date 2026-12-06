@@ -770,7 +770,7 @@ impl Config {
                 self.pypi.enabled && (self.pypi.proxy.is_some() || !self.pypi.proxies.is_empty())
             }
             RegistryType::Go => self.go.enabled && self.go.proxy.is_some(),
-            RegistryType::Raw => false, // raw file storage has no upstream
+            RegistryType::Raw => self.raw.enabled && !self.raw.proxies.is_empty(),
             RegistryType::Gems => self.gems.enabled && self.gems.proxy.is_some(),
             RegistryType::Terraform => self.terraform.enabled && self.terraform.proxy.is_some(),
             RegistryType::Ansible => self.ansible.enabled && self.ansible.proxy.is_some(),
@@ -820,8 +820,8 @@ impl Config {
             RegistryType::Conan => self.curation.conan.quarantine.as_ref(),
             RegistryType::Rpm => self.curation.rpm.quarantine.as_ref(),
             RegistryType::Deb => self.curation.deb.quarantine.as_ref(),
-            // Raw is hosted-only: no curation override, no quarantine gate in
-            // its handlers (quarantine gates proxy downloads).
+            // Raw has no curation override and no quarantine gate in its
+            // handlers.
             RegistryType::Raw => return QuarantineMode::Off,
             RegistryType::Cpan => self.curation.cpan.quarantine.as_ref(),
             RegistryType::Composer => self.curation.composer.quarantine.as_ref(),
@@ -1022,7 +1022,12 @@ impl Config {
                 .map(|u| u.url().to_string())
                 .collect(),
             RegistryType::Go => self.go.proxy.clone().into_iter().collect(),
-            RegistryType::Raw => vec![],
+            RegistryType::Raw => self
+                .raw
+                .proxies
+                .values()
+                .map(|p| p.url().to_string())
+                .collect(),
             RegistryType::Gems => self.gems.proxy.clone().into_iter().collect(),
             RegistryType::Terraform => self.terraform.proxy.clone().into_iter().collect(),
             RegistryType::Ansible => self.ansible.proxy.clone().into_iter().collect(),
@@ -1153,8 +1158,12 @@ impl Config {
             }
         }
 
-        // RPM/DEB per-repo proxies: BTreeMap<repo, RepoProxyEntry>
-        for (name, proxies) in [("rpm", &self.rpm.proxies), ("deb", &self.deb.proxies)] {
+        // RPM/DEB per-repo and raw per-prefix proxies: BTreeMap<name, RepoProxyEntry>
+        for (name, proxies) in [
+            ("rpm", &self.rpm.proxies),
+            ("deb", &self.deb.proxies),
+            ("raw", &self.raw.proxies),
+        ] {
             for entry in proxies.values() {
                 if let Some(host) = extract_host(entry.url()) {
                     result.push((name.to_string(), host));
@@ -1244,6 +1253,12 @@ impl Config {
         if self.terraform.revalidate_timeout == 0 {
             errors.push(
                 "terraform.revalidate_timeout must not be 0: a stored copy would never be refreshed"
+                    .to_string(),
+            );
+        }
+        if self.raw.revalidate_timeout == 0 {
+            errors.push(
+                "raw.revalidate_timeout must not be 0: a stored copy would never be refreshed"
                     .to_string(),
             );
         }
@@ -1592,6 +1607,12 @@ impl Config {
                 "curation.min_release_age cannot hold the Hugging Face proxy: a Hub commit has no publish date NORA reads, and hf has no quarantine path. Unset curation.min_release_age, or disable [hf]. (#579)".to_string(),
             );
         }
+        // Raw: an upstream file has no publish date NORA reads, and raw has no quarantine path.
+        if self.curation.min_release_age.is_some() && self.is_enabled_proxy(RegistryType::Raw) {
+            errors.push(
+                "curation.min_release_age cannot hold the raw proxy: an upstream file has no publish date NORA reads, and raw has no quarantine path. Unset curation.min_release_age, or remove [raw.proxies]. (#1065)".to_string(),
+            );
+        }
         // Hugging Face has no curation section of its own, so NORA_CURATION_HF_* is read by
         // nothing: refused rather than ignored, as [curation.hf] is at load.
         for var in hf_curation_env_vars() {
@@ -1674,6 +1695,9 @@ impl Config {
             warnings.extend(w);
             errors.extend(e);
         }
+
+        // 9d. raw proxies: each key is the one path segment a request is routed by
+        errors.extend(self.raw.proxies_problems());
 
         // 10. [registries].enable validation
         if let Some(ref section) = self.registries {
@@ -2634,6 +2658,78 @@ proxies = [
     }
 
     #[test]
+    fn raw_proxies_and_their_timeout_come_from_the_environment() {
+        let _lock = env_lock();
+        let mut config = Config::default();
+        std::env::set_var(
+            "NORA_RAW_PROXIES",
+            "hashicorp=https://releases.hashicorp.com,github=https://github.com|user:pass",
+        );
+        std::env::set_var("NORA_RAW_PROXY_TIMEOUT", "600");
+        config.apply_env_overrides().unwrap();
+        std::env::remove_var("NORA_RAW_PROXIES");
+        std::env::remove_var("NORA_RAW_PROXY_TIMEOUT");
+        assert_eq!(
+            config.raw.proxies["hashicorp"].url(),
+            "https://releases.hashicorp.com"
+        );
+        assert!(config.raw.proxies["hashicorp"].auth().is_none());
+        assert_eq!(config.raw.proxies["github"].url(), "https://github.com");
+        assert_eq!(config.raw.proxies["github"].auth(), Some("user:pass"));
+        assert_eq!(config.raw.proxy_timeout, 600);
+        assert_eq!(Config::default().raw.proxy_timeout, 120);
+    }
+
+    #[test]
+    fn raw_revalidate_timeout_default_env_and_zero() {
+        let _lock = env_lock();
+        assert_eq!(Config::default().raw.revalidate_timeout, 5);
+        let mut config = Config::default();
+        std::env::set_var("NORA_RAW_REVALIDATE_TIMEOUT", "2");
+        let applied = config.apply_env_overrides();
+        std::env::remove_var("NORA_RAW_REVALIDATE_TIMEOUT");
+        applied.unwrap();
+        assert_eq!(config.raw.revalidate_timeout, 2);
+        let (_, errors) = config.validate();
+        assert!(errors.is_empty(), "{errors:?}");
+        config.raw.revalidate_timeout = 0;
+        let (_, errors) = config.validate();
+        assert!(
+            errors.iter().any(|e| e.contains("raw.revalidate_timeout")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_raw_proxy_key_that_is_not_one_path_segment_is_refused() {
+        let _lock = env_lock();
+        for bad in ["", "a/b", ".hidden", "-", "café"] {
+            let mut config = Config::default();
+            config.raw.proxies.insert(
+                bad.to_string(),
+                RepoProxyEntry::Simple("https://github.com".into()),
+            );
+            let (_, errors) = config.validate_with_config_path(None);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.starts_with("raw.proxies key") && e.contains(&format!("{bad:?}"))),
+                "{bad:?}: {errors:?}"
+            );
+        }
+        let mut config = Config::default();
+        config.raw.proxies.insert(
+            "hashicorp".into(),
+            RepoProxyEntry::Simple("https://releases.hashicorp.com".into()),
+        );
+        let (_, errors) = config.validate_with_config_path(None);
+        assert!(
+            !errors.iter().any(|e| e.starts_with("raw.proxies key")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn test_env_override_maven_proxies() {
         let _lock = env_lock();
         let mut config = Config::default();
@@ -3204,7 +3300,12 @@ proxies = [
         }
         assert_eq!(
             maps,
-            ["circuit_breaker.overrides", "deb.proxies", "rpm.proxies"],
+            [
+                "circuit_breaker.overrides",
+                "deb.proxies",
+                "raw.proxies",
+                "rpm.proxies"
+            ],
             "only name-keyed maps may refuse a typo key; a struct here hides its typos"
         );
         assert_eq!(
@@ -3320,6 +3421,8 @@ proxies = [
             fedora = { url = "https://r.example", auht = "u:p" }
             [deb.proxies]
             debian = { url = "https://d.example", atuh = "u:p" }
+            [raw.proxies]
+            github = { url = "https://g.example", ahtu = "u:p" }
         "#;
         assert_eq!(
             unknown_keys(content),
@@ -3327,6 +3430,7 @@ proxies = [
                 "deb.proxies.debian.atuh",
                 "maven.proxies.1.auht",
                 "pypi.proxies.0.auht",
+                "raw.proxies.github.ahtu",
                 "rpm.proxies.fedora.auht",
             ]
         );
@@ -3348,6 +3452,9 @@ proxies = [
             [deb.proxies]
             debian = "https://d1.example"
             local = { url = "https://d2.example" }
+            [raw.proxies]
+            hashicorp = "https://releases.hashicorp.com"
+            github = { url = "https://github.com", auth = "u:p" }
             "#,
         )
         .unwrap();
@@ -3390,6 +3497,13 @@ proxies = [
         assert_eq!(config.deb.proxies["debian"].url(), "https://d1.example");
         assert_eq!(config.deb.proxies["local"].url(), "https://d2.example");
         assert_eq!(config.deb.proxies["local"].auth(), None);
+        assert_eq!(
+            config.raw.proxies["hashicorp"].url(),
+            "https://releases.hashicorp.com"
+        );
+        assert_eq!(config.raw.proxies["hashicorp"].auth(), None);
+        assert_eq!(config.raw.proxies["github"].url(), "https://github.com");
+        assert_eq!(config.raw.proxies["github"].auth(), Some("u:p"));
 
         for refused in [
             "[maven]\nproxies = [1]\n",
@@ -3397,6 +3511,7 @@ proxies = [
             "[pypi]\nproxies = [true]\n",
             "[rpm.proxies]\nfedora = 1\n",
             "[deb.proxies]\ndebian = { auth = \"u:p\" }\n",
+            "[raw.proxies]\ngithub = 1\n",
         ] {
             assert!(
                 parse_config(refused).is_err(),
@@ -4730,9 +4845,9 @@ proxies = [
     }
 
     #[test]
-    fn test_is_enabled_proxy_counts_docker_and_excludes_raw() {
+    fn test_is_enabled_proxy_counts_docker_and_raw_only_with_an_upstream() {
         // #765: docker was dropped from the any_enabled_proxy chain. The exhaustive
-        // helper must count docker (enabled + has upstream) and never count raw.
+        // helper must count docker (enabled + has upstream), and raw only with a proxy.
         let mut config = Config::default();
         // Config::default() already carries the registry-1.docker.io upstream.
         assert!(
@@ -4746,7 +4861,20 @@ proxies = [
         );
         assert!(
             !config.is_enabled_proxy(RegistryType::Raw),
-            "raw has no upstream and is never a proxy"
+            "raw without proxies is hosted only"
+        );
+        config.raw.proxies.insert(
+            "hashicorp".into(),
+            RepoProxyEntry::Simple("https://releases.hashicorp.com".into()),
+        );
+        assert!(
+            config.is_enabled_proxy(RegistryType::Raw),
+            "raw with a proxy is a proxy"
+        );
+        config.raw.enabled = false;
+        assert!(
+            !config.is_enabled_proxy(RegistryType::Raw),
+            "disabled raw is no proxy"
         );
     }
 
@@ -5062,6 +5190,7 @@ proxies = [
             (RegistryType::Cpan, "[cpan]\nenabled = true\nproxy = \"https://www.cpan.org\"\n", none),
             (RegistryType::Composer, "[composer]\nenabled = true\nproxy = \"https://repo.packagist.org\"\n", |c| c.composer.proxies.clear()),
             (RegistryType::Composer, "[composer]\nenabled = true\nproxies = [\"https://repo.packagist.org\"]\n", |c| c.composer.proxy = None),
+            (RegistryType::Raw, "[raw]\nenabled = true\n[raw.proxies]\nhashicorp = \"https://releases.hashicorp.com\"\n", none),
         ]
     }
 
@@ -5088,7 +5217,7 @@ proxies = [
             RegistryType::Composer => {
                 (c.composer.enabled, c.composer.proxy, c.composer.proxies) = (true, None, vec![])
             }
-            RegistryType::Raw => c.raw.enabled = true,
+            RegistryType::Raw => (c.raw.enabled, c.raw.proxies) = (true, Default::default()),
             RegistryType::HuggingFace => (c.hf.enabled, c.hf.proxy) = (true, None),
         }
     }
@@ -5169,6 +5298,9 @@ proxies = [
         }
         let mut seen = std::collections::BTreeSet::new();
         for (rt, toml, fixup) in proxy_forms() {
+            if !registries_with_a_curation_section().contains(&rt) {
+                continue;
+            }
             let dated = !matches!(
                 rt,
                 RegistryType::Rpm | RegistryType::Deb | RegistryType::Cpan
@@ -5308,7 +5440,9 @@ proxies = [
         let _lock = env_lock();
         let mut seen = 0;
         for (rt, form, _) in proxy_forms() {
-            if !matches!(release_date_check(rt), ReleaseDateCheck::Dated) {
+            if !matches!(release_date_check(rt), ReleaseDateCheck::Dated)
+                || !registries_with_a_curation_section().contains(&rt)
+            {
                 continue;
             }
             // The upstream stays configured; only the way it is enabled changes.
@@ -5443,6 +5577,22 @@ proxies = [
         );
         // And only raw mounted: no proxy is served, nothing to refuse.
         assert!(load_toml("[curation]\nmin_release_age = \"3d\"\n", Some("raw")).is_ok());
+    }
+
+    #[test]
+    fn a_global_min_release_age_is_refused_with_a_raw_proxy_even_with_a_quarantine() {
+        let _lock = env_lock();
+        let curation = "[curation]\nmin_release_age = \"3d\"\nquarantine = \"enforce\"\n";
+        let proxied = format!("[raw.proxies]\ntools = \"http://127.0.0.1:9\"\n{curation}");
+        let errors = load_toml(&proxied, Some("raw")).expect_err("raw proxy with min_release_age");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cannot hold the raw proxy")),
+            "{errors:?}"
+        );
+        // Control: no [raw.proxies], the same curation starts.
+        assert!(load_toml(curation, Some("raw")).is_ok());
     }
 
     #[test]
