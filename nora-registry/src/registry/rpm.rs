@@ -2654,16 +2654,18 @@ mod package_proxy_tests {
 
     #[tokio::test]
     async fn a_package_with_no_temp_file_under_quarantine_is_refused_and_not_stored() {
-        let up = upstream(1).await;
-        let ctx = create_test_context_with_config(proxying(up.uri(), |cfg| {
-            cfg.curation.rpm.quarantine = Some(QuarantineMode::Enforce)
-        }));
-        block_temp_files(&ctx);
+        for mode in [QuarantineMode::Enforce, QuarantineMode::Observe] {
+            let up = upstream(1).await;
+            let ctx = create_test_context_with_config(proxying(up.uri(), |cfg| {
+                cfg.curation.rpm.quarantine = Some(mode.clone())
+            }));
+            block_temp_files(&ctx);
 
-        let resp = send(&ctx.app, Method::GET, URI, "").await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(ctx.state.storage.stat(KEY).await.is_none());
-        up.verify().await;
+            let resp = send(&ctx.app, Method::GET, URI, "").await;
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{mode:?}");
+            assert!(ctx.state.storage.stat(KEY).await.is_none(), "{mode:?}");
+            up.verify().await;
+        }
     }
 
     #[tokio::test]
