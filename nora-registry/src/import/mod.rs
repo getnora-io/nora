@@ -2991,6 +2991,8 @@ mod integration_tests {
         CorruptsWrites,
         /// A key of the conditional-create probe cannot be deleted.
         ProbeDeleteFails,
+        /// A read returns the stored bytes as they are, with a pin that is not their digest.
+        PinSubstituted,
     }
 
     /// A local store that says its conditional create holds, and gets `fault` wrong.
@@ -3121,6 +3123,10 @@ mod integration_tests {
                     pin,
                     Box::pin(std::io::Cursor::new(other)),
                 ));
+            }
+            if self.fault() == Fault::PinSubstituted {
+                let (size, _, reader) = self.inner.get_reader(k).await?;
+                return Ok((size, Some("0".repeat(64)), reader));
             }
             self.inner.get_reader(k).await
         }
@@ -3355,6 +3361,32 @@ mod integration_tests {
         }
     }
 
+    /// #1210: a version is recorded only once the store vouches for the package's digest as well as
+    /// its bytes: bytes stored right whose pin the store gives back as another digest — which a
+    /// read would then refuse — fail the import, and no record is created.
+    #[tokio::test]
+    async fn a_package_the_store_pins_to_another_digest_is_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, _) = faulty(dir.path(), Fault::PinSubstituted);
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.0.nupkg".into(), nupkg("Corp.Lib", "1.0.0"))],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (0, 1), "{res:?}");
+        assert!(
+            storage
+                .stat("nuget/hosted/corp.lib/1.0.0/version.json")
+                .await
+                .is_none(),
+            "a version was recorded over a package whose pin is another digest"
+        );
+    }
+
     /// `nora import run` of one Artifactory NuGet repository holding `Corp.Lib 1.0.0` into the
     /// local store at `root`, as the command line runs it: its own store handle and the config's
     /// `storage.path`.
@@ -3448,6 +3480,46 @@ mod integration_tests {
                 above.display()
             );
         }
+    }
+
+    /// #1210: a store directory the import makes is durable or the import stops: one made under a
+    /// directory NORA may not open — so the entry naming it cannot be fsync'd — fails the run before
+    /// anything is written under it, naming that directory. A store that is there already is left
+    /// to whoever made it: the same unreadable directory above it does not stop the import.
+    #[tokio::test]
+    async fn a_store_made_where_its_name_cannot_be_synced_stops_the_import() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let package = nupkg("Corp.Lib", "1.0.0");
+        let server = artifactory_with_nupkg(&package).await;
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_parent = dir.path().join("fresh");
+        let kept_parent = dir.path().join("kept");
+        std::fs::create_dir(&fresh_parent).unwrap();
+        std::fs::create_dir_all(kept_parent.join("store")).unwrap();
+        // Write and search, no read: a store can be made inside, the directory cannot be opened.
+        for parent in [&fresh_parent, &kept_parent] {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o311)).unwrap();
+        }
+        let unreadable = std::fs::File::open(&fresh_parent).is_err();
+
+        let fresh = cli_import_nuget(&server, &fresh_parent.join("store")).await;
+        let kept = cli_import_nuget(&server, &kept_parent.join("store")).await;
+        for parent in [&fresh_parent, &kept_parent] {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(unreadable, "precondition: the test runs as root");
+
+        let err = fresh.expect_err("an import into a store whose name cannot be made durable");
+        assert!(err.contains(fresh_parent.to_str().unwrap()), "{err}");
+        assert_eq!(
+            keys_on_disk(&fresh_parent.join("store"), ""),
+            Vec::<String>::new(),
+            "written under a store whose name is not durable"
+        );
+        kept.unwrap();
+        assert!(kept_parent
+            .join("store/nuget/hosted/corp.lib/1.0.0/version.json")
+            .exists());
     }
 
     /// #1210: a range of a version stored under its digest is cut from the bytes just checked

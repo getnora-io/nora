@@ -3531,7 +3531,7 @@ pub(crate) enum CommitError {
     OtherBytes { version: String, recorded: String },
     #[error("version {version} is recorded, but the stored package no longer hashes to its record: restore it from a backup")]
     StoredDamaged { version: String },
-    #[error("version {version}: the package stored under its digest does not hash to it, so the version is not recorded; remove the damaged file {key} and import it again")]
+    #[error("version {version}: the package stored under its digest does not hash to it, or the store pins it to another digest, so the version is not recorded; remove the damaged file {key} and import it again")]
     StoredOtherBytes { version: String, key: String },
     #[error("the store failed: {0}")]
     Storage(String),
@@ -3623,8 +3623,10 @@ pub(crate) async fn commit_imported_package(
     }
 }
 
-/// Whether the object at `key` hashes to `sha256`, read from the store as it is now and hashed as it
-/// streams: a damaged object the store refuses to read, or one that is gone, does not.
+/// Whether the object at `key` is stored as `sha256`: the pin the store gives back with it, if any,
+/// is that digest — a read checks the bytes against it — and the bytes, read as they are now and
+/// hashed as they stream, hash to it. A damaged object the store refuses to read, or one that is
+/// gone, is not.
 async fn stored_as(
     storage: &crate::storage::Storage,
     key: &str,
@@ -3632,12 +3634,15 @@ async fn stored_as(
 ) -> Result<bool, CommitError> {
     use sha2::Digest as _;
     use tokio::io::AsyncReadExt as _;
-    let (_, _, mut reader) = match storage.get_reader(key).await {
+    let (_, pin, mut reader) = match storage.get_reader(key).await {
         Ok(reader) => reader,
         Err(crate::storage::StorageError::IntegrityViolation)
         | Err(crate::storage::StorageError::NotFound) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
+    if pin.is_some_and(|pin| !pin.eq_ignore_ascii_case(sha256)) {
+        return Ok(false);
+    }
     let mut hasher = sha2::Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {

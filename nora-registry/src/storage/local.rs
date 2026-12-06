@@ -696,45 +696,93 @@ fn create_dir_all_durable(
     Ok(())
 }
 
-/// Create the store's directory `dir` so that its name, and the name of every directory above it,
-/// survive a power loss, before anything is written under it ([`prepare_store_root`]).
+/// Create the store's directory `dir` so that its name, and the name of every directory made above
+/// it, survive a power loss, before anything is written under it ([`prepare_store_root`]).
 pub fn create_store_dir(dir: &Path) -> std::io::Result<()> {
     prepare_store_root(dir, &mut |at| sync_path(at))
 }
 
-/// Create `dir` with any missing directory above it, then fsync `dir` and every directory above
-/// it on its filesystem — on every call, not only for the directories this call made. A directory
-/// that is there says nothing of whether its name is on the disk: an earlier call may have made it
-/// and failed its fsync, or died before it. The walk stops at the root of the filesystem `dir` is
-/// on (a mount point's name belongs to the filesystem above, which mounts it whatever its state),
-/// and at a directory NORA may not open: NORA did not make that one, so its entries are as durable
-/// as whatever made them. Any other failure is an error, and nothing may be acknowledged under
-/// `dir` then.
+/// `e` with what was being done to `path`, for the operator: the path is the one to look at.
+fn at_path(e: std::io::Error, what: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{what} {}: {e}", path.display()))
+}
+
+/// Create `dir` with any missing directory above it, so that the name of every directory made
+/// survives a power loss: the directory holding each one made is fsync'd, outermost first, and one
+/// that cannot be — whatever the reason, a directory NORA may not open included — is an error
+/// naming it, before anything is written under `dir`. Directories that were there already are not
+/// this call's to vouch for: an operator may keep the store under a directory NORA can search but
+/// not read (0711, 0730). They are fsync'd as far as they can be — an earlier call may have made
+/// them and failed — from `dir` up to the root of its filesystem; one that cannot be is logged and
+/// ends the walk, and the call goes on.
 fn prepare_store_root(
     dir: &Path,
     sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    let mut made = Vec::new();
+    let mut at = dir;
+    loop {
+        match std::fs::symlink_metadata(as_dir(at)) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                made.push(at.to_path_buf());
+                match at.parent() {
+                    Some(parent) => at = parent,
+                    None => break,
+                }
+            }
+            Err(e) => return Err(at_path(e, "looking at", as_dir(at))),
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| at_path(e, "creating", dir))?;
+    for new in made.iter().rev() {
+        let holder = as_dir(new.parent().unwrap_or_else(|| Path::new("")));
+        sync(holder).map_err(|e| at_path(e, "fsync of the directory naming a new one,", holder))?;
+    }
+    // What was there already: the outermost directory made is named in a directory synced above.
+    let first_kept = match made.last() {
+        Some(outermost) => as_dir(outermost.parent().unwrap_or_else(|| Path::new(""))),
+        None => dir,
+    };
+    sync_kept_dirs(first_kept, made.is_empty(), sync);
+    Ok(())
+}
+
+/// fsync, as far as they can be, the directories from `from` (itself only when `with_self`) up to
+/// the root of its filesystem; a mount point's name belongs to the filesystem above, which mounts
+/// it whatever its state. One that cannot be is logged and ends the walk.
+fn sync_kept_dirs(
+    from: &Path,
+    with_self: bool,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) {
     use std::os::unix::fs::MetadataExt as _;
-    std::fs::create_dir_all(dir)?;
-    let real = std::fs::canonicalize(dir)?;
-    let device = std::fs::metadata(&real)?.dev();
-    sync(&real)?;
+    let attempt = |sync: &mut dyn FnMut(&Path) -> std::io::Result<()>, at: &Path| match sync(at) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(dir = %at.display(), error = %e, "a directory above the store was not fsync'd; it was there before NORA started");
+            false
+        }
+    };
+    let Ok(real) = std::fs::canonicalize(from) else {
+        return;
+    };
+    let Ok(device) = std::fs::metadata(&real).map(|m| m.dev()) else {
+        return;
+    };
+    if with_self && !attempt(sync, &real) {
+        return;
+    }
     let mut at = real.as_path();
     while let Some(parent) = at.parent() {
-        if std::fs::metadata(parent)?.dev() != device {
+        if std::fs::metadata(parent).map(|m| m.dev()).ok() != Some(device) {
             break;
         }
-        match sync(parent) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                tracing::debug!(dir = %parent.display(), "not fsync'd: NORA may not open it");
-                break;
-            }
-            Err(e) => return Err(e),
+        if !attempt(sync, parent) {
+            break;
         }
         at = parent;
     }
-    Ok(())
 }
 
 /// fsync `file` and every directory from its parent up to and including `root`: every entry on the
@@ -1680,9 +1728,10 @@ mod tests {
         assert!(dir.path().join("c/store").is_dir());
     }
 
-    /// The store root is prepared the same way on every call (#1210): the root and every directory
-    /// above it are fsync'd, those made by an earlier call that failed included. A directory above
-    /// that cannot be fsync'd fails it; one NORA may not open ends the walk there.
+    /// The store root on every call (#1210): a directory made now whose holder cannot be fsync'd —
+    /// for any reason, NORA not being let open it included — fails the call, naming the holder.
+    /// Directories that were there already, made by an earlier call that failed included, are
+    /// fsync'd up the filesystem as far as they can be, and one that cannot be does not fail it.
     #[test]
     fn a_store_root_is_synced_up_its_filesystem_on_every_call() {
         let dir = tempfile::tempdir().unwrap();
@@ -1721,6 +1770,29 @@ mod tests {
             !synced.contains(&top),
             "went on above a directory it may not open: {synced:?}"
         );
+        let (kept_fails, _) = prepare(Some((&top.join("a/b"), std::io::ErrorKind::Other)));
+        kept_fails.unwrap();
+
+        // A directory made now under one NORA may not open: an error naming that one.
+        let fresh = top.join("a/b/other");
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let _ = std::fs::remove_dir(&fresh);
+            let err = super::prepare_store_root(&fresh, &mut |p| {
+                if p == top.join("a/b") {
+                    Err(std::io::Error::from(kind))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(top.join("a/b").to_str().unwrap()),
+                "{kind:?}: {err}"
+            );
+        }
     }
 
     /// A store root whose entry cannot be made durable is an error: the directory above it — above
