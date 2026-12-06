@@ -25,6 +25,13 @@ use super::{FileMeta, ListedAsRead, Result, StorageBackend, StorageError};
 /// tolerated download instead.
 const STREAM_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// The size of one multipart upload part, and of the read buffer that feeds it, so that one
+/// write starts one part at most.
+const PART_SIZE: usize = 5 * 1024 * 1024;
+
+/// Parts of one multipart upload that upload in parallel; the next read waits for one to end.
+const PARTS_IN_FLIGHT: usize = 4;
+
 fn streaming_client_options() -> object_store::ClientOptions {
     object_store::ClientOptions::new().with_timeout(STREAM_ATTEMPT_TIMEOUT)
 }
@@ -798,9 +805,9 @@ impl StorageBackend for ObjectStorage {
         let encoded = encode_object_key(key);
         let s3_path = Path::from(encoded);
 
-        // Streaming multipart upload: read file in 8 MiB chunks, feed to
-        // WriteMultipart which buffers into 5 MiB parts and uploads in
-        // parallel. Never loads the entire file into RAM (#580).
+        // Streaming multipart upload: read the file one part at a time and
+        // upload at most PARTS_IN_FLIGHT parts in parallel. Never loads the
+        // entire file into RAM (#580).
         let mut file = tokio::fs::File::open(src).await?;
 
         // CANCEL-SAFETY: if dropped between put_multipart and finish,
@@ -820,14 +827,18 @@ impl StorageBackend for ObjectStorage {
             .put_multipart_opts(&s3_path, opts)
             .await
             .map_err(map_err)?;
-        let mut writer = WriteMultipart::new(upload);
+        let mut writer = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
 
-        let mut buf = vec![0u8; 8 * 1024 * 1024]; // 8 MiB read buffer
+        let mut buf = vec![0u8; PART_SIZE];
         loop {
             let n = file.read(&mut buf).await?;
             if n == 0 {
                 break;
             }
+            writer
+                .wait_for_capacity(PARTS_IN_FLIGHT)
+                .await
+                .map_err(map_err)?;
             writer.write(&buf[..n]);
         }
         writer.finish().await.map_err(map_err)?;
@@ -1052,6 +1063,154 @@ mod tests {
             .unwrap()
             .older
             .is_none());
+    }
+
+    /// The parts of [`SlowParts`] uploads that upload now, and the most that ever did at once.
+    #[derive(Debug, Default)]
+    struct InFlight {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    /// An in-memory store whose every part upload takes one second of the test clock. On a
+    /// paused clock that second passes only when no task can run and no file read is open, so
+    /// a part ends only when the writer waits for it: a store slower than the disk.
+    #[derive(Debug)]
+    struct SlowParts {
+        inner: object_store::memory::InMemory,
+        in_flight: std::sync::Arc<InFlight>,
+    }
+
+    impl std::fmt::Display for SlowParts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowParts")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for SlowParts {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            let inner = self.inner.put_multipart_opts(location, opts).await?;
+            Ok(Box::new(SlowPartUpload {
+                inner,
+                in_flight: std::sync::Arc::clone(&self.in_flight),
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct SlowPartUpload {
+        inner: Box<dyn object_store::MultipartUpload>,
+        in_flight: std::sync::Arc<InFlight>,
+    }
+
+    #[async_trait]
+    impl object_store::MultipartUpload for SlowPartUpload {
+        fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.in_flight.now.fetch_add(1, SeqCst) + 1;
+            self.in_flight.most.fetch_max(now, SeqCst);
+            let part = self.inner.put_part(data);
+            let in_flight = std::sync::Arc::clone(&self.in_flight);
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                in_flight.now.fetch_sub(1, SeqCst);
+                part.await
+            })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.inner.abort().await
+        }
+    }
+
+    /// A file of many parts uploads to a store slower than the disk with no more than
+    /// `PARTS_IN_FLIGHT` parts at once, so its parts do not collect in memory; the object
+    /// holds the file, in part order, and its pin.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_file_uploads_with_at_most_parts_in_flight() {
+        let in_flight = std::sync::Arc::new(InFlight::default());
+        let storage = ObjectStorage::over(Box::new(SlowParts {
+            inner: object_store::memory::InMemory::new(),
+            in_flight: std::sync::Arc::clone(&in_flight),
+        }));
+        let mut data = vec![0u8; 3 * PARTS_IN_FLIGHT * PART_SIZE + 1];
+        for (n, part) in data.chunks_mut(PART_SIZE).enumerate() {
+            part.fill(n as u8);
+        }
+        let sha = hex::encode(sha2::Sha256::digest(&data));
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("large.bin");
+        std::fs::write(&src, &data).unwrap();
+
+        storage
+            .put_from_path("raw/large.bin", &src, Some(&sha))
+            .await
+            .unwrap();
+
+        let most = in_flight.most.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            most <= PARTS_IN_FLIGHT,
+            "{most} parts in flight, the bound is {PARTS_IN_FLIGHT}"
+        );
+        let (stored, pin) = storage.get("raw/large.bin").await.unwrap();
+        assert!(stored == data, "the object holds the file");
+        assert_eq!(pin, Some(sha));
     }
 
     #[test]
