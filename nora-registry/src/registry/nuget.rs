@@ -10342,4 +10342,68 @@ mod push {
             .iter()
             .all(|k| !k.contains("acme.tools")));
     }
+
+    /// Readiness 9 (server): a store whose conditional create is known but that fails the probe
+    /// leaves push off, as one not known does — even once the store is healthy again.
+    #[tokio::test]
+    async fn push_is_off_over_a_known_store_that_fails_the_probe() {
+        let upstream = upstream().await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        outage.fail_writes_of("");
+        let uri = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+            &[("alice", "secret")],
+            storage,
+            move |cfg| configure(cfg, &uri),
+        );
+        outage.end();
+        let basic = vec![("authorization", "Basic YWxpY2U6c2VjcmV0")];
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let status = push_as(&ctx.app, basic, "package.nupkg", &package)
+            .await
+            .status();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, index) = get(&ctx, "/nuget/v3/index.json").await;
+        assert!(!String::from_utf8_lossy(&index).contains("PackagePublish"));
+        assert_eq!(records(&ctx).await, Vec::<String>::new());
+    }
+
+    /// Readiness 16: a push that keeps sending, each part sooner than the idle timeout, but has
+    /// not ended by its deadline is answered 408; its slot is free again and its spooled file
+    /// gone.
+    #[tokio::test]
+    async fn a_push_that_outlasts_its_deadline_is_408_and_leaves_nothing() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_limits.slots = 2;
+            cfg.nuget.push_limits.idle_timeout = 2;
+            cfg.nuget.push_limits.deadline = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let head = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\n\r\nPK"
+        );
+        // A byte every 300 ms for 6 s, then the body ends without its closing boundary.
+        let trickle = futures::stream::iter(0..20).then(|_| async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            axum::body::Bytes::from_static(b"x")
+        });
+        let stream = futures::stream::once(async move { axum::body::Bytes::from(head) })
+            .chain(trickle)
+            .map(Ok::<_, std::io::Error>);
+        let started = std::time::Instant::now();
+        let status = push_body(&ctx.app, &key, axum::body::Body::from_stream(stream)).await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        assert_eq!(ctx.state.nuget_push_slots.available_permits(), 2);
+        let spool =
+            std::path::Path::new(&ctx.state.config.storage.path).join(super::PUSH_TEMP_SUBDIR);
+        let left: Vec<_> = std::fs::read_dir(&spool)
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+    }
 }
