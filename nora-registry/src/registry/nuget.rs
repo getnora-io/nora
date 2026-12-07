@@ -10109,4 +10109,35 @@ mod push {
         );
         assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
     }
+
+    /// Readiness 10: the store failing to write the record of a version answers 503, and the
+    /// version is not served; once the store is back, the push again is 201 and the version is
+    /// served as its bytes.
+    #[tokio::test]
+    async fn a_record_the_store_cannot_write_is_503_and_the_push_again_201() {
+        let upstream = upstream().await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let uri = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+            &[("alice", "secret")],
+            storage,
+            move |cfg| configure(cfg, &uri),
+        );
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        outage.fail_writes_of("/version.json");
+        assert_eq!(
+            push(&ctx.app, &key, &package).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(get(&ctx, FILE).await.0, StatusCode::NOT_FOUND);
+        let (_, listed) = get(&ctx, "/nuget/v3/flatcontainer/acme.tools/index.json").await;
+        assert!(!String::from_utf8_lossy(&listed).contains("1.0.0"));
+
+        outage.end();
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
 }
