@@ -1493,14 +1493,17 @@ impl RepoProxyFile<'_> {
         self.record(RepoPull::ProxyFetch);
         let length = response.content_length();
         let mut sent: u64 = 0;
-        let body = Body::from_stream(response.bytes_stream().map(move |chunk| {
-            let chunk = chunk.map_err(std::io::Error::other)?;
-            sent = sent.saturating_add(chunk.len() as u64);
-            if sent > limit {
-                return Err(std::io::Error::other("upstream body passes max_file_size"));
-            }
-            Ok(chunk)
-        }));
+        // Not stored, so there is no pin to check the bytes against: the open-world sink.
+        let body = nora_registry::verified::open_world_stream_body(response.bytes_stream().map(
+            move |chunk| {
+                let chunk = chunk.map_err(std::io::Error::other)?;
+                sent = sent.saturating_add(chunk.len() as u64);
+                if sent > limit {
+                    return Err(std::io::Error::other("upstream body passes max_file_size"));
+                }
+                Ok(chunk)
+            },
+        ));
         let mut response = (
             [(
                 header::CONTENT_TYPE,
