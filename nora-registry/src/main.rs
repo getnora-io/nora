@@ -77,6 +77,7 @@ mod store_answer;
 mod supervise;
 mod tokens;
 mod ui;
+mod upstream_client;
 mod url_userinfo;
 mod validation;
 
@@ -268,15 +269,22 @@ async fn gc_pass(
     result
 }
 
-/// The line the GC scheduler logs when a pass ends. Files evicted by
+/// The line the GC scheduler logs when a pass ends: whether the pass checked everything it was
+/// meant to (`complete`) or skipped a phase it could not read in full (`incomplete`, with the
+/// phases and why), and the report-only prefixes it could not count. Files evicted by
 /// `[gc] proxy_cache_max_bytes` are counted apart from the orphans: they are neither in
 /// `deleted` nor in its `bytes_freed`.
 fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
     let eviction = &result.proxy_cache_eviction;
-    if dry_run {
+    let outcome = if result.incomplete() {
+        "incomplete"
+    } else {
+        "complete"
+    };
+    let mut line = if dry_run {
         // A dry pass deletes nothing: its counts are what a real pass would take.
-        return format!(
-            "GC scheduler: dry run in {:.1}s — {} orphans ({} bytes would be freed), {} would be evicted from the proxy cache ({} bytes), {} metadata phantoms, {} skipped (grace)",
+        format!(
+            "GC scheduler: dry run {outcome} in {:.1}s — {} orphans ({} bytes would be freed), {} would be evicted from the proxy cache ({} bytes), {} metadata phantoms, {} skipped (grace)",
             result.duration_secs,
             result.orphaned,
             result.bytes_freed,
@@ -284,19 +292,104 @@ fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
             eviction.bytes_freed,
             result.metadata_phantoms_removed,
             result.skipped_recent
-        );
+        )
+    } else {
+        format!(
+            "GC scheduler: {outcome} in {:.1}s — {} orphans ({} deleted, {} bytes freed), {} evicted from the proxy cache ({} bytes freed), {} metadata phantoms, {} skipped (grace)",
+            result.duration_secs,
+            result.orphaned,
+            result.deleted,
+            result.bytes_freed,
+            eviction.evicted_files,
+            eviction.bytes_freed,
+            result.metadata_phantoms_removed,
+            result.skipped_recent
+        )
+    };
+    let skipped: Vec<String> = result
+        .failed_phases()
+        .map(|(phase, why)| format!("{phase} ({why})"))
+        .collect();
+    if !skipped.is_empty() {
+        line.push_str(&format!(" — skipped: {}", skipped.join("; ")));
+        // A phase is skipped on its own inputs: that says nothing of how the others did.
+        line.push_str(" — skipping a phase does not undo what the other phases changed");
     }
-    format!(
-        "GC scheduler: done in {:.1}s — {} orphans ({} deleted, {} bytes freed), {} evicted from the proxy cache ({} bytes freed), {} metadata phantoms, {} skipped (grace)",
-        result.duration_secs,
-        result.orphaned,
-        result.deleted,
-        result.bytes_freed,
-        eviction.evicted_files,
-        eviction.bytes_freed,
-        result.metadata_phantoms_removed,
-        result.skipped_recent
+    if !result.uncounted.is_empty() {
+        line.push_str(&format!(
+            " — not counted (listing failed): {}",
+            result.uncounted.join(", ")
+        ));
+    }
+    line
+}
+
+/// What a retention pass left alone because its age was unknown: the count, even when it is
+/// nothing, and per rule a few of the versions by name.
+fn print_retention_skipped(result: &retention::RetentionResult) {
+    for line in retention_skipped_lines(result) {
+        println!("{line}");
+    }
+}
+
+/// The line the retention scheduler logs when a pass ends, and whether the pass was complete:
+/// incomplete when it left a registry alone because a listing failed or a version because
+/// its age was unknown, both named.
+fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
+    let totals = format!(
+        "{:.1}s — {} versions, {} keys, {} bytes freed",
+        result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
+    );
+    if result.skipped.is_empty() {
+        return (true, format!("Retention scheduler: complete in {totals}"));
+    }
+    let skipped: Vec<String> = result
+        .skipped
+        .iter()
+        .filter_map(|s| match s {
+            retention::Skipped::Registry(registry, why) => {
+                Some(format!("{} ({why})", registry.as_str()))
+            }
+            retention::Skipped::Version(_) => None,
+        })
+        .chain(match result.skipped_versions().count() {
+            0 => None,
+            n => Some(format!("{n} versions (age unknown, kept by this pass)")),
+        })
+        .collect();
+    (
+        false,
+        format!(
+            "Retention scheduler: incomplete in {totals} — skipped: {}",
+            skipped.join("; ")
+        ),
     )
+}
+
+/// The lines `retention-plan` and `retention-apply` print about what the run left alone: the
+/// registries a listing of which failed, and the versions of unknown age, kept by this
+/// pass. Both counts are printed even when they are nothing.
+fn retention_skipped_lines(result: &retention::RetentionResult) -> Vec<String> {
+    let registries = result
+        .skipped
+        .iter()
+        .filter(|s| matches!(s, retention::Skipped::Registry(..)))
+        .count();
+    let versions = result.skipped_versions().count();
+    let mut lines = vec![
+        format!(
+            "  Registries skipped: {registries} (a listing failed; nothing of them deleted from \
+             the failure on)"
+        ),
+        format!("  Versions skipped:   {versions} (age unknown, kept by this pass)"),
+    ];
+    lines.extend(
+        result
+            .skipped_report(retention::SKIPPED_EXAMPLES)
+            .into_iter()
+            .map(|line| format!("    {line}")),
+    );
+    lines
 }
 
 /// One retention pass of the scheduler; a pass that deleted keys marks every repository
@@ -404,13 +497,13 @@ pub struct AppState {
     /// The Docker token service's signing key, when `docker_anon_pull` runs it (#1226).
     pub(crate) docker_tokens: Option<Arc<auth::docker_token::DockerTokens>>,
     pub repo_index: Arc<RepoIndex>,
-    pub http_client: reqwest::Client,
+    pub http_client: upstream_client::UpstreamClient,
     /// The same client, except that it never follows a redirect: for a format whose answer
     /// depends on what each hop said (hf: the commit rides on the Hub's redirect).
-    pub http_client_no_redirect: reqwest::Client,
+    pub http_client_no_redirect: upstream_client::UpstreamClient,
     /// The same client, except that it follows a redirect only on the origin of the URL asked
     /// (npm tarballs: a private package's name goes to no other host).
-    pub http_client_same_origin: reqwest::Client,
+    pub http_client_same_origin: upstream_client::UpstreamClient,
     /// Canonical repo ids the Hugging Face upstream named, for curation of aliases (#579).
     pub hf_canonical_ids: Arc<registry::hf::CanonicalIds>,
     pub upload_sessions: Arc<RwLock<HashMap<String, registry::docker::UploadSession>>>,
@@ -426,9 +519,10 @@ pub struct AppState {
     /// Single-flight coalescer for the proxy cache-miss path: collapses a
     /// thundering herd of concurrent requests for the same key into one
     /// upstream fetch (#595). In-memory and rebuildable (empty after restart).
-    pub(crate) proxy_coalesce: proxy_coalesce::InflightMap<Bytes>,
+    pub(crate) proxy_coalesce: proxy_coalesce::InflightMap<registry::npm::Revalidated>,
     /// Docker blob fills in flight, shared by every request for the blob (#1003).
-    pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::SpoolShare>,
+    pub(crate) blob_flights: proxy_coalesce::InflightMap<registry::docker::BlobShare>,
+    pub(crate) package_fills: proxy_coalesce::InflightMap<registry::PackageFill>,
     /// Docker manifest misses in flight: concurrent requests for a tag no upstream has share one
     /// round of upstream requests (#1192). In-memory and rebuildable.
     pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
@@ -607,6 +701,20 @@ fn build_http_client(
     no_proxy: bool,
     redirect: reqwest::redirect::Policy,
 ) -> reqwest::Client {
+    http_client_builder(tls, timeout, no_proxy, redirect)
+        .build()
+        .expect("Failed to build HTTP client")
+}
+
+/// The builder [`build_http_client`] finishes: user agent, redirect policy, timeout, proxy
+/// settings and custom CA. The upstream clients of `nora serve` finish it themselves
+/// ([`upstream_client::upstream_clients`]).
+fn http_client_builder(
+    tls: &TlsConfig,
+    timeout: Option<std::time::Duration>,
+    no_proxy: bool,
+    redirect: reqwest::redirect::Policy,
+) -> reqwest::ClientBuilder {
     let mut builder = reqwest::ClientBuilder::new()
         .user_agent(USER_AGENT)
         .redirect(redirect);
@@ -641,7 +749,7 @@ fn build_http_client(
         }
     }
 
-    builder.build().expect("Failed to build HTTP client")
+    builder
 }
 
 /// The `[tls] ca_cert` certificates for the S3 or GCS client, read where a store is built so a
@@ -664,23 +772,6 @@ fn storage_root_certificates(tls: &TlsConfig) -> Result<Vec<storage::RootCertifi
             Err(Exit(config::EXIT_CONFIG))
         }
     }
-}
-
-/// The client that never follows a redirect, for a format whose answer depends on what each
-/// hop said (hf: the commit rides on the Hub's redirect). Built by [`build_http_client`]
-/// (custom CA, user agent, proxy settings); the test context builds it here too, so the
-/// tests run against the very client the server uses.
-pub(crate) fn build_no_redirect_client(tls: &TlsConfig) -> reqwest::Client {
-    build_http_client(tls, None, false, reqwest::redirect::Policy::none())
-}
-
-/// The client that follows a redirect only on the origin (scheme, host and port) of the URL
-/// asked, up to reqwest's default ten hops, for a format whose upstream names a private package
-/// in the path: a hop to another origin is handed back unfollowed, so that name and the request
-/// go to no host NORA was not given. Built by [`build_http_client`], here for the test context
-/// too.
-pub(crate) fn build_same_origin_client(tls: &TlsConfig) -> reqwest::Client {
-    build_http_client(tls, None, false, same_origin_redirects())
 }
 
 /// Each redirect is decided by [`nora_registry::npm_links::next_hop`]: one the credential may go
@@ -2295,7 +2386,8 @@ async fn run(
     // Dispatch to command
     match cli.command {
         None | Some(Commands::Serve) => {
-            run_server(config, storage, exit_hook, open_files).await?;
+            // Boxed: the server future is larger than the large-future lint allows on the stack.
+            Box::pin(run_server(config, storage, exit_hook, open_files)).await?;
         }
         Some(Commands::Backup { output }) => {
             if let Err(e) = backup::create_backup(&storage, &output).await {
@@ -2371,7 +2463,20 @@ async fn run(
                     .collect();
                 println!("\nNote: GC does not scan: {}", parts.join(", "));
             }
-            if result.docker_mark_failed {
+            for (phase, why) in result.failed_phases() {
+                println!("  Skipped:           {phase} — {why}");
+            }
+            if result.incomplete() {
+                println!("  Skipping a phase does not undo what the other phases changed.");
+            }
+            if !result.uncounted.is_empty() {
+                println!(
+                    "  Not counted:       {} (listing failed)",
+                    result.uncounted.join(", ")
+                );
+            }
+            // A phase that could not read its input checked nothing: the pass is not clean.
+            if result.incomplete() {
                 return Err(Exit(1));
             }
         }
@@ -2403,7 +2508,13 @@ async fn run(
             } else {
                 println!("\nRun `nora retention-apply` to execute.");
             }
-            print_retention_coverage(&storage, &config.retention.rules).await;
+            print_retention_skipped(&result);
+            print_retention_coverage(&config);
+            // A registry whose listing failed was not checked, or a version whose age is unknown was
+            // kept: the run is not clean.
+            if !result.skipped.is_empty() {
+                return Err(Exit(1));
+            }
         }
         Some(Commands::RetentionApply { yes }) => {
             let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
@@ -2436,7 +2547,13 @@ async fn run(
                 } else {
                     println!("\nNothing to delete.");
                 }
-                print_retention_coverage(&storage, &config.retention.rules).await;
+                print_retention_skipped(&result);
+                print_retention_coverage(&config);
+                // A registry whose listing failed was not checked, or a version whose age is unknown was
+                // kept: the run is not clean.
+                if !result.skipped.is_empty() {
+                    return Err(Exit(1));
+                }
             } else {
                 warn_if_server_running(
                     &storage,
@@ -2475,7 +2592,13 @@ async fn run(
                     ));
                     audit.shutdown().await;
                 }
-                print_retention_coverage(&storage, &config.retention.rules).await;
+                print_retention_skipped(&result);
+                print_retention_coverage(&config);
+                // A registry whose listing failed was not checked, or a version whose age is unknown was
+                // kept: the run is not clean.
+                if !result.skipped.is_empty() {
+                    return Err(Exit(1));
+                }
             }
         }
         Some(Commands::Mirror {
@@ -3415,6 +3538,20 @@ async fn run_server(
 ) -> Result<(), Exit> {
     let start_time = Instant::now();
 
+    // The local store directory exists from the start on: a listing takes a missing one for a
+    // fault, not for an empty store. One that cannot be made, or is not a directory once
+    // made (a file, a dangling link), stops the server here with its path.
+    if config.storage.mode == StorageMode::Local {
+        if let Err(e) = std::fs::create_dir_all(&config.storage.path) {
+            error!(path = %config.storage.path, error = %e, "the storage directory cannot be created; not starting");
+            return Err(Exit(1));
+        }
+        if let Err(e) = storage.require_present().await {
+            error!(error = %e.operator_detail(), "the storage directory is not usable; not starting");
+            return Err(Exit(1));
+        }
+    }
+
     // Log rate limiting configuration
     info!(
         enabled = config.rate_limit.enabled,
@@ -3526,15 +3663,25 @@ async fn run_server(
     // Warn about plaintext credentials in config.toml
     config.warn_plaintext_credentials();
 
-    let http_client = build_http_client(
-        &config.tls,
-        None,
-        false,
-        reqwest::redirect::Policy::default(),
-    );
-    let http_client_no_redirect = build_no_redirect_client(&config.tls);
-    let http_client_same_origin = build_same_origin_client(&config.tls);
     log_outbound_proxy();
+    // Built before NuGet discovery writes into the configuration: what discovery finds is not
+    // the operator's.
+    let clients = match upstream_client::upstream_clients(
+        &config,
+        upstream_client::ProxySource::Env,
+        &[],
+        |redirect| http_client_builder(&config.tls, None, false, redirect.unwrap_or_default()),
+    ) {
+        Ok(clients) => clients,
+        Err(e) => {
+            error!(error = %e, "Cannot start with this configuration");
+            eprintln!("nora: {e}");
+            return Err(Exit(config::EXIT_CONFIG));
+        }
+    };
+    let http_client = clients.follow;
+    let http_client_no_redirect = clients.no_redirect;
+    let http_client_same_origin = clients.same_origin;
 
     // Initialize Docker auth with shared HTTP client (includes custom CA certs)
     let docker_auth = registry::DockerAuth::new(http_client.clone(), config.docker.proxy_timeout);
@@ -3726,6 +3873,7 @@ async fn run_server(
         circuit_breaker: Arc::new(circuit_breaker::CircuitBreakerRegistry::new(cb_config)),
         proxy_coalesce: proxy_coalesce::InflightMap::new(),
         blob_flights: proxy_coalesce::InflightMap::new(),
+        package_fills: proxy_coalesce::InflightMap::new(),
         manifest_flights: proxy_coalesce::InflightMap::new(),
         manifest_misses: Arc::new(registry::docker::MissCache::default()),
         digest_store,
@@ -3800,10 +3948,12 @@ async fn run_server(
                         &audit,
                     )
                     .await;
-                    info!(
-                        "Retention scheduler: done in {:.1}s — {} versions, {} keys, {} bytes freed",
-                        result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
-                    );
+                    let (complete, line) = retention_done_line(&result);
+                    if complete {
+                        info!("{line}");
+                    } else {
+                        warn!("{line}");
+                    }
                 }
                 .boxed()
             }),
@@ -3843,7 +3993,12 @@ async fn run_server(
                         proxy_cache_max_bytes,
                     )
                     .await;
-                    info!("{}", gc_done_line(&result, dry_run));
+                    let line = gc_done_line(&result, dry_run);
+                    if result.incomplete() || !result.uncounted.is_empty() {
+                        warn!("{line}");
+                    } else {
+                        info!("{line}");
+                    }
                 }
                 .boxed()
             }),
@@ -3909,9 +4064,9 @@ async fn run_server(
         registry::docker::cleanup_upload_temp_dir(&state.config.storage.path);
         registry::docker::cleanup_proxy_temp_dir(&state.config.storage.path);
     }
-    // ...and streamed raw uploads a crash cut off mid-request.
-    if state.config.raw.enabled {
-        registry::raw::cleanup_upload_temp_dir(&state.config.storage.path);
+    // ...and streamed raw uploads and rpm and deb upstream downloads a crash cut off.
+    if state.config.raw.enabled || state.config.rpm.enabled || state.config.deb.enabled {
+        registry::cleanup_stream_temp_dir(&state.config.storage.path);
     }
     // ...and Hugging Face cache fills a crash cut off mid-file.
     if state.config.hf.enabled {
@@ -4220,7 +4375,7 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
             // survive on disk until the next boot. Age-guarded by SESSION_TTL,
             // so in-progress uploads are never reaped.
             registry::docker::cleanup_upload_temp_dir(&storage_path);
-            registry::raw::cleanup_upload_temp_dir(&storage_path);
+            registry::cleanup_stream_temp_dir(&storage_path);
         });
     }
 }
@@ -5541,6 +5696,8 @@ fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
     // HTML, SVG, an XML document with a stylesheet — a browser runs no script from it, on any
     // format and any type the format serves it as. Package clients ignore the header; the
     // UI's own pages are not under these routes.
+    let registry_routes =
+        registry_routes.layer(axum::middleware::from_fn(upstream_client::refusal_latch));
     registry_routes.layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
         axum::http::header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox"),
@@ -5610,32 +5767,37 @@ mod live_server_warning_tests {
     }
 }
 
-/// Print note about registries that have data but no retention rules configured.
-async fn print_retention_coverage(storage: &Storage, rules: &[config::RetentionRule]) {
+/// Print the note about enabled registries no retention rule covers.
+fn print_retention_coverage(config: &Config) {
+    if let Some(note) =
+        retention_coverage_note(&config.enabled_registries(), &config.retention.rules)
+    {
+        println!("\n{note}");
+    }
+}
+
+/// The enabled registries no retention rule names, from the config alone: the note reads nothing
+/// from the store, so a registry without a rule is not listed for it (nor delays or fails the
+/// command) — retention lists only the registries a rule can cover.
+fn retention_coverage_note(
+    enabled: &HashSet<RegistryType>,
+    rules: &[config::RetentionRule],
+) -> Option<String> {
     let covered: HashSet<&str> = rules.iter().map(|r| r.registry.as_str()).collect();
     if covered.contains("*") {
-        return;
+        return None;
     }
-    let all_registries = RegistryType::all()
+    let uncovered: Vec<&str> = RegistryType::all()
         .iter()
+        .filter(|r| enabled.contains(r) && !covered.contains(r.as_str()))
         .map(|r| r.as_str())
-        .collect::<Vec<_>>();
-    let mut uncovered = Vec::new();
-    for name in &all_registries {
-        if !covered.contains(name) {
-            let count = storage
-                .list(&format!("{}/", name))
-                .await
-                .unwrap_or_default()
-                .len();
-            if count > 0 {
-                uncovered.push(format!("{} ({} files)", name, count));
-            }
-        }
-    }
-    if !uncovered.is_empty() {
-        println!("\nNote: No retention rules for: {}", uncovered.join(", "));
-    }
+        .collect();
+    (!uncovered.is_empty()).then(|| {
+        format!(
+            "Note: No retention rules for these enabled registries: {}",
+            uncovered.join(", ")
+        )
+    })
 }
 
 /// A task the process cannot run without (the audit writer) ends it at once, with 70, and with
@@ -6373,7 +6535,10 @@ mod cleanup_pass_tests {
                 total_bytes: 9_000,
                 evicted_files: 5,
                 bytes_freed: 4_096,
+                skipped: None,
             },
+            phases: Vec::new(),
+            uncounted: Vec::new(),
         };
         let line = gc_done_line(&result, false);
         assert!(
@@ -6395,6 +6560,177 @@ mod cleanup_pass_tests {
         assert!(
             !dry.contains("deleted") && !dry.contains("bytes freed"),
             "{dry}"
+        );
+    }
+
+    /// The scheduler says whether a pass checked everything: a skipped phase makes it
+    /// "incomplete", names the phase and why; a report prefix it could not count is named.
+    #[test]
+    fn the_gc_done_line_says_incomplete_and_names_skipped_phases() {
+        let mut result = gc::GcResult {
+            total_candidates: 0,
+            orphaned: 0,
+            deleted: 0,
+            bytes_freed: 0,
+            orphan_keys: Vec::new(),
+            duration_secs: 0.1,
+            uncovered: Vec::new(),
+            metadata_phantoms_removed: 0,
+            skipped_recent: 0,
+            stat_failures: 0,
+            docker_mark_failed: false,
+            proxy_cache_eviction: gc::ProxyCacheEviction::default(),
+            phases: vec![gc::PhaseOutcome {
+                phase: "proxy-cache",
+                skipped: Some(gc::PhaseSkip::Disabled),
+            }],
+            uncounted: Vec::new(),
+        };
+        let clean = gc_done_line(&result, false);
+        assert!(clean.starts_with("GC scheduler: complete in"), "{clean}");
+        assert!(!clean.contains("other phases"), "{clean}");
+        assert!(!clean.contains("skipped:"), "{clean}");
+
+        result.phases.push(gc::PhaseOutcome {
+            phase: "cargo",
+            skipped: Some(gc::PhaseSkip::Listing {
+                prefix: "cargo/".to_string(),
+                detail: "the store directory cargo/index could not be read".to_string(),
+            }),
+        });
+        result.uncounted.push("raw/".to_string());
+        for dry_run in [false, true] {
+            let line = gc_done_line(&result, dry_run);
+            assert!(line.contains("incomplete in"), "{line}");
+            assert!(
+                line.contains("skipping a phase does not undo what the other phases changed"),
+                "{line}"
+            );
+            assert!(
+                line.contains("skipped: cargo (listing cargo/ failed"),
+                "{line}"
+            );
+            assert!(
+                line.contains("not counted (listing failed): raw/"),
+                "{line}"
+            );
+        }
+    }
+
+    /// A registry skipped by a late recheck, after a version of it was deleted: the summary does
+    /// not say nothing of it was planned or deleted, only that nothing more was from the failure.
+    #[test]
+    fn a_registry_skipped_after_a_deletion_is_not_reported_untouched() {
+        let result = retention::RetentionResult {
+            planned: 1,
+            deleted_keys: 2,
+            bytes_freed: 10,
+            duration_secs: 0.1,
+            plans: Vec::new(),
+            skipped: vec![retention::Skipped::Registry(
+                registry_type::RegistryType::Maven,
+                retention::ListingFailed {
+                    prefix: "maven/g/a/2.0/".to_string(),
+                    detail: "the store directory maven/g/a/2.0 could not be read".to_string(),
+                },
+            )],
+        };
+        let lines = retention_skipped_lines(&result).join("\n");
+        assert!(!lines.contains("nothing of them planned"), "{lines}");
+        assert!(lines.contains("from the failure on"), "{lines}");
+    }
+
+    /// The retention scheduler's line and the CLI's lines name both kinds of skip: a registry a
+    /// listing of which failed, with why, and the versions of unknown age, by rule. A clean pass
+    /// says complete, and the CLI prints both counts at zero.
+    #[test]
+    fn retention_lines_name_both_kinds_of_skip() {
+        let mut result = retention::RetentionResult {
+            planned: 2,
+            deleted_keys: 3,
+            bytes_freed: 40,
+            duration_secs: 0.5,
+            plans: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let (complete, clean) = retention_done_line(&result);
+        assert!(complete, "{clean}");
+        assert!(
+            clean.starts_with("Retention scheduler: complete in"),
+            "{clean}"
+        );
+        assert!(!clean.contains("skipped"), "{clean}");
+        let lines = retention_skipped_lines(&result);
+        assert!(
+            lines.iter().any(|l| l.contains("Registries skipped: 0")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Versions skipped:   0")),
+            "{lines:?}"
+        );
+
+        result.skipped = vec![
+            retention::Skipped::Registry(
+                registry_type::RegistryType::Go,
+                retention::ListingFailed {
+                    prefix: "go/".to_string(),
+                    detail: "the store directory go/m could not be read".to_string(),
+                },
+            ),
+            retention::Skipped::Version(retention::SkippedVersion {
+                group: "docker:app".to_string(),
+                version: "v1".to_string(),
+                rule: "docker".to_string(),
+            }),
+        ];
+        let (complete, line) = retention_done_line(&result);
+        assert!(!complete, "{line}");
+        assert!(
+            line.starts_with("Retention scheduler: incomplete in"),
+            "{line}"
+        );
+        assert!(line.contains("go (listing go/ failed"), "{line}");
+        assert!(line.contains("1 versions (age unknown"), "{line}");
+        let lines = retention_skipped_lines(&result).join("\n");
+        for says in [
+            "Registries skipped: 1",
+            "Versions skipped:   1",
+            "registry `go`",
+            "listing go/ failed",
+            "rule `docker`",
+            "docker:app v1",
+        ] {
+            assert!(lines.contains(says), "lacks {says:?}:\n{lines}");
+        }
+    }
+
+    /// The coverage note names the enabled registries no rule names, from the config: none
+    /// that is disabled, none a rule names, and nothing when a `*` rule covers them all.
+    #[test]
+    fn the_retention_coverage_note_names_enabled_registries_without_a_rule() {
+        let rule = |registry: &str| config::RetentionRule {
+            registry: registry.into(),
+            name_glob: None,
+            keep_last: Some(1),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        };
+        let enabled: HashSet<RegistryType> =
+            [RegistryType::Maven, RegistryType::PyPI, RegistryType::Raw]
+                .into_iter()
+                .collect();
+        let note = retention_coverage_note(&enabled, &[rule("maven")]).unwrap();
+        assert!(note.contains("pypi") && note.contains("raw"), "{note}");
+        assert!(
+            !note.contains("maven") && !note.contains("docker"),
+            "{note}"
+        );
+        assert!(retention_coverage_note(&enabled, &[rule("*")]).is_none());
+        assert!(
+            retention_coverage_note(&enabled, &[rule("maven"), rule("pypi"), rule("raw")])
+                .is_none()
         );
     }
 

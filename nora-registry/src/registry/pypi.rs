@@ -59,7 +59,7 @@ async fn list_packages(State(state): State<AppState>, headers: HeaderMap) -> imp
     let keys = match state.storage.list("pypi/").await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = ?e, "pypi: failed to list storage for packages");
+            tracing::error!(error = %e.operator_detail(), "pypi: failed to list storage for packages");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -164,7 +164,7 @@ async fn package_versions(
     let keys = match state.storage.list_with_meta(&prefix).await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = ?e, "pypi: failed to list storage for package versions");
+            tracing::error!(error = %e.operator_detail(), "pypi: failed to list storage for package versions");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -177,7 +177,7 @@ async fn package_versions(
     let (marker_keys, markers_listed) = match state.storage.list(&marker_prefix).await {
         Ok(marker_keys) => (marker_keys, true),
         Err(e) => {
-            tracing::warn!(error = ?e, "pypi: failed to list hash markers, reading sidecars");
+            tracing::warn!(error = %e.operator_detail(), "pypi: failed to list hash markers, reading sidecars");
             (Vec::new(), false)
         }
     };
@@ -1394,7 +1394,7 @@ async fn own_records(storage: &crate::storage::Storage, normalized: &str) -> Opt
             keys.iter().filter_map(|k| k.strip_prefix(&prefix)),
         )),
         Err(e) => {
-            tracing::warn!(registry = "pypi", project = %normalized, error = %e, "pypi: own records not listed");
+            tracing::warn!(registry = "pypi", project = %normalized, error = %e.operator_detail(), "pypi: own records not listed");
             None
         }
     }
@@ -1489,7 +1489,9 @@ fn is_sha256_hex(s: &str) -> bool {
 /// Record `sha256` as the one hash marker of `filename`: delete markers left for it with
 /// another digest (the file was deleted and stored again with other bytes), then write its
 /// own. A failed step is logged; the index serves a file with no marker, or with more than
-/// one, from its sidecar.
+/// one, from its sidecar. When the markers cannot be listed the stale ones stay and the new one is
+/// written: with more than one the index reads the digest from the sidecar, never an earlier
+/// file's marker alone, and the next index request removes the others.
 async fn put_hash_marker(
     storage: &crate::storage::Storage,
     project: &str,
@@ -1506,8 +1508,13 @@ async fn put_hash_marker(
                 }
             }
         }
+        // The stale markers cannot be found to be removed. The new one is written all the same:
+        // a file with more than one marker has its digest read from its `.sha256` (the index
+        // takes a marker only when it is the file's one), and the next index request removes the
+        // others. Not writing it would leave an earlier file's marker the only one, and the index
+        // would serve that digest for these bytes.
         Err(e) => {
-            tracing::warn!(prefix = %file_prefix, error = %e, "pypi: failed to list hash markers");
+            tracing::warn!(prefix = %file_prefix, error = %e.operator_detail(), "pypi: hash markers not listed; stale ones stay until the next index request");
         }
     }
     if let Err(e) = storage.put(&marker, b"").await {
@@ -4131,6 +4138,43 @@ mod hash_marker_tests {
         );
     }
 
+    /// An upload replaces a file whose marker is still there while the markers of the file
+    /// cannot be listed: the old marker cannot be removed, and must not stay the only one, or the
+    /// index would serve the old digest for the new bytes once the store answers again.
+    #[tokio::test]
+    async fn upload_while_markers_cannot_be_listed_never_leaves_the_old_digest_alone() {
+        use crate::test_helpers::{create_test_context_with_storage_and_config, outage_storage};
+        let (storage, outage) = outage_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, |_| {});
+        let filename = "reup-1.0-py3-none-any.whl";
+        let stale = digest(b"earlier bytes");
+        ctx.state
+            .storage
+            .put(&hash_marker_key("reup", filename, &stale), b"")
+            .await
+            .unwrap();
+        outage.fail_listings_of(&format!("{HASH_MARKER_PREFIX}reup/{filename}/"));
+
+        let content_type = format!("multipart/form-data; boundary={BOUNDARY}");
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::POST,
+            "/simple/",
+            vec![("content-type", content_type.as_str())],
+            upload_body("reup", "1.0", filename, b"current bytes"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        outage.end();
+
+        let current = digest(b"current bytes");
+        let body = html_index(&ctx, "reup").await;
+        assert!(
+            body.contains(current.as_str()) && !body.contains(stale.as_str()),
+            "{body}"
+        );
+    }
+
     /// A file cached from the upstream is stored with its hash marker.
     #[tokio::test]
     async fn proxied_file_is_cached_with_its_hash_marker() {
@@ -5678,6 +5722,28 @@ mod uploaded_project_owned_tests {
             &stored[..],
             b"operator",
             "the late proxy-cache write replaced the uploaded file"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hash_marker_over_an_unlisted_directory {
+    //! When the markers already there cannot be listed, none of them is deleted — which are stale
+    //! is not known — and the new one is written: an earlier file's marker never stays the only
+    //! one, and the index reads the digest of a file with more than one from its sidecar.
+    use crate::test_helpers::mutation_probe;
+
+    #[tokio::test]
+    async fn the_marker_is_written_and_none_deleted_when_the_markers_cannot_be_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = mutation_probe(dir.path().to_str().unwrap());
+        let sha = "a".repeat(64);
+        let prefix = format!("{}proj/proj-1.0.tar.gz/", super::HASH_MARKER_PREFIX);
+        probe.fail_listings_of(&prefix).await;
+        super::put_hash_marker(&storage, "proj", "proj-1.0.tar.gz", &sha).await;
+        assert_eq!(
+            probe.mutations().await,
+            vec![("put", format!("{prefix}{sha}"))]
         );
     }
 }

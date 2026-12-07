@@ -569,14 +569,18 @@ async fn handle_request(
     // #1055: in a scope owned by a private upstream, only what that owner delivered
     // (or what was published here) may be served from cache — never a copy cached
     // from another upstream before the scope had an owner.
-    let cache_trusted = cached_copy_trusted(
+    let cache_trusted = match cached_copy_trusted(
         &state,
         &path,
         &key,
         &package_name,
         tarball_version.as_deref(),
     )
-    .await;
+    .await
+    {
+        Ok(trusted) => trusted,
+        Err(e) => return trust_unknown(&package_name, &e),
+    };
     if is_tarball
         && cache_trusted
         && headers.contains_key(header::RANGE)
@@ -745,12 +749,23 @@ async fn handle_request(
     // --- Proxy fetch path ---
     if let Some(upstream) = state.config.npm.route(&path) {
         let proxy_url = upstream.url;
+        let ask = TarballAsk::parse(&path);
+        // Judged before the owner is asked anything: a copy whose trust cannot be told is not
+        // replaced from the owner (see `cached_copy_trusted`).
+        let trusted = match &ask {
+            Some(ask) => match trusted_copy(&state, ask.package()).await {
+                Ok(copy) => copy,
+                Err(e) => return trust_unknown(ask.package(), &e),
+            },
+            None => None,
+        };
         let (url, fetched) = fetch_upstream_tarball(
             &state,
             upstream.url,
             upstream.auth,
             &path,
-            TarballAsk::parse(&path).as_ref(),
+            ask.as_ref(),
+            trusted,
         )
         .await;
 
@@ -848,7 +863,8 @@ async fn handle_request(
                 e @ (ProxyError::Upstream(_)
                 | ProxyError::Network(_)
                 | ProxyError::CredentialsRefused
-                | ProxyError::RateLimited { .. }),
+                | ProxyError::RateLimited { .. }
+                | ProxyError::Refused),
             ) => {
                 tracing::warn!(registry = "npm", path = %path, error = ?e, "npm upstream failed, returning 502");
                 return StatusCode::BAD_GATEWAY.into_response();
@@ -860,8 +876,9 @@ async fn handle_request(
 }
 
 /// Fetch the tarball `ask` names from `upstream` where [`npm_links::tarball_step`] decides, with
-/// the upstream's credential: only for a version the owner's trusted packument lists, that
-/// packument fetched again once when it does not (the version may be newer than the copy).
+/// the upstream's credential: only for a version the owner's trusted packument (`trusted`, from
+/// [`trusted_copy`]) lists, that packument fetched again once when it does not (the version may be
+/// newer than the copy).
 /// Returns what the download is recorded as, with what it gave; `None` (no tarball of a version)
 /// and a version not listed are `NotFound` without a request for the tarball.
 ///
@@ -873,6 +890,7 @@ async fn fetch_upstream_tarball(
     auth: Option<crate::config::UpstreamAuth<'_>>,
     path: &str,
     ask: Option<&TarballAsk<'_>>,
+    trusted: Option<trusted::TrustedPackument>,
 ) -> (String, Result<Vec<u8>, ProxyError>) {
     let at_upstream = format!("{}/{}", upstream.trim_end_matches('/'), path);
     let Some(ask) = ask else {
@@ -880,9 +898,7 @@ async fn fetch_upstream_tarball(
     };
     let nora_npm_base = format!("{}/npm", nora_base_url(state).trim_end_matches('/'));
     let key_ok = |key: &str| crate::validation::validate_storage_key(key).is_ok();
-    let copy = trusted_copy(state, ask.package())
-        .await
-        .and_then(|copy| copy.listed_link(ask.version()));
+    let copy = trusted.and_then(|copy| copy.listed_link(ask.version()));
     let step = |refetched| {
         npm_links::tarball_step(
             ask,
@@ -996,11 +1012,20 @@ async fn fetch_following(
     }
 }
 
+/// What one single-flight revalidation of a packument came to, as its waiters receive it.
+#[derive(Clone)]
+pub(crate) enum Revalidated {
+    /// The packument the upstream gave.
+    Body(Bytes),
+    /// The guard refused where the upstream led: a waiter answers 502 and asks nothing.
+    Refused,
+}
+
 /// The client an upstream's metadata is fetched with. An upstream bound to a scope answers from
 /// its own origin only: a redirect off it is not followed, and the fetch fails with the 3xx (a
 /// 502 to the client), so neither the scope's package names nor the credential reach another
 /// origin. The default upstream follows redirects.
-fn metadata_client(state: &AppState, scoped: bool) -> &reqwest::Client {
+fn metadata_client(state: &AppState, scoped: bool) -> &crate::upstream_client::UpstreamClient {
     if scoped {
         &state.http_client_same_origin
     } else {
@@ -1011,13 +1036,17 @@ fn metadata_client(state: &AppState, scoped: bool) -> &reqwest::Client {
 /// The trusted cached packument of `package`: the copy under the upstream key, else an older
 /// release's upstream cache under the legacy key (reached for a package not published here),
 /// each trusted on its own provenance ([`trusted::TrustedPackument::at`]).
-async fn trusted_copy(state: &AppState, package: &str) -> Option<trusted::TrustedPackument> {
+/// An error: whether a copy is trusted could not be told ([`cached_copy_trusted`]).
+async fn trusted_copy(
+    state: &AppState,
+    package: &str,
+) -> Result<Option<trusted::TrustedPackument>, crate::storage::StorageError> {
     for key in [upstream_packument_key(package), legacy_cache_key(package)] {
-        if let Some(copy) = trusted::TrustedPackument::at(state, package, &key).await {
-            return Some(copy);
+        if let Some(copy) = trusted::TrustedPackument::at(state, package, &key).await? {
+            return Ok(Some(copy));
         }
     }
-    None
+    Ok(None)
 }
 
 mod trusted {
@@ -1029,21 +1058,26 @@ mod trusted {
     pub(super) struct TrustedPackument(axum::body::Bytes);
 
     impl TrustedPackument {
-        /// The copy at `key`, if [`super::cached_copy_trusted`] trusts it and it reads.
-        pub(super) async fn at(state: &AppState, package: &str, key: &str) -> Option<Self> {
-            if !super::cached_copy_trusted(state, package, key, package, None).await {
-                return None;
+        /// The copy at `key`, if [`super::cached_copy_trusted`] trusts it and it reads; its error
+        /// when whether it is trusted cannot be told.
+        pub(super) async fn at(
+            state: &AppState,
+            package: &str,
+            key: &str,
+        ) -> Result<Option<Self>, crate::storage::StorageError> {
+            if !super::cached_copy_trusted(state, package, key, package, None).await? {
+                return Ok(None);
             }
             let (Some(outcome), _) =
                 crate::registry::cached_read(state.storage.get_verified(key).await)
             else {
-                return None;
+                return Ok(None);
             };
             use nora_registry::verified::{verified_body, GateOutcome};
-            Some(Self(match outcome {
+            Ok(Some(Self(match outcome {
                 GateOutcome::Verified(blob) => verified_body(blob),
                 GateOutcome::Unpinned(blob) => blob.into_inner(),
-            }))
+            })))
         }
 
         /// The link this copy names for the tarball of `version`, if it lists that version.
@@ -1322,41 +1356,58 @@ fn provenance_record(origin: &str, data: &[u8]) -> String {
 /// was recorded, or bytes that replaced the owner's after its record was written —
 /// is treated as absent: refetched from the owner, and never served as a stale
 /// fallback when the owner is down.
+///
+/// When the published versions cannot be listed, whether the package was published here is not
+/// known: the copy is trusted only on its owner's record, which is read without a listing, and
+/// otherwise the listing's error is the answer. A caller neither replaces the copy from an
+/// upstream nor serves it then ([`trust_unknown`]).
 async fn cached_copy_trusted(
     state: &AppState,
     path: &str,
     key: &str,
     package_name: &str,
     tarball_version: Option<&str>,
-) -> bool {
+) -> Result<bool, crate::storage::StorageError> {
     let Some(scope) = npm_scope_of(path) else {
-        return true;
+        return Ok(true);
     };
     if !state.config.npm.owned_scopes().any(|owned| owned == scope) {
-        return true;
+        return Ok(true);
     }
     let published_here = match tarball_version {
-        Some(version) => state
+        Some(version) => Ok(state
             .storage
             .stat(&format!("npm/{package_name}/versions/{version}.json"))
             .await
-            .is_some(),
-        None => !state
+            .is_some()),
+        None => state
             .storage
             .list(&format!("npm/{package_name}/versions/"))
             .await
-            .unwrap_or_default()
-            .is_empty(),
+            .map(|keys| !keys.is_empty()),
     };
-    if published_here {
-        return true;
+    if matches!(published_here, Ok(true)) {
+        return Ok(true);
     }
     let Some(owner) = state.config.npm.route(path) else {
-        return false;
+        return published_here;
     };
     let recorded = state.storage.get(&origin_key(key)).await.ok();
     let pin = state.storage.pin(key).await;
-    npm_links::copy_is_owners(recorded.as_deref(), pin.as_deref(), owner.url)
+    if npm_links::copy_is_owners(recorded.as_deref(), pin.as_deref(), owner.url) {
+        return Ok(true);
+    }
+    published_here
+}
+
+/// The answer when a cached copy in an owned scope cannot be judged: the published versions of
+/// `package` could not be listed ([`cached_copy_trusted`]). 503 — npm retries it, and a lasting
+/// failure reports E503 — with the owner not asked and nothing written. The directory is named in
+/// the log only.
+fn trust_unknown(package: &str, error: &crate::storage::StorageError) -> Response {
+    let prefix = format!("npm/{package}/versions/");
+    tracing::warn!(registry = "npm", package = %package, prefix = %prefix, error = %error.operator_detail(), "npm: published versions not listed; cached copy neither trusted nor replaced");
+    crate::registry::storage_unavailable("npm", &prefix)
 }
 
 /// Whether two validator sets name the same copy: the ETag and Last-Modified. `checked` records
@@ -1832,7 +1883,7 @@ async fn published_state(storage: &crate::Storage, name: &str) -> Published {
                 .collect(),
         ),
         Err(e) => {
-            tracing::warn!(registry = "npm", package = %name, error = %e, "npm: versions listing failed");
+            tracing::warn!(registry = "npm", package = %name, prefix = %prefix, error = %e.operator_detail(), "npm: versions listing failed");
             Published::Unknown
         }
     }
@@ -2491,8 +2542,10 @@ async fn upstream_metadata(
     let mut cached = None;
     let mut read_failure = None;
     for key in [cache_key, legacy_key.as_str()] {
-        if !cached_copy_trusted(state, path, key, name, None).await {
-            continue;
+        match cached_copy_trusted(state, path, key, name, None).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => return trust_unknown(name, &e),
         }
         match crate::registry::cached_read(state.storage.get_verified(key).await) {
             (Some(outcome), _) => {
@@ -2558,8 +2611,12 @@ async fn upstream_metadata(
                 held.clone(),
             )
             .await
-            .ok()
-            .map(Bytes::from)
+            .map_or_else(
+                // The guard's refusal is the flight's outcome, shared with its waiters;
+                // any other failure publishes nothing, and a waiter asks for itself.
+                |e| matches!(e, ProxyError::Refused).then_some(Revalidated::Refused),
+                |body| Some(Revalidated::Body(Bytes::from(body))),
+            )
         };
         let refreshed = if state.config.server.proxy_coalesce {
             let budget = crate::proxy_coalesce::follower_budget(state.config.npm.proxy_timeout);
@@ -2569,6 +2626,11 @@ async fn upstream_metadata(
                 .await
         } else {
             refetch().await
+        };
+        let refreshed = match refreshed {
+            Some(Revalidated::Refused) => return crate::upstream_client::refused_response(),
+            Some(Revalidated::Body(body)) => Some(body),
+            None => None,
         };
         if let Some(refreshed) = refreshed {
             // A 304 hands back the stored copy, which names the store's own tarballs: they are
@@ -3470,10 +3532,17 @@ async fn ensure_npm_metadata_cached(state: &AppState, package_name: &str) {
     }
     let key = upstream_packument_key(package_name);
     for cached in [key.as_str(), legacy_cache_key(package_name).as_str()] {
-        if state.storage.get(cached).await.is_ok()
-            && cached_copy_trusted(state, package_name, cached, package_name, None).await
-        {
-            return;
+        if state.storage.get(cached).await.is_ok() {
+            match cached_copy_trusted(state, package_name, cached, package_name, None).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                // Whether the copy is trusted cannot be told: nothing is fetched or written, and
+                // the date stays unknown (the package is held as new).
+                Err(e) => {
+                    tracing::warn!(registry = "npm", package = %package_name, prefix = %format!("npm/{package_name}/versions/"), error = %e.operator_detail(), "npm: published versions not listed; release dates not fetched");
+                    return;
+                }
+            }
         }
     }
     // #68: never fetch an internal-namespace package's metadata upstream.
@@ -8182,6 +8251,118 @@ mod multi_upstream_tests {
                 "range must not serve it either"
             );
             assert_public_clean(&public.received_requests().await.unwrap());
+        }
+    }
+
+    /// In an owned scope a cached copy is trusted when it was published here or its owner delivered
+    /// it. When the published versions cannot be listed, NORA cannot tell the first: the copy is
+    /// neither taken for a foreign one and replaced from the owner (a published package's documents
+    /// written over from an upstream) nor served. Whichever listing of `versions/` fails — the one
+    /// the published state reads, or a later one the trust check reads — with no later listing
+    /// answering in its place, the owner is not asked, nothing is written, the listed directory is
+    /// named in the log, and a request is answered 503 without it in the body. (A tarball's release
+    /// date is looked up first, read only; the published state lists again after it and decides.)
+    /// The release dates a download fetches first are judged the same way, called on their own:
+    /// their legitimate fetch would precede a later failure within one request.
+    #[tokio::test]
+    async fn an_owned_scope_copy_whose_publication_cannot_be_listed_is_neither_replaced_nor_served()
+    {
+        let versions = "npm/@vendor/a/versions/";
+        // `None`: the release dates a tarball download fetches first, called on their own.
+        for uri in [
+            Some("/npm/@vendor%2fa"),
+            Some("/npm/@vendor/a/-/a-1.0.0.tgz"),
+            None,
+        ] {
+            let mut decided_on_failure = 0;
+            for nth in 1.. {
+                let public = public_upstream().await;
+                let private = MockServer::start().await;
+                let owner_packument = serde_json::json!({
+                    "name": "@vendor/a",
+                    "versions": { "1.0.0": { "dist": {
+                        "tarball": format!("{}/@vendor/a/-/a-1.0.0.tgz", private.uri())
+                    } } },
+                    "dist-tags": { "latest": "1.0.0" }
+                });
+                Mock::given(method("GET"))
+                    .and(path("/@vendor/a"))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_string(owner_packument.to_string()),
+                    )
+                    .mount(&private)
+                    .await;
+                Mock::given(method("GET"))
+                    .and(path("/@vendor/a/-/a-1.0.0.tgz"))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(b"OWNER-TGZ".to_vec()))
+                    .mount(&private)
+                    .await;
+                let dir = tempfile::TempDir::new().unwrap();
+                let (storage, probe) =
+                    crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+                let proxies = vendor_proxies(&public.uri(), &private.uri());
+                let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
+                    storage,
+                    move |cfg| {
+                        cfg.npm.proxies = proxies;
+                        cfg.npm.metadata_ttl = 3600;
+                        // The release dates are the `None` case: a download fetching them first
+                        // would ask the owner before a later listing fails.
+                        cfg.server.trust_upstream_dates = false;
+                    },
+                );
+                seed_squatter(&ctx, None, None).await;
+                probe.forget_mutations().await;
+                probe.fail_nth_listing_of(versions, nth).await;
+
+                let (log, guard) = crate::test_helpers::LogCapture::start();
+                let answer = match uri {
+                    Some(uri) => {
+                        let resp = send(&ctx.app, Method::GET, uri, "").await;
+                        let status = resp.status();
+                        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+                        Some((status, body))
+                    }
+                    None => {
+                        super::ensure_npm_metadata_cached(&ctx.state, "@vendor/a").await;
+                        None
+                    }
+                };
+                ctx.state.cache_writes.settled().await;
+                drop(guard);
+                let listings = probe.listings_of(versions).await;
+                if listings < nth {
+                    // Listed `versions/` fewer than `nth` times: nothing failed.
+                    break;
+                }
+                if listings > nth {
+                    // A later listing answered: the request went on with what it said.
+                    continue;
+                }
+                decided_on_failure += 1;
+                let case = format!("{uri:?}, listing {nth} failed");
+                if let Some((status, body)) = &answer {
+                    assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {body}");
+                    assert!(!body.contains(versions), "{case}: path in the body: {body}");
+                }
+                let asked = private.received_requests().await.unwrap();
+                assert!(
+                    asked.is_empty(),
+                    "{case}: the owner was asked {:?}; log:\n{}",
+                    asked
+                        .iter()
+                        .map(|r| r.url.path().to_string())
+                        .collect::<Vec<_>>(),
+                    log.text()
+                );
+                assert_eq!(probe.mutations().await, vec![], "{case}: written");
+                assert!(log.text().contains(versions), "{case}: path not logged");
+                assert_public_clean(&public.received_requests().await.unwrap());
+            }
+            assert!(
+                decided_on_failure >= 2,
+                "{uri:?}: {decided_on_failure} failed listing(s) of {versions} were the last one"
+            );
         }
     }
 
@@ -14635,6 +14816,12 @@ mod tarball_redirects {
     /// The default upstream `public` (its URL may carry userinfo) and `@vendor`'s `private`,
     /// with a Bearer token. The upstream's circuit breaker is on, at its default threshold.
     fn context(public: &str, private: &str) -> TestContext {
+        context_naming(public, private, None)
+    }
+
+    /// [`context`] with one more origin the operator names as its own: a test's storage
+    /// host reached by a name is inside, and only a named origin is fetched from there.
+    fn context_naming(public: &str, private: &str, inside: Option<String>) -> TestContext {
         let mut npm: NpmConfig = toml::from_str(&format!(
             r#"proxies = ["{public}", {{ url = "{private}", scopes = ["@vendor"], auth_bearer_env = "NORA_NPM_VENDOR_TOKEN" }}]"#
         ))
@@ -14646,6 +14833,7 @@ mod tarball_redirects {
         create_test_context_with_config(move |cfg| {
             cfg.npm.proxies = proxies;
             cfg.server.public_url = Some("http://nora.example".to_string());
+            cfg.server.upstream_inside_hosts.extend(inside);
             cfg.circuit_breaker.enabled = true;
         })
     }
@@ -14760,7 +14948,12 @@ mod tarball_redirects {
             format!("http://127.0.0.1:{port}/a"),
         ] {
             let upstream = registry(|_| redirect(&to)).await;
-            let ctx = context(&with_userinfo(&upstream), &upstream.uri());
+            // The storage host by name is the operator's own, named as such.
+            let ctx = context_naming(
+                &with_userinfo(&upstream),
+                &upstream.uri(),
+                Some(format!("http://localhost:{port}")),
+            );
             let (status, _) = get(&ctx, "/npm/pkg/-/pkg-1.0.0.tgz").await;
             assert_eq!(status, StatusCode::OK, "{to}");
         }
@@ -16438,7 +16631,7 @@ mod revalidation_1064_round3 {
         }
     }
 
-    /// Codex r4 (P1), through the handler: a 304 whose provenance read fails empties the sidecar,
+    /// Codex r4, through the handler: a 304 whose provenance read fails empties the sidecar,
     /// which held the confirmation of a copy whose body is a month old. With trusted dates off and
     /// curation enforced, a release missing from the ledger is dated by the copy. Dated by its old
     /// body it would pass the 7d gate; dated now, it is held (#1064).

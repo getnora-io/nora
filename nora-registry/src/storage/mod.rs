@@ -95,6 +95,60 @@ pub enum StorageError {
     /// refused because it has not answered since it last failed to (#1182).
     #[error("Storage unavailable: {0}")]
     Unavailable(#[from] answer::Unanswered),
+
+    /// A listing could not read part of what it walks — a directory, a directory entry or an
+    /// entry's metadata — so what it would return is not every key under the prefix. A listing
+    /// never answers in part. The message names no path, so an HTTP body built from it
+    /// shows none; [`StorageError::operator_detail`] names the directory for logs and the CLI.
+    #[error("Storage listing incomplete: a directory in the store could not be read ({kind})")]
+    ListIncomplete {
+        /// The directory or entry, relative to the store root (`.` for the root itself); for an
+        /// object store, the prefix listed.
+        dir: String,
+        kind: std::io::ErrorKind,
+        /// What an object store answered when its listing stopped before the last page; `None`
+        /// for a local store, whose directories `dir` names.
+        cause: Option<String>,
+    },
+
+    /// The store itself is not there to be read in full: its directory does not exist, is a
+    /// dangling link, is not a directory, or cannot be examined. An operation that stands for
+    /// "everything stored" (backup, migrate) refuses on it rather than take it for an empty
+    /// store. The message names no path; [`StorageError::operator_detail`] does.
+    #[error("Storage not found: the store directory is missing or not a directory ({kind})")]
+    StoreAbsent {
+        /// The store's path as configured.
+        path: String,
+        kind: std::io::ErrorKind,
+    },
+}
+
+impl StorageError {
+    /// The error as the operator reads it in a log or on the command line: for a listing that
+    /// could not read part of the store, the directory and what to do about it. Not for an
+    /// HTTP body, which names no path.
+    pub fn operator_detail(&self) -> String {
+        match self {
+            StorageError::ListIncomplete {
+                dir,
+                cause: Some(cause),
+                ..
+            } => format!(
+                "the listing of {dir} on the object store stopped before its last page \
+                 ({cause}); nothing of that listing is used"
+            ),
+            StorageError::ListIncomplete { dir, kind, .. } => format!(
+                "the store directory {dir} could not be read ({kind}); the whole store must be \
+                 readable by the user the service runs as. If it is lost+found or another \
+                 directory of the volume itself, move the store into a subdirectory of the volume"
+            ),
+            StorageError::StoreAbsent { path, kind } => format!(
+                "the store {path} is missing or not a directory ({kind}); check storage.path and \
+                 that its volume is mounted"
+            ),
+            other => other.to_string(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -117,6 +171,19 @@ fn registry_label(key: &str) -> &str {
 
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+pub(crate) fn integrity_violation(key: &str, expected: &str, actual: &str) -> StorageError {
+    STORAGE_OPERATIONS
+        .with_label_values(&["get", "integrity_fail"])
+        .inc();
+    tracing::error!(
+        key = %key,
+        expected = %expected,
+        actual = %actual,
+        "INTEGRITY VIOLATION: refusing to serve tampered artifact"
+    );
+    StorageError::IntegrityViolation
 }
 
 /// Whether another NORA server is running on this storage, as a maintenance command run
@@ -173,6 +240,13 @@ pub trait StorageBackend: Send + Sync {
     async fn delete(&self, key: &str) -> Result<()>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
     async fn stat(&self, key: &str) -> Option<FileMeta>;
+    /// The size/mtime of exactly the object a listing names `key`, never of another physical
+    /// object a read would fall back to (an object store's pre-#534 `_at_` copy). `None` when
+    /// the store says it is absent or does not answer: for a caller that acts on an age, both
+    /// mean the age is unknown. Backends without such a fallback answer as [`stat`](Self::stat).
+    async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        self.stat(key).await
+    }
     /// List keys under `prefix` together with their size/mtime.
     ///
     /// Returns the metadata the listing already carries instead of forcing a
@@ -200,6 +274,14 @@ pub trait StorageBackend: Send + Sync {
         })
     }
     async fn health_check(&self) -> bool;
+    /// Whether the store itself is there to be read in full, for an operation that stands for
+    /// "everything stored" — a backup that replaces the last archive, a migration that fills a
+    /// destination. The local backend requires its directory to exist and be a directory (a
+    /// missing one, a dangling link, a file are refusals, not an empty store); backends
+    /// whose listing already fails on a missing store (an object store's bucket) answer Ok.
+    async fn require_present(&self) -> Result<()> {
+        Ok(())
+    }
     /// Total size of all stored artifacts in bytes
     async fn total_size(&self) -> u64;
     fn backend_name(&self) -> &'static str;
@@ -458,18 +540,7 @@ impl Storage {
             Ok(actual) if actual == expected => Ok((data, recorded)),
             // Genuine hash mismatch — tampering or at-rest corruption.
             // Fail-closed: never serve the tampered bytes (#582).
-            Ok(actual) => {
-                STORAGE_OPERATIONS
-                    .with_label_values(&["get", "integrity_fail"])
-                    .inc();
-                tracing::error!(
-                    key = %key,
-                    expected = %expected,
-                    actual = %actual,
-                    "INTEGRITY VIOLATION: refusing to serve tampered artifact"
-                );
-                Err(StorageError::IntegrityViolation)
-            }
+            Ok(actual) => Err(integrity_violation(key, &expected, &actual)),
             // Verification task itself panicked. We cannot prove the bytes are
             // intact, so fail closed too — a crashed verifier must not become an
             // integrity bypass (#582).
@@ -676,6 +747,20 @@ impl Storage {
         meta
     }
 
+    /// The size/mtime of exactly the listed object `key`, see [`StorageBackend::stat_exact`].
+    /// A modification time of 0 is no time: S3's client puts the Unix epoch in place of a
+    /// `Last-Modified` the answer lacks, so such an answer is `None`, as an unanswered one.
+    pub async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        if validate_storage_key(key).is_err() {
+            return None;
+        }
+        let meta = self.inner.stat_exact(key).await.filter(|m| m.modified > 0);
+        STORAGE_OPERATIONS
+            .with_label_values(&["stat", if meta.is_some() { "ok" } else { "miss" }])
+            .inc();
+        meta
+    }
+
     /// Startup housekeeping, see [`StorageBackend::prepare`].
     pub async fn prepare(&self) {
         self.inner.prepare().await
@@ -697,6 +782,11 @@ impl Storage {
 
     pub fn backend_name(&self) -> &'static str {
         self.inner.backend_name()
+    }
+
+    /// The store is there to be read in full, see [`StorageBackend::require_present`].
+    pub async fn require_present(&self) -> Result<()> {
+        self.inner.require_present().await
     }
 
     /// The recorded SHA-256 pin for a storage key, or `None` when the object
@@ -2092,6 +2182,7 @@ mod tests {
         "recorded",
         "repin",
         "stat",
+        "stat_exact",
         "transfer",
     ];
 
@@ -2141,6 +2232,7 @@ mod tests {
                     ),
                     ("copy", copy_to && copy_from),
                     ("stat", s.stat(key).await.is_none()),
+                    ("stat_exact", s.stat_exact(key).await.is_none()),
                     ("pin", s.pin(key).await.is_none()),
                     ("recorded", s.recorded(key).await == Recorded::default()),
                     ("transfer", refused(&s.transfer(key, s).await)),

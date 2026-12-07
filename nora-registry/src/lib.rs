@@ -21,6 +21,7 @@
 )]
 //! NORA Registry — library interface for fuzzing and testing
 
+pub mod address_class;
 pub mod annotations;
 pub mod npm_links;
 pub mod pypi_files;
@@ -283,6 +284,7 @@ mod one_implementation_tests {
     /// The modules of their own files this file declares: the code they hold is compiled once,
     /// for the server and the fuzz targets alike.
     const SHARED: &[&str] = &[
+        "address_class",
         "annotations",
         "npm_links",
         "pypi_files",

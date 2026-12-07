@@ -35,6 +35,17 @@ pub struct ServerConfig {
     /// package just cached will be quarantined for `min_release_age`.
     #[serde(default = "default_trust_upstream_dates")]
     pub trust_upstream_dates: bool,
+    /// Whether an upstream may send NORA to an address that is not globally reachable:
+    /// `refuse` (default) or `allow` (the transport before the guard, for a rollback).
+    #[serde(default = "default_upstream_inside")]
+    pub upstream_inside: String,
+    /// Inside origins (`scheme://host:port`) and CIDRs (literals only) the operator names as
+    /// its own, beyond the upstream URLs it configured.
+    #[serde(default)]
+    pub upstream_inside_hosts: Vec<String>,
+    /// The network's NAT64 prefixes (RFC 6052 lengths), whose addresses carry an IPv4 one.
+    #[serde(default)]
+    pub nat64_prefixes: Vec<String>,
     /// Seconds in-flight requests get to finish after SIGTERM/SIGINT before the
     /// connections still open are closed and shutdown continues (#1016). A client that
     /// stops reading could otherwise hold the process until the orchestrator kills it,
@@ -90,6 +101,10 @@ pub(super) fn default_proxy_coalesce() -> bool {
     true
 }
 
+pub(super) fn default_upstream_inside() -> String {
+    "refuse".to_string()
+}
+
 pub(super) fn default_trust_upstream_dates() -> bool {
     false
 }
@@ -138,6 +153,9 @@ impl Default for ServerConfig {
             max_connections: default_max_connections(),
             maintenance_stall_secs: default_maintenance_stall_secs(),
             trust_upstream_dates: default_trust_upstream_dates(),
+            upstream_inside: default_upstream_inside(),
+            upstream_inside_hosts: Vec::new(),
+            nat64_prefixes: Vec::new(),
         }
     }
 }
@@ -218,6 +236,25 @@ impl ServerConfig {
         }
         if let Ok(val) = env::var("NORA_PORT") {
             super::parse_env_warn("NORA_PORT", &val, &mut self.port);
+        }
+        if let Ok(val) = env::var("NORA_UPSTREAM_INSIDE") {
+            self.upstream_inside = val.trim().to_ascii_lowercase();
+        }
+        for (var, field) in [
+            (
+                "NORA_UPSTREAM_INSIDE_HOSTS",
+                &mut self.upstream_inside_hosts,
+            ),
+            ("NORA_NAT64_PREFIXES", &mut self.nat64_prefixes),
+        ] {
+            if let Ok(val) = env::var(var) {
+                *field = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
         }
         if let Ok(val) = env::var("NORA_PUBLIC_URL") {
             self.public_url = if val.is_empty() { None } else { Some(val) };

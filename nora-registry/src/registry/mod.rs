@@ -22,6 +22,7 @@ mod pypi;
 pub(crate) mod range;
 pub(crate) mod raw;
 pub(crate) mod rpm;
+mod spool;
 pub(crate) mod terraform;
 
 // Cross-registry regression suite for namespace isolation on metadata paths (#732).
@@ -113,6 +114,50 @@ pub(crate) fn remove_stale_temp_files(dir: &std::path::Path, max_age: Duration) 
     removed
 }
 
+/// Where streamed raw uploads and the upstream downloads of rpm and deb packages are written
+/// before commit, under the storage path.
+const STREAM_TEMP_SUBDIR: &str = "tmp/streams";
+
+/// Idle age after which a streamed temp file is an orphan: the same bound as Docker proxy temp
+/// files (#580).
+const STREAM_TEMP_MAX_AGE: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Remove streamed temp files orphaned by a crash mid-transfer (SIGKILL, OOM) or a failed
+/// commit — nothing else ever removes them. Called at startup and every 5 minutes; a transfer in
+/// progress keeps writing its file, so it is never this old.
+pub fn cleanup_stream_temp_dir(data_dir: &str) {
+    let dir = std::path::PathBuf::from(data_dir).join(STREAM_TEMP_SUBDIR);
+    let removed = remove_stale_temp_files(&dir, STREAM_TEMP_MAX_AGE);
+    if removed > 0 {
+        tracing::info!(removed, dir = %dir.display(), "Cleaned up stale streamed temp files");
+    }
+}
+
+/// Temp directory for streamed uploads and upstream downloads, created on demand. Lives inside
+/// the storage path so the local backend's commit is a same-filesystem rename.
+pub(crate) fn stream_temp_dir(data_dir: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(data_dir).join(STREAM_TEMP_SUBDIR);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::error!(path = %dir.display(), error = %e, "failed to create streamed temp directory");
+    }
+    dir
+}
+
+/// 413 for an upstream file of `registry` above `limit`, its `max_file_size`.
+pub(crate) fn upstream_too_large(registry: &'static str, url: &str, limit: u64) -> Response {
+    tracing::warn!(
+        registry,
+        url,
+        limit,
+        "upstream file exceeds {registry}.max_file_size, not stored"
+    );
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("Upstream file is larger than {registry}.max_file_size ({limit} bytes)"),
+    )
+        .into_response()
+}
+
 /// 405 Method Not Allowed with `Allow` header (RFC 9110 §15.5.6).
 pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, allow)]).into_response()
@@ -136,7 +181,7 @@ pub(crate) async fn read_json_sidecars<T: serde::de::DeserializeOwned>(
     let keys = storage
         .list(prefix)
         .await
-        .map_err(|e| format!("list sidecars: {e}"))?;
+        .map_err(|e| format!("list sidecars: {}", e.operator_detail()))?;
     futures::stream::iter(keys)
         .map(|key| async move {
             let data = storage
@@ -220,6 +265,9 @@ pub(crate) enum ProxyError {
         retry_after: u64,
         until: tokio::time::Instant,
     },
+    /// The guard refused the destination an upstream gave: final for the request — no
+    /// retry, no next upstream, no stale copy; 502, and the breaker is left as it was.
+    Refused,
 }
 
 /// The `Authorization` value for an upstream request, built before the breaker is
@@ -250,6 +298,9 @@ fn upstream_auth_header(
 /// shortest `Retry-After` among them, since clients retry a 429 and not a 5xx (#1191).
 #[derive(Debug, Default)]
 pub(crate) struct UpstreamMiss {
+    /// An upstream sent NORA where the guard refuses to go: decides the miss over every other
+    /// answer (502).
+    guard_refused: bool,
     not_found: bool,
     failed: bool,
     refused: bool,
@@ -268,6 +319,12 @@ impl UpstreamMiss {
         miss
     }
 
+    /// Whether an upstream sent NORA where the guard refuses to go: the miss is then final
+    /// for every request that shares it.
+    pub(crate) fn guard_refused(&self) -> bool {
+        self.guard_refused
+    }
+
     /// Record one upstream's answer. Any 4xx is an answer, even where a fetch reports it as
     /// `Upstream(4xx)` rather than `NotFound` (Docker manifests); 5xx and network errors are
     /// failures; a refused credential and an open breaker are kinds of their own.
@@ -281,6 +338,7 @@ impl UpstreamMiss {
                 self.open.get_or_insert_with(|| key.clone());
             }
             ProxyError::RateLimited { key, until, .. } => self.limit(key, *until),
+            ProxyError::Refused => self.guard_refused = true,
         }
     }
 
@@ -305,6 +363,7 @@ impl UpstreamMiss {
         for (key, until) in &asked.limited {
             self.limit(key, *until);
         }
+        self.guard_refused |= asked.guard_refused;
         if asked.failed || asked.refused || asked.open.is_some() {
             self.failed |= asked.failed;
             self.refused |= asked.refused;
@@ -327,6 +386,7 @@ impl UpstreamMiss {
     /// the repository as absent.
     pub(crate) fn for_listing(&self) -> UpstreamMiss {
         UpstreamMiss {
+            guard_refused: self.guard_refused,
             not_found: false,
             failed: self.failed,
             refused: self.refused,
@@ -339,7 +399,9 @@ impl UpstreamMiss {
     /// upstream said "not found" or none was asked; otherwise 503 when one was skipped for its
     /// open breaker, 502 when every one failed or refused NORA's credentials.
     pub(crate) fn status(&self) -> StatusCode {
-        if !self.limited.is_empty() {
+        if self.guard_refused {
+            StatusCode::BAD_GATEWAY
+        } else if !self.limited.is_empty() {
             StatusCode::TOO_MANY_REQUESTS
         } else if self.not_found {
             StatusCode::NOT_FOUND
@@ -533,7 +595,7 @@ pub(crate) fn local_copy_unreadable(
         )
             .into_response();
     }
-    tracing::warn!(registry, key, error = %error, "storage read failed");
+    tracing::warn!(registry, key, error = %error.operator_detail(), "storage read failed");
     storage_unavailable(registry, key)
 }
 
@@ -598,7 +660,7 @@ pub(crate) enum Hopped {
 /// [`proxy_fetch`] of one URL of a redirect chain: a redirect the client hands back is the
 /// answer, [`Hopped::Redirect`].
 pub(crate) async fn proxy_fetch_hop(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -622,7 +684,7 @@ pub(crate) async fn proxy_fetch_hop(
 
 #[allow(clippy::too_many_arguments)]
 async fn proxy_fetch_core<T, F, Fut>(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -693,7 +755,7 @@ impl Retry {
 /// unfollowed is answered by `redirected` when it makes something of it, else an `Upstream`
 /// error of its status.
 async fn proxy_fetch_core_with<T, F, Fut, R>(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     (timeout, retry, on_429): (Duration, Retry, On429),
     auth: Option<UpstreamAuth<'_>>,
@@ -759,10 +821,20 @@ where
                     UPSTREAM_REQUEST_DURATION
                         .with_label_values(&[registry_str, "3xx"])
                         .observe(elapsed);
-                    // The upstream answered, and pointed elsewhere: not asked again, and alive
-                    // to the breaker. What follows is the caller's.
-                    cb.record_alive(&cb_key, probe);
-                    return redirected(&response).ok_or(ProxyError::Upstream(status));
+                    // The upstream answered, and pointed elsewhere: not asked again. A hop the
+                    // caller walks on (a chain NORA follows itself) is no outcome of the upstream:
+                    // the probe slot is given back as it was, and the chain's last answer decides.
+                    // A 3xx that ends the request is an answer: alive.
+                    return match redirected(&response) {
+                        Some(next) => {
+                            cb.release_probe(&cb_key, probe);
+                            Ok(next)
+                        }
+                        None => {
+                            cb.record_alive(&cb_key, probe);
+                            Err(ProxyError::Upstream(status))
+                        }
+                    };
                 }
                 if (400..500).contains(&status) {
                     UPSTREAM_REQUEST_DURATION
@@ -819,6 +891,12 @@ where
             }
             Err(e) => {
                 let elapsed = upstream_start.elapsed().as_secs_f64();
+                if e.is_refused() {
+                    // Not the upstream failing: the guard's refusal. Not sent again, and the
+                    // breaker neither records it nor keeps the probe slot.
+                    cb.release_probe(&cb_key, probe);
+                    return Err(ProxyError::Refused);
+                }
                 let status_label = if e.is_timeout() { "timeout" } else { "error" };
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
@@ -839,7 +917,7 @@ where
 
 /// Fetch binary content from upstream proxy with timeout and 1 retry.
 pub(crate) async fn proxy_fetch(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -861,7 +939,7 @@ pub(crate) async fn proxy_fetch(
 
 /// [`proxy_fetch`] with what an upstream `429` is chosen by the caller (#1325).
 pub(crate) async fn proxy_fetch_on_429(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -884,11 +962,33 @@ pub(crate) async fn proxy_fetch_on_429(
     .await
 }
 
+pub(crate) async fn proxy_fetch_response(
+    client: &crate::upstream_client::UpstreamClient,
+    url: &str,
+    timeout: Duration,
+    auth: Option<UpstreamAuth<'_>>,
+    (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
+) -> Result<reqwest::Response, ProxyError> {
+    proxy_fetch_core_with(
+        client,
+        url,
+        (timeout, Retry::Once, On429::NotFound),
+        auth,
+        None,
+        (
+            |r: reqwest::Response| std::future::ready(Ok(r)),
+            |_: &reqwest::Response| None,
+        ),
+        (cb, scope),
+    )
+    .await
+}
+
 /// [`proxy_fetch_text`] with the retry the caller chooses: a caller that
 /// answers from a stored copy when the upstream fails asks it once ([`Retry::Never`]), so the copy
 /// comes within one timeout (#1230).
 pub(crate) async fn proxy_fetch_text_with_retry(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     (timeout, retry): (Duration, Retry),
     auth: Option<UpstreamAuth<'_>>,
@@ -913,7 +1013,7 @@ pub(crate) async fn proxy_fetch_text_with_retry(
 
 /// Fetch text content from upstream proxy with timeout and 1 retry.
 pub(crate) async fn proxy_fetch_text(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -958,167 +1058,472 @@ pub(crate) fn rpm_upstream_path_ok(path: &str) -> bool {
     path_bytes_within(path, b"-_+~:^")
 }
 
-/// One pull-through download for a per-repo proxied rpm/deb repository.
-///
-/// Shared by `rpm::download` and `deb::download` — the flow is the Maven proxy
-/// flow minus name-based curation (a proxied repo is declared in config and
-/// disjoint from hosted repos, so dependency-confusion gating does not apply;
-/// the digest quarantine still gates immutable packages):
-/// fresh-cache serve → upstream fetch → background cache → stale fallback.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn repo_proxy_download(
+pub(crate) struct RepoProxyFile<'a> {
+    pub(crate) state: &'a AppState,
+    pub(crate) registry: &'static str,
+    pub(crate) rt: crate::registry_type::RegistryType,
+    pub(crate) display: String,
+    pub(crate) key: String,
+    pub(crate) url: String,
+    pub(crate) auth: Option<UpstreamAuth<'a>>,
+    pub(crate) timeout_secs: u64,
+    pub(crate) content_type: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum RepoPull {
+    CacheHit,
+    ProxyFetch,
+}
+
+pub(crate) type PackageFill = futures::future::Shared<tokio::sync::oneshot::Receiver<Filled>>;
+
+#[derive(Clone)]
+pub(crate) enum Filled {
+    Stored,
+    Unstored(std::sync::Arc<Spooled>),
+    Refused(Refusal),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Refusal {
+    TooLarge,
+    Unfetched,
+    NotStored,
+}
+
+pub(crate) struct Spooled {
+    path: std::path::PathBuf,
+    sha256: String,
+    guard: TempFileGuard,
+}
+
+struct Download {
+    response: reqwest::Response,
+    spool: spool::SpoolFile,
+    sender: tokio::sync::oneshot::Sender<Filled>,
+    store: bool,
+}
+
+type StoredReader = (
+    u64,
+    Option<String>,
+    std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+);
+
+impl RepoProxyFile<'_> {
+    pub(crate) async fn metadata(self, ttl: i64) -> Response {
+        let state = self.state;
+        let cached = state.storage.get(&self.key).await.ok();
+        if let Some(data) = &cached {
+            let modified = state.storage.stat(&self.key).await.map(|m| m.modified);
+            if crate::cache_ttl::mutable_ref_fresh(true, ttl, modified) {
+                self.record(RepoPull::CacheHit);
+                return metadata_response(self.content_type, data.clone());
+            }
+        }
+        match proxy_fetch(
+            &state.http_client,
+            &self.url,
+            Duration::from_secs(self.timeout_secs),
+            self.auth,
+            &state.circuit_breaker,
+            self.rt,
+        )
+        .await
+        {
+            Ok(data) => {
+                let data = Bytes::from(data);
+                self.record(RepoPull::ProxyFetch);
+                state.spawn_cache(self.registry, self.key, data.clone());
+                metadata_response(self.content_type, data)
+            }
+            Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+            Err(e) => match cached {
+                Some(data) => {
+                    tracing::warn!(registry = self.registry, url = %self.url, error = ?e, "upstream failed, serving stale cached copy");
+                    let mut response = metadata_response(self.content_type, data);
+                    response.headers_mut().insert(
+                        header::HeaderName::from_static("x-nora-stale"),
+                        header::HeaderValue::from_static("true"),
+                    );
+                    response
+                }
+                None => self.unfetched(e),
+            },
+        }
+    }
+
+    pub(crate) async fn package(self, max_file_size: u64) -> Response {
+        if let Ok((len, recorded, reader)) = self.state.storage.get_reader(&self.key).await {
+            self.record(RepoPull::CacheHit);
+            return self
+                .serve_stored((len, recorded.sha256, reader), "cache")
+                .await;
+        }
+        let filled = match self.fill(max_file_size).await {
+            Ok(filled) => filled,
+            Err(response) => return response,
+        };
+        match filled {
+            Filled::Stored => match self.state.storage.get_reader(&self.key).await {
+                Ok((len, recorded, reader)) => {
+                    self.record(RepoPull::ProxyFetch);
+                    self.serve_stored((len, recorded.sha256, reader), &self.url)
+                        .await
+                }
+                Err(e) => {
+                    tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to read stored upstream package");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            },
+            Filled::Unstored(spooled) => {
+                self.record(RepoPull::ProxyFetch);
+                self.serve_spooled(&spooled).await
+            }
+            Filled::Refused(Refusal::TooLarge) => {
+                upstream_too_large(self.registry, &self.url, max_file_size)
+            }
+            Filled::Refused(Refusal::Unfetched) => StatusCode::NOT_FOUND.into_response(),
+            Filled::Refused(Refusal::NotStored) => {
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+
+    fn record(&self, pull: RepoPull) {
+        use crate::activity_log::{ActionType, ActivityEntry};
+        let (action, source, audit) = match pull {
+            RepoPull::CacheHit => {
+                self.state.metrics.record_cache_hit(self.registry);
+                (ActionType::CacheHit, "CACHE", "cache_hit")
+            }
+            RepoPull::ProxyFetch => {
+                self.state.metrics.record_cache_miss(self.registry);
+                (ActionType::ProxyFetch, "PROXY", "proxy_fetch")
+            }
+        };
+        self.state.metrics.record_download(self.registry);
+        self.state.activity.push(ActivityEntry::new(
+            action,
+            self.display.clone(),
+            self.rt,
+            source,
+        ));
+        self.state.audit.log(crate::audit::AuditEntry::new(
+            audit,
+            "proxy",
+            "",
+            self.registry,
+            "",
+        ));
+    }
+
+    fn unfetched(&self, e: ProxyError) -> Response {
+        match e {
+            ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
+            e => {
+                tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed with no cached copy");
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
+    }
+
+    fn quarantine(&self) -> (crate::digest_quarantine::QuarantineMode, i64) {
+        let scoped = match self.registry {
+            "rpm" => &self.state.config.curation.rpm,
+            _ => &self.state.config.curation.deb,
+        };
+        let global = &self.state.config.curation;
+        crate::digest_quarantine::resolve_global(
+            scoped.quarantine.as_ref().or(global.quarantine.as_ref()),
+            scoped
+                .quarantine_ttl
+                .as_deref()
+                .or(global.quarantine_ttl.as_deref()),
+        )
+    }
+
+    fn held(&self, sha256: &str, upstream: &str) -> Option<Response> {
+        let (mode, secs) = self.quarantine();
+        crate::digest_quarantine::proxy_gate_sha256(
+            &self.state.digest_store,
+            self.registry,
+            sha256,
+            &mode,
+            secs,
+            upstream,
+            None,
+        )
+    }
+
+    async fn serve_stored(&self, (len, pin, reader): StoredReader, upstream: &str) -> Response {
+        let off = matches!(
+            self.quarantine().0,
+            crate::digest_quarantine::QuarantineMode::Off
+        );
+        let stored = match pin {
+            pin if off => (len, pin, reader),
+            Some(pin) => match self.held(&pin, upstream) {
+                Some(held) => return held,
+                None => (len, Some(pin), reader),
+            },
+            None => match self.hash_then_reopen(reader, upstream).await {
+                Ok(stored) => stored,
+                Err(response) => return response,
+            },
+        };
+        self.package_response(stored)
+    }
+
+    async fn hash_then_reopen(
+        &self,
+        reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        upstream: &str,
+    ) -> Result<StoredReader, Response> {
+        let failed = |e: &dyn std::fmt::Display| {
+            tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to read stored upstream package");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        };
+        let sha256 = sha256_of_reader(reader).await.map_err(|e| failed(&e))?;
+        if let Some(held) = self.held(&sha256, upstream) {
+            return Err(held);
+        }
+        self.state
+            .storage
+            .get_reader(&self.key)
+            .await
+            .map(|(len, recorded, reader)| (len, recorded.sha256, reader))
+            .map_err(|e| failed(&e))
+    }
+
+    async fn serve_spooled(&self, spooled: &Spooled) -> Response {
+        if let Some(held) = self.held(&spooled.sha256, &self.url) {
+            return held;
+        }
+        let opened = match tokio::fs::File::open(&spooled.path).await {
+            Ok(file) => file.metadata().await.map(|meta| (meta.len(), file)),
+            Err(e) => Err(e),
+        };
+        let (len, file) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to open upstream package temp file");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        self.package_response((len, Some(spooled.sha256.clone()), Box::pin(file)))
+    }
+
+    fn package_response(&self, (len, pin, reader): StoredReader) -> Response {
+        let body = nora_registry::verified::stream_body(
+            nora_registry::verified::verify_while_streaming(reader, pin, self.key.clone()),
+        );
+        (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static(self.content_type),
+                ),
+                (header::CONTENT_LENGTH, header::HeaderValue::from(len)),
+            ],
+            body,
+        )
+            .into_response()
+    }
+
+    async fn fill(&self, limit: u64) -> Result<Filled, Response> {
+        let mut refusal = None;
+        let asked = async {
+            self.ask(limit)
+                .await
+                .map_err(|response| refusal = Some(response))
+                .ok()
+        };
+        let flight = if self.state.config.server.proxy_coalesce {
+            let budget = crate::proxy_coalesce::follower_budget(self.timeout_secs);
+            self.state
+                .package_fills
+                .leased(&self.key, self.registry, budget, || asked)
+                .await
+        } else {
+            asked
+                .await
+                .map(|(value, own)| crate::proxy_coalesce::Flight::Alone { value, own })
+        };
+        let filled = match flight {
+            Some(crate::proxy_coalesce::Flight::Leader { value, own, lease }) => {
+                self.spawn_fill(own, limit, Some(lease));
+                value
+            }
+            Some(crate::proxy_coalesce::Flight::Alone { value, own }) => {
+                self.spawn_fill(own, limit, None);
+                value
+            }
+            Some(crate::proxy_coalesce::Flight::Follower(value)) => value,
+            None => {
+                return Err(
+                    refusal.unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                )
+            }
+        };
+        filled.await.map_err(|e| {
+            tracing::error!(registry = self.registry, key = %self.key, error = %e, "upstream package download ended with no result");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+    }
+
+    async fn ask(&self, limit: u64) -> Result<(PackageFill, Download), Response> {
+        let response = proxy_fetch_response(
+            &self.state.http_client,
+            &self.url,
+            Duration::from_secs(self.timeout_secs),
+            self.auth,
+            (&self.state.circuit_breaker, self.rt.into()),
+        )
+        .await
+        .map_err(|e| self.unfetched(e))?;
+        if response.content_length().is_some_and(|len| len > limit) {
+            return Err(upstream_too_large(self.registry, &self.url, limit));
+        }
+        let spool =
+            match spool::SpoolFile::create(&stream_temp_dir(&self.state.config.storage.path)).await
+            {
+                Ok(spool) => spool,
+                Err(e) => return Err(self.pass_through(response, limit, &e)),
+            };
+        let (sender, filled) = tokio::sync::oneshot::channel();
+        let download = Download {
+            response,
+            spool,
+            sender,
+            store: !crate::skip_cache_write(&self.key),
+        };
+        Ok((futures::FutureExt::shared(filled), download))
+    }
+
+    fn pass_through(&self, response: reqwest::Response, limit: u64, e: &ProxyError) -> Response {
+        if !matches!(
+            self.quarantine().0,
+            crate::digest_quarantine::QuarantineMode::Off
+        ) {
+            tracing::error!(registry = self.registry, key = %self.key, error = ?e, "Failed to create upstream package temp file");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        tracing::error!(registry = self.registry, key = %self.key, error = ?e, "Failed to create upstream package temp file, serving the package from the upstream, not stored");
+        self.record(RepoPull::ProxyFetch);
+        let length = response.content_length();
+        let mut sent: u64 = 0;
+        let body = Body::from_stream(response.bytes_stream().map(move |chunk| {
+            let chunk = chunk.map_err(std::io::Error::other)?;
+            sent = sent.saturating_add(chunk.len() as u64);
+            if sent > limit {
+                return Err(std::io::Error::other("upstream body passes max_file_size"));
+            }
+            Ok(chunk)
+        }));
+        let mut response = (
+            [(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static(self.content_type),
+            )],
+            body,
+        )
+            .into_response();
+        if let Some(length) = length {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, header::HeaderValue::from(length));
+        }
+        response
+    }
+
+    fn spawn_fill(
+        &self,
+        download: Download,
+        limit: u64,
+        lease: Option<crate::proxy_coalesce::Lease<PackageFill>>,
+    ) {
+        let state = self.state.clone();
+        let (key, registry) = (self.key.clone(), self.registry);
+        self.state.cache_writes.spawn(registry, async move {
+            let Download {
+                response,
+                spool,
+                sender,
+                store,
+            } = download;
+            let filled =
+                fill_package(&state, (registry, &key), (response, spool, limit), store).await;
+            drop(lease);
+            let _ = sender.send(filled);
+        });
+    }
+}
+
+async fn fill_package(
     state: &AppState,
-    registry: &'static str,
-    rt: crate::registry_type::RegistryType,
-    display: String,
-    key: String,
-    url: String,
-    auth: Option<UpstreamAuth<'_>>,
-    timeout_secs: u64,
-    metadata_ttl: i64,
-    immutable: bool,
-    content_type: &'static str,
-) -> Response {
-    use crate::activity_log::{ActionType, ActivityEntry};
-    use crate::audit::AuditEntry;
-
-    let q_override = match registry {
-        "rpm" => &state.config.curation.rpm,
-        _ => &state.config.curation.deb,
-    };
-    let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-        q_override
-            .quarantine
-            .as_ref()
-            .or(state.config.curation.quarantine.as_ref()),
-        q_override
-            .quarantine_ttl
-            .as_deref()
-            .or(state.config.curation.quarantine_ttl.as_deref()),
-    );
-
-    let serve = |data: Bytes| {
-        let mut builder = axum::http::Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type);
-        if !immutable {
-            builder = builder.header(header::CACHE_CONTROL, "no-cache");
+    (registry, key): (&'static str, &str),
+    (response, spool, limit): (reqwest::Response, spool::SpoolFile, u64),
+    store: bool,
+) -> Filled {
+    let spool::SpoolFile { path, file, guard } = spool;
+    let sha256 = match spool::write_spool(response, file, limit).await {
+        Ok(sha256) => sha256,
+        Err(spool::Unspooled::TooLarge) => return Filled::Refused(Refusal::TooLarge),
+        Err(spool::Unspooled::Upstream(e)) => {
+            tracing::warn!(registry, key, error = %e, "upstream package download broke off, not stored");
+            return Filled::Refused(Refusal::Unfetched);
         }
-        builder.body(Body::from(data)).expect("valid response")
-    };
-
-    let cached = state.storage.get(&key).await.ok();
-    let cache_fresh = match &cached {
-        None => false,
-        Some(_) if immutable => true,
-        Some(_) => {
-            let modified = state.storage.stat(&key).await.map(|m| m.modified);
-            crate::cache_ttl::mutable_ref_fresh(true, metadata_ttl, modified)
+        Err(spool::Unspooled::Disk(e)) => {
+            tracing::error!(registry, key, error = %e, "Failed to write upstream package temp file");
+            return Filled::Refused(Refusal::NotStored);
         }
     };
-
-    if let Some(ref data) = cached {
-        if cache_fresh {
-            state.metrics.record_download(registry);
-            state.metrics.record_cache_hit(registry);
-            state.activity.push(ActivityEntry::new(
-                ActionType::CacheHit,
-                display,
-                rt,
-                "CACHE",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("cache_hit", "proxy", "", registry, ""));
-            // Quarantine only immutable packages — metadata is rewritten
-            // upstream on every sync and its digest would change forever.
-            if immutable {
-                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                    &state.digest_store,
-                    registry,
-                    data,
-                    &q_mode,
-                    q_secs,
-                    "cache",
-                    None,
-                ) {
-                    return resp;
-                }
-            }
-            return serve(data.clone()).into_response();
-        }
+    let mut spooled = Spooled {
+        path,
+        sha256,
+        guard,
+    };
+    if !store {
+        return Filled::Unstored(std::sync::Arc::new(spooled));
     }
-
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(timeout_secs),
-        auth,
-        &state.circuit_breaker,
-        rt,
-    )
-    .await
+    let lock = state.publish_lock(key);
+    let _held = lock.lock().await;
+    if state.storage.stat(key).await.is_some() {
+        return Filled::Stored;
+    }
+    match state
+        .storage
+        .put_from_path(
+            key,
+            &spooled.path,
+            Some(&spooled.sha256),
+            &nora_registry::annotations::Annotations::default(),
+        )
+        .await
     {
-        Ok(data) => {
-            let data = Bytes::from(data);
-            state.metrics.record_download(registry);
-            state.metrics.record_cache_miss(registry);
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                display,
-                rt,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", registry, ""));
-            if immutable {
-                state.spawn_cache_immutable(registry, key, data.clone());
-                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                    &state.digest_store,
-                    registry,
-                    &data,
-                    &q_mode,
-                    q_secs,
-                    &url,
-                    None,
-                ) {
-                    return resp;
-                }
-            } else {
-                state.spawn_cache(registry, key, data.clone());
-            }
-            serve(data).into_response()
+        Ok(()) => {
+            spooled.guard.disarm();
+            state.repo_index.invalidate(registry);
+            Filled::Stored
         }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
         Err(e) => {
-            // Upstream failed — serve the stale cached copy if we have one.
-            if let Some(data) = cached {
-                tracing::warn!(registry, url = %url, error = ?e, "upstream failed, serving stale cached copy");
-                if immutable {
-                    if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                        &state.digest_store,
-                        registry,
-                        &data,
-                        &q_mode,
-                        q_secs,
-                        "cache-stale",
-                        None,
-                    ) {
-                        return resp;
-                    }
-                }
-                let mut response = serve(data).into_response();
-                response.headers_mut().insert(
-                    header::HeaderName::from_static("x-nora-stale"),
-                    header::HeaderValue::from_static("true"),
-                );
-                return response;
-            }
-            tracing::debug!(registry, url = %url, error = ?e, "proxy fetch failed with no cached copy");
-            StatusCode::NOT_FOUND.into_response()
+            tracing::error!(registry, key, error = %e, "Failed to store upstream package, serving the downloaded file");
+            Filled::Unstored(std::sync::Arc::new(spooled))
         }
     }
+}
+
+fn metadata_response(content_type: &'static str, data: Bytes) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        data,
+    )
+        .into_response()
 }
 
 /// Forward a POST (request body + an allowlist of headers) to an upstream and
@@ -1135,7 +1540,7 @@ pub(crate) async fn repo_proxy_download(
 /// `fwd_headers` (allowlist). The body is not inspected or decompressed here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn proxy_forward_post(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -1211,6 +1616,12 @@ pub(crate) async fn proxy_forward_post(
             }
             Err(e) => {
                 let elapsed = upstream_start.elapsed().as_secs_f64();
+                if e.is_refused() {
+                    // Not the upstream failing: the guard's refusal. Not sent again, and the
+                    // breaker neither records it nor keeps the probe slot.
+                    cb.release_probe(&cb_key, probe);
+                    return Err(ProxyError::Refused);
+                }
                 let status_label = if e.is_timeout() { "timeout" } else { "error" };
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
@@ -1333,10 +1744,15 @@ impl Drop for TempFileGuard {
 /// sha256 of a file's contents, read in 256 KiB chunks — used to hash a
 /// streamed upload without ever holding the body in memory.
 pub(crate) async fn sha256_of_file(path: &std::path::Path) -> std::io::Result<String> {
+    let file = tokio::fs::File::open(path).await?;
+    sha256_of_reader(file).await
+}
+
+async fn sha256_of_reader(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<String> {
     use sha2::Digest;
     use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path).await?;
-    let mut reader = tokio::io::BufReader::new(file);
     let mut hasher = sha2::Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -1430,7 +1846,7 @@ fn header_string(resp: &reqwest::Response, name: reqwest::header::HeaderName) ->
 /// `proxy_fetch_core`). No retry — revalidation is a lightweight check and the
 /// caller falls back to a full fetch on error.
 pub(crate) async fn proxy_fetch_conditional(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -1454,7 +1870,7 @@ pub(crate) async fn proxy_fetch_conditional(
 /// before its `Retry-After`, and an upstream still inside such a window is not asked at all.
 /// For a format whose callers tell those apart from a missing document.
 pub(crate) async fn proxy_fetch_conditional_refusals(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     timeout: Duration,
     auth: Option<UpstreamAuth<'_>>,
@@ -1473,7 +1889,7 @@ pub(crate) async fn proxy_fetch_conditional_refusals(
 }
 
 async fn conditional_fetch(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     url: &str,
     (timeout, auth, validators): (Duration, Option<UpstreamAuth<'_>>, &Validators),
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
@@ -1556,6 +1972,11 @@ async fn conditional_fetch(
             cb.record_failure(&cb_key, probe);
             Err(ProxyError::Upstream(code))
         }
+        // The guard's refusal: not the upstream failing; the probe goes back as it was.
+        Err(e) if e.is_refused() => {
+            cb.release_probe(&cb_key, probe);
+            Err(ProxyError::Refused)
+        }
         Err(e) => {
             cb.record_failure(&cb_key, probe);
             Err(ProxyError::Network(e.to_string()))
@@ -1567,6 +1988,33 @@ async fn conditional_fetch(
 mod tests {
     use super::*;
     use crate::registry_type::RegistryType;
+
+    /// A streamed upload orphaned by a crash is reaped once idle past the bound; a
+    /// file still being written is kept (#1055: a SIGKILL mid-PUT left them
+    /// forever).
+    #[test]
+    fn test_cleanup_stream_temp_dir_reaps_only_idle_files() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().to_str().unwrap();
+        let dir = stream_temp_dir(root);
+        let orphan = dir.join("orphan");
+        let live = dir.join("live");
+        std::fs::write(&orphan, b"partial").unwrap();
+        std::fs::write(&live, b"partial").unwrap();
+        let idle =
+            std::time::SystemTime::now() - STREAM_TEMP_MAX_AGE - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(idle))
+            .unwrap();
+
+        cleanup_stream_temp_dir(root);
+
+        assert!(!orphan.exists(), "an idle orphan must be reaped");
+        assert!(live.exists(), "a file still being written must be kept");
+    }
 
     /// 404 only when an upstream said "not found"; 502 when upstreams were asked and every
     /// one failed; 404 with no upstream at all.
@@ -1990,7 +2438,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_fetch_invalid_url() {
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         let cb = crate::circuit_breaker::CircuitBreakerRegistry::new(
             crate::config::CircuitBreakerConfig::default(),
         );
@@ -2041,7 +2489,7 @@ mod tests {
             .with_label_values(&[reg.as_str(), "geo"])
             .get();
         let r = proxy_fetch_text(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &blocked.uri(),
             Duration::from_secs(5),
             None,
@@ -2070,7 +2518,7 @@ mod tests {
             .with_label_values(&[reg2.as_str(), "geo"])
             .get();
         let r2 = proxy_fetch_text(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &plain.uri(),
             Duration::from_secs(5),
             None,
@@ -2115,7 +2563,7 @@ mod tests {
 
         let cb = noop_cb();
         let out = proxy_fetch_conditional(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &upstream.uri(),
             Duration::from_secs(5),
             None,
@@ -2157,7 +2605,7 @@ mod tests {
         };
         let cb = noop_cb();
         let out = proxy_fetch_conditional(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &upstream.uri(),
             Duration::from_secs(5),
             None,
@@ -2199,7 +2647,7 @@ mod tests {
 
         cb.record_failure("npm", crate::circuit_breaker::ProbeToken::BACKGROUND);
         cb.expire_open_for_test("npm");
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         let validators = Validators::default();
         let fetch = proxy_fetch_conditional(
             &client,
@@ -2295,7 +2743,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
                 .mount(&upstream)
                 .await;
-            let client = reqwest::Client::new();
+            let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
             let cb = noop_cb();
             let url = upstream.uri();
             let t = Duration::from_secs(5);
@@ -2337,6 +2785,59 @@ mod tests {
         }
     }
 
+    /// A hop of a chain NORA walks itself answers 3xx: the chain goes on, and that hop
+    /// says nothing about the upstream — a half-open breaker is not closed by it, the failures it
+    /// counted stay, and the next hop gets the probe. Only the chain's last answer is the outcome.
+    #[tokio::test]
+    async fn a_3xx_hop_of_a_manual_chain_does_not_close_a_half_open_breaker() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/elsewhere"))
+            .mount(&upstream)
+            .await;
+        let client = crate::upstream_client::UpstreamClient::unguarded(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let cb = CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig {
+            enabled: true,
+            failure_threshold: 2,
+            reset_timeout: 0,
+            overrides: Default::default(),
+        });
+        let key = crate::circuit_breaker::BreakerScope::from(RegistryType::Npm).key();
+        cb.record_failure(&key, crate::circuit_breaker::ProbeToken::BACKGROUND);
+        cb.record_failure(&key, crate::circuit_breaker::ProbeToken::BACKGROUND);
+        let hop = proxy_fetch_hop(
+            &client,
+            &upstream.uri(),
+            Duration::from_secs(5),
+            None,
+            &cb,
+            RegistryType::Npm,
+        )
+        .await;
+        assert!(matches!(hop, Ok(Hopped::Redirect(_))), "{hop:?}");
+        let health = cb.health_snapshot("npm").expect("breaker recorded");
+        assert_ne!(
+            health.status, "closed",
+            "a 3xx hop closed the half-open breaker"
+        );
+        assert_eq!(
+            health.failure_count, 2,
+            "a 3xx hop reset the failures counted"
+        );
+        assert!(
+            cb.check(&key).is_ok(),
+            "the next hop of the chain gets the probe"
+        );
+    }
+
     /// A credential that cannot be a header never reaches the wire and is not an
     /// upstream outage: with a breaker that opens on the first failure, repeated
     /// bad-credential calls leave it closed. Control: one real network failure under
@@ -2351,7 +2852,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
             .mount(&upstream)
             .await;
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         let t = Duration::from_secs(5);
         let strict = || {
             CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig {
@@ -4431,7 +4932,7 @@ mod retry_choice {
     #[tokio::test]
     async fn a_failed_request_is_asked_again_unless_the_caller_has_a_copy() {
         let cb = CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig::default());
-        let client = reqwest::Client::new();
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
         for (retry, times) in [(None, 2), (Some(Retry::Once), 2), (Some(Retry::Never), 1)] {
             let server = failing().await;
             let url = format!("{}/thing", server.uri());

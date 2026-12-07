@@ -3769,8 +3769,10 @@ Jd74nq6dNCjpWG4drIsyhqX+
         });
 
         // Wire up the OidcValidator on the existing state
-        let oidc_validator =
-            OidcValidator::new(ctx.state.config.auth.oidc.clone(), reqwest::Client::new());
+        let oidc_validator = OidcValidator::new(
+            ctx.state.config.auth.oidc.clone(),
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        );
         // We need to rebuild the state with oidc set — use Arc::get_mut or rebuild
         let state = crate::AppState {
             storage: ctx.state.storage.clone(),
@@ -3790,12 +3792,19 @@ Jd74nq6dNCjpWG4drIsyhqX+
             metrics: Arc::new(crate::dashboard_metrics::DashboardMetrics::new()),
             activity: Arc::new(crate::activity_log::ActivityLog::new(50)),
             audit: ctx.state.audit.clone(),
-            docker_auth: Arc::new(crate::registry::DockerAuth::new(reqwest::Client::new(), 5)),
+            docker_auth: Arc::new(crate::registry::DockerAuth::new(
+                crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+                5,
+            )),
             docker_tokens: None,
             repo_index: Arc::new(crate::repo_index::RepoIndex::new()),
-            http_client: reqwest::Client::new(),
-            http_client_no_redirect: reqwest::Client::new(),
-            http_client_same_origin: reqwest::Client::new(),
+            http_client: crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+            http_client_no_redirect: crate::upstream_client::UpstreamClient::unguarded(
+                reqwest::Client::new(),
+            ),
+            http_client_same_origin: crate::upstream_client::UpstreamClient::unguarded(
+                reqwest::Client::new(),
+            ),
             hf_canonical_ids: Arc::default(),
             upload_sessions: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
             publish_locks: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
@@ -3813,6 +3822,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
             )),
             proxy_coalesce: crate::proxy_coalesce::InflightMap::new(),
             blob_flights: crate::proxy_coalesce::InflightMap::new(),
+            package_fills: crate::proxy_coalesce::InflightMap::new(),
             manifest_flights: crate::proxy_coalesce::InflightMap::new(),
             manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
             digest_store: ctx.state.digest_store.clone(),

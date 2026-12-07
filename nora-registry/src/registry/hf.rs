@@ -211,6 +211,9 @@ async fn models_api(State(state): State<AppState>, uri: Uri) -> Response {
 
 /// Redirects one file request may take: the resolve answer, the resolve cache or the CDN,
 /// and slack for a renamed repo.
+/// The outcome of a request whose hop the guard refused.
+const REFUSED: &str = "upstream refused";
+
 const MAX_HOPS: usize = 5;
 
 /// `HEAD|GET /hf/{repo}/resolve/{revision}/{file}`. The request goes upstream as the client
@@ -609,6 +612,7 @@ async fn canonical_id(state: &AppState, upstream: &str, encoded: &str) -> Canoni
         .await
         {
             Ok(Ok(response)) => response,
+            Ok(Err(e)) if e.is_refused() => break Err(REFUSED),
             Ok(Err(e)) if !e.is_timeout() => break Err("upstream unreachable"),
             Ok(Err(_)) | Err(_) => break Err("upstream timed out"),
         };
@@ -665,6 +669,8 @@ async fn canonical_id(state: &AppState, upstream: &str, encoded: &str) -> Canoni
         | Err("redirect away from the upstream's api/models")
         | Err("no id in the path") => state.circuit_breaker.record_alive(&key, probe),
         Ok(_) => state.circuit_breaker.record_success(&key, probe),
+        // The guard's refusal is NORA's, not the Hub failing: the probe goes back as it was.
+        Err(REFUSED) => state.circuit_breaker.release_probe(&key, probe),
         Err(_) => state.circuit_breaker.record_failure(&key, probe),
     }
     if let Ok(Canonical::Id(id)) = &outcome {
@@ -837,6 +843,7 @@ where
         // state outlives it.
         let response = match tokio::time::timeout(timeout, request.send()).await {
             Ok(Ok(response)) => response,
+            Ok(Err(e)) if e.is_refused() => break Err(REFUSED),
             Ok(Err(e)) if !e.is_timeout() => break Err("upstream unreachable"),
             Ok(Err(_)) | Err(_) => break Err("upstream timed out"),
         };
@@ -964,6 +971,8 @@ where
             state.circuit_breaker.record_alive(&key, probe)
         }
         Ok(_) => state.circuit_breaker.record_success(&key, probe),
+        // The guard's refusal is NORA's, not the Hub failing: the probe goes back as it was.
+        Err(REFUSED) => state.circuit_breaker.release_probe(&key, probe),
         Err(_) => state.circuit_breaker.record_failure(&key, probe),
     }
     outcome.unwrap_or_else(FileFetch::Failed)
@@ -2653,6 +2662,71 @@ mod tests {
             .mount(&up)
             .await;
         up
+    }
+
+    /// A hop the guard refuses is no failure of the Hub. With the breaker on at one
+    /// failure, an LFS file whose CDN hop goes to a listed CDN name that resolves inside answers
+    /// 502 without a connection, and the Hub's next file still comes through: no open breaker.
+    #[tokio::test]
+    async fn a_refused_hop_does_not_open_the_hub_breaker() {
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in inside.incoming() {
+                if stream.is_ok() {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        let cdn = MockServer::start().await;
+        let up = live_hub(&cdn).await;
+        Mock::given(path("/org/model/resolve/main/other.safetensors"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("http://localhost:{port}/x").as_str())
+                    .insert_header("x-repo-commit", COMMIT)
+                    .insert_header("x-linked-etag", format!("\"{SHA256}\"").as_str())
+                    .insert_header("x-linked-size", "4112"),
+            )
+            .mount(&up)
+            .await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.hf.enabled = true;
+            cfg.hf.proxy = Some(uri);
+            // A CDN name HF follows to, whose DNS answers an inside address: the Hub's own
+            // checks let the hop through, the guard does not.
+            cfg.hf.cdn_hosts = vec!["localhost".to_string()];
+            cfg.circuit_breaker.enabled = true;
+            cfg.circuit_breaker.failure_threshold = 1;
+        });
+        let refused = send(
+            &ctx.app,
+            Method::GET,
+            "/hf/org/model/resolve/main/other.safetensors",
+            "",
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "NORA connected inside"
+        );
+        let next = send(
+            &ctx.app,
+            Method::GET,
+            "/hf/org/model/resolve/main/config.json",
+            "",
+        )
+        .await;
+        assert_eq!(
+            next.status(),
+            StatusCode::OK,
+            "the refusal opened the Hub's breaker"
+        );
     }
 
     async fn cdn_with_weights() -> MockServer {

@@ -153,7 +153,11 @@ pub async fn run_docker_mirror(
     images: &[ImageRef],
     concurrency: usize,
 ) -> Result<MirrorResult, String> {
-    let docker_auth = DockerAuth::new(client.clone(), DEFAULT_TIMEOUT);
+    // `nora mirror` is the operator's CLI: its transport is not the guarded one of `nora serve`.
+    let docker_auth = DockerAuth::new(
+        crate::upstream_client::UpstreamClient::unguarded(client.clone()),
+        DEFAULT_TIMEOUT,
+    );
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
 
     let pb = create_progress_bar(images.len() as u64);
@@ -239,7 +243,7 @@ impl ImageMirror<'_> {
     /// Fetch a manifest (by tag or digest) from the upstream.
     async fn fetch_manifest(&self, reference: &str) -> Result<(Vec<u8>, String), MirrorError> {
         crate::registry::docker::fetch_manifest_from_upstream(
-            self.client,
+            &crate::upstream_client::UpstreamClient::unguarded(self.client.clone()),
             &self.image.registry,
             &self.image.name,
             reference,
@@ -349,7 +353,7 @@ impl ImageMirror<'_> {
         let mirror_temp = std::env::temp_dir().join("nora-mirror");
         let _ = std::fs::create_dir_all(&mirror_temp);
         let fetched = crate::registry::docker::fetch_blob_from_upstream(
-            self.client,
+            &crate::upstream_client::UpstreamClient::unguarded(self.client.clone()),
             &self.image.registry,
             name,
             digest,

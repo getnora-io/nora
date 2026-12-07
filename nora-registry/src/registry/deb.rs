@@ -623,7 +623,7 @@ pub(crate) async fn regenerate_indexes(
     let existing = storage
         .list(&format!("{repo_prefix}dists/"))
         .await
-        .map_err(|e| format!("list dists: {e}"))?;
+        .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
     for key in existing {
         let stale = match key.strip_prefix(&repo_prefix) {
             Some(rel) => !desired.contains(rel),
@@ -768,22 +768,22 @@ async fn download(
             return StatusCode::BAD_REQUEST.into_response();
         }
         let lower = path.to_ascii_lowercase();
-        let immutable = lower.ends_with(".deb") || lower.ends_with(".udeb");
-        let url = format!("{}/{}", entry.url().trim_end_matches('/'), path);
-        return crate::registry::repo_proxy_download(
-            &state,
-            "deb",
-            crate::registry_type::RegistryType::Deb,
-            format!("{repo}/{path}"),
+        let file = crate::registry::RepoProxyFile {
+            state: &state,
+            registry: "deb",
+            rt: crate::registry_type::RegistryType::Deb,
+            display: format!("{repo}/{path}"),
             key,
-            url,
-            entry.auth().map(UpstreamAuth::Basic),
-            state.config.deb.proxy_timeout,
-            state.config.deb.metadata_ttl,
-            immutable,
-            content_type(&path),
-        )
-        .await;
+            url: format!("{}/{}", entry.url().trim_end_matches('/'), path),
+            auth: entry.auth().map(UpstreamAuth::Basic),
+            timeout_secs: state.config.deb.proxy_timeout,
+            content_type: content_type(&path),
+        };
+        return if lower.ends_with(".deb") || lower.ends_with(".udeb") {
+            file.package(state.config.deb.max_file_size).await
+        } else {
+            file.metadata(state.config.deb.metadata_ttl).await
+        };
     }
     if path == "pubkey.gpg" {
         return match &state.signer {
@@ -989,7 +989,7 @@ async fn reindex(
     let keys = match state.storage.list(&prefix).await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = %e, repo = %repo, "deb reindex: list failed");
+            tracing::error!(error = %e.operator_detail(), repo = %repo, "deb reindex: list failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
@@ -2289,7 +2289,10 @@ mod structured_tests {
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
     use crate::config::registry::RepoProxyEntry;
-    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_config, create_test_context_with_storage_and_config,
+        op_counting_storage, send,
+    };
     use axum::http::{Method, StatusCode};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2360,6 +2363,55 @@ mod proxy_tests {
         let resp = send(&ctx.app, Method::GET, "/deb/debian/./InRelease", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"flat");
+    }
+
+    #[tokio::test]
+    async fn a_proxied_package_is_streamed_from_storage_and_refused_above_the_limit() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pool/main/b/b_1.0_amd64.udeb"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"udebbytes".to_vec()))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let (storage, counts) = op_counting_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, move |cfg| {
+            cfg.deb.enabled = true;
+            cfg.deb.max_file_size = 4;
+            cfg.deb
+                .proxies
+                .insert("debian".to_string(), RepoProxyEntry::Simple(uri));
+        });
+        ctx.state
+            .storage
+            .put("deb/debian/pool/main/a/a_1.0_amd64.deb", b"debbytes")
+            .await
+            .unwrap();
+        counts.reset();
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/deb/debian/pool/main/a/a_1.0_amd64.deb",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"debbytes");
+        let ops = counts.snapshot();
+        assert_eq!(ops.get("get"), None, "{ops:?}");
+        assert_eq!(ops.get("get_reader"), Some(&1), "{ops:?}");
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/deb/debian/pool/main/b/b_1.0_amd64.udeb",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("deb.max_file_size"), "{body}");
     }
 
     #[tokio::test]

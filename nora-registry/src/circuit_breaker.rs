@@ -251,6 +251,16 @@ impl BreakerInner {
         ProbeToken(self.probe_gen)
     }
 
+    /// Release the probe slot `token` holds without recording an outcome: the request ended in
+    /// a refusal of NORA's own, which says nothing about the upstream. Fenced like the
+    /// `record_*` calls; a background (Closed-path) token releases nothing.
+    fn release(&mut self, token: ProbeToken) {
+        if token != ProbeToken::BACKGROUND && !self.is_stale(token) {
+            self.half_open_in_flight = false;
+            self.half_open_started = None;
+        }
+    }
+
     /// True if `token` is NOT the current probe and not a background request —
     /// i.e. a superseded "lost" probe whose report must be ignored.
     fn is_stale(&self, token: ProbeToken) -> bool {
@@ -614,6 +624,14 @@ impl CircuitBreakerRegistry {
     /// an upstream interleaving 4xx (cache-miss probes) with 5xx (real failures)
     /// would never trip the breaker. This is stronger than `record_success`,
     /// which always resets `failures` and would mask such a partial outage.
+    /// Give back the probe slot of a request that ended in the guard's refusal: no success, no
+    /// failure, the tally unchanged ([`BreakerInner::release`]).
+    pub(crate) fn release_probe(&self, registry: &str, token: ProbeToken) {
+        if let Some(breaker) = self.breakers.write().get_mut(registry) {
+            breaker.release(token);
+        }
+    }
+
     pub(crate) fn record_alive(&self, registry: &str, token: ProbeToken) {
         if !self.config.enabled {
             return;

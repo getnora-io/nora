@@ -18,6 +18,7 @@ const READS: &[&str] = &[
     "list_with_meta",
     "list_with_meta_as_read",
     "stat",
+    "stat_exact",
     "total_size",
     "backend_name",
     "pin",

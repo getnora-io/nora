@@ -240,7 +240,7 @@ pub const INDEX_PATTERN: (&str, &str) = ("nuget/flatcontainer/", ".nupkg");
 /// Only runs if search_service/autocomplete are still at their default values
 /// (user overrides via env vars take precedence). Falls back silently on error.
 pub async fn discover_search_endpoints(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     config: &mut crate::config::NugetConfig,
 ) {
     let proxy_url = match &config.proxy {
@@ -509,7 +509,8 @@ async fn search_query(
             | ProxyError::Network(_)
             | ProxyError::Upstream(_)
             | ProxyError::CredentialsRefused
-            | ProxyError::RateLimited { .. }),
+            | ProxyError::RateLimited { .. }
+            | ProxyError::Refused),
         ) => {
             if state.config.nuget.serve_stale {
                 match local_search_results(
@@ -692,7 +693,8 @@ async fn autocomplete_query(
             | ProxyError::Network(_)
             | ProxyError::Upstream(_)
             | ProxyError::CredentialsRefused
-            | ProxyError::RateLimited { .. }),
+            | ProxyError::RateLimited { .. }
+            | ProxyError::Refused),
         ) => {
             if state.config.nuget.serve_stale {
                 match local_autocomplete_results(
@@ -3249,7 +3251,7 @@ async fn hosted_versions(state: &AppState, id_lower: &str) -> Option<hosted::Ver
                 .reserved(reserved),
         ),
         Err(e) => {
-            tracing::warn!(registry = "nuget", package = %id_lower, error = %e, "nuget: hosted records not listed");
+            tracing::warn!(registry = "nuget", package = %id_lower, error = %e.operator_detail(), "nuget: hosted records not listed");
             None
         }
     }
@@ -3266,7 +3268,7 @@ pub(crate) async fn hosted_index(
     let keys = match storage.list(ROOT).await {
         Ok(keys) => keys,
         Err(e) => {
-            tracing::warn!(registry = "nuget", error = %e, "nuget: hosted records not listed");
+            tracing::warn!(registry = "nuget", error = %e.operator_detail(), "nuget: hosted records not listed");
             return None;
         }
     };
