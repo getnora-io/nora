@@ -3830,31 +3830,36 @@ impl FormHead {
     }
 }
 
-/// The multipart form of a push, its body passed through `head`.
-async fn push_form(
+/// Why a push's request is not a multipart form at all.
+const NO_FORM_BOUNDARY: &str = "Invalid `boundary` for `multipart/form-data` request";
+
+/// The multipart form of a push: the request body, within the server's body limit, passed
+/// through `head` one chunk at a time to the parser. `None` when the request names no boundary.
+fn push_form(
     request: axum::extract::Request,
     head: &Arc<FormHead>,
-) -> Result<axum::extract::Multipart, axum::extract::multipart::MultipartRejection> {
-    use axum::extract::FromRequest;
+) -> Option<multer::Multipart<'static>> {
+    use axum::RequestExt;
     use futures::StreamExt;
-    let (parts, body) = request.into_parts();
-    // The boundary as the parser takes it; with none, the parser refuses the form.
-    let boundary = parts
-        .headers
+    // The boundary as the parser takes it; with none, there is no form to parse.
+    let boundary = request
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| multer::parse_boundary(v).ok());
-    let mut first = FirstHead::new(boundary.as_deref());
+        .and_then(|v| multer::parse_boundary(v).ok())?;
+    let mut first = FirstHead::new(Some(&boundary));
     let watch = Arc::clone(head);
-    let body = body
+    // The limit the multipart extractor puts on a body: the server's, unless a route lifts it.
+    let body = request
+        .with_limited_body()
+        .into_body()
         .into_data_stream()
         .map(move |chunk| watch.pass(&mut first, chunk.map_err(std::io::Error::other)?));
     let body = OneChunkPerPoll {
         inner: body,
         gave: false,
     };
-    let request = axum::extract::Request::from_parts(parts, axum::body::Body::from_stream(body));
-    axum::extract::Multipart::from_request(request, &()).await
+    Some(multer::Multipart::new(body, boundary))
 }
 
 /// A stream that gives at most one item per poll: the poll after an item is answered pending, the
@@ -3890,7 +3895,7 @@ impl<S: futures::Stream + Unpin> futures::Stream for OneChunkPerPoll<S> {
 /// is taken as received, so a body cut short after the package is not a push.
 async fn spool_push(
     state: &AppState,
-    mut form: axum::extract::Multipart,
+    mut form: multer::Multipart<'static>,
     head: &FormHead,
 ) -> Result<Spooled, SpoolError> {
     use sha2::Digest;
@@ -3912,7 +3917,7 @@ async fn spool_push(
             .await
             .ok()
     }
-    let malformed = |what: &str, e: axum::extract::multipart::MultipartError| {
+    let malformed = |what: &str, e: multer::Error| {
         if head.over() {
             SpoolError::Malformed(form_head_too_large().to_string())
         } else {
@@ -3996,9 +4001,8 @@ async fn push_package(
         return answer.refused(StatusCode::FORBIDDEN, "", "", "no role that writes");
     }
     let head = Arc::new(FormHead::default());
-    let form = match push_form(request, &head).await {
-        Ok(form) => form,
-        Err(e) => return answer.refused(StatusCode::BAD_REQUEST, "", "", &e.body_text()),
+    let Some(form) = push_form(request, &head) else {
+        return answer.refused(StatusCode::BAD_REQUEST, "", "", NO_FORM_BOUNDARY);
     };
     let Ok(slot) = Arc::clone(&state.nuget_push_slots).try_acquire_owned() else {
         let mut resp = answer.refused(
@@ -9938,6 +9942,32 @@ mod push {
             });
             assert_eq!(found.count(), 1, "{status} {artifact}: {entries:#?}");
         }
+    }
+
+    /// The server's request body limit (`server.body_limit_mb`) holds for a push as for any other
+    /// request: a form over it is refused and stores nothing, though its package is within
+    /// `nuget.push_limits.max_size`; a form within it pushes.
+    #[tokio::test]
+    async fn a_push_over_the_server_body_limit_is_refused_and_stores_nothing() {
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.server.body_limit_mb = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let large = nupkg("Acme.Tools", "1.0.0", &vec![7u8; 1536 * 1024]);
+        assert!(large.len() as u64 <= ctx.state.config.nuget.push_limits.max_size);
+        assert_eq!(push(&ctx.app, &key, &large).await, StatusCode::BAD_REQUEST);
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            records(&ctx).await.is_empty(),
+            "{:?}",
+            nuget_keys(&ctx).await
+        );
+
+        let small = nupkg("Acme.Tools", "1.0.0", b"small");
+        assert_eq!(push(&ctx.app, &key, &small).await, StatusCode::CREATED);
     }
 
     /// A push whose form starts and then sends nothing more.
