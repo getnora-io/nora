@@ -435,7 +435,7 @@ mod tests {
         let reads = scope(async {
             let _ = storage.stat("npm/@scope/pkg/metadata.json").await;
             let after_stat = started.elapsed();
-            let _ = storage.pin("npm/@scope/pkg/-/pkg-1.0.0.tgz").await;
+            let _ = storage.recorded("npm/@scope/pkg/-/pkg-1.0.0.tgz").await;
             (after_stat, started.elapsed() - after_stat)
         });
         // CANCEL-SAFETY: reads only. The deadline turns a read that is never cut into a failure.
@@ -454,7 +454,15 @@ mod tests {
         storage.set_answer_timeout(Some(ANSWER));
         let (absent, unanswered) = scope(async {
             let absent = storage.get("raw/absent.txt").await;
-            storage.put("raw/new.txt", b"x", "").await.unwrap();
+            storage
+                .put(
+                    "raw/new.txt",
+                    b"x",
+                    "",
+                    &nora_registry::annotations::Annotations::default(),
+                )
+                .await
+                .unwrap();
             absent
         })
         .await;
@@ -469,7 +477,14 @@ mod tests {
         let storage = stalled();
         let calls = scope(async {
             let _ = storage.get("raw/a.txt").await;
-            storage.put("raw/b.txt", b"x", "").await
+            storage
+                .put(
+                    "raw/b.txt",
+                    b"x",
+                    "",
+                    &nora_registry::annotations::Annotations::default(),
+                )
+                .await
         });
         // CANCEL-SAFETY: a refused write changes nothing. The deadline turns a write let through
         // to a store that never answers into a failure.
@@ -484,9 +499,17 @@ mod tests {
             "{refused:?}"
         );
         // CANCEL-SAFETY: as above.
-        let outside = tokio::time::timeout(ANSWER, storage.put("raw/c.txt", b"x", ""))
-            .await
-            .expect("a write waited for the store");
+        let outside = tokio::time::timeout(
+            ANSWER,
+            storage.put(
+                "raw/c.txt",
+                b"x",
+                "",
+                &nora_registry::annotations::Annotations::default(),
+            ),
+        )
+        .await
+        .expect("a write waited for the store");
         assert!(
             matches!(
                 outside,
@@ -499,7 +522,12 @@ mod tests {
         // CANCEL-SAFETY: a write to a store that never answers; nothing lands.
         let let_through = tokio::time::timeout(
             Duration::from_secs(3600),
-            storage.put("raw/d.txt", b"x", ""),
+            storage.put(
+                "raw/d.txt",
+                b"x",
+                "",
+                &nora_registry::annotations::Annotations::default(),
+            ),
         )
         .await;
         assert!(

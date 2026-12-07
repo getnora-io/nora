@@ -26,6 +26,7 @@ use super::{ArtifactRef, Result, SourceRegistry};
 use crate::curation::{CurationEngine, Decision, FilterRequest};
 use crate::registry_type::RegistryType;
 use crate::storage::Storage;
+use nora_registry::annotations::Annotations;
 
 /// RAII guard that deletes a temp file on drop unless disarmed. Import owns its
 /// own copy rather than reaching into `registry::docker::TempFileGuard` (whose
@@ -289,7 +290,10 @@ pub async fn transfer_artifact(
             };
         }
     }
-    if let Err(e) = storage.put_from_path(key, &temp_path, Some(&sha256)).await {
+    if let Err(e) = storage
+        .put_from_path(key, &temp_path, Some(&sha256), &Annotations::default())
+        .await
+    {
         return Outcome::Failed {
             reason: format!("commit {key}: {e}"),
         };

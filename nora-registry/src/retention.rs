@@ -4979,18 +4979,24 @@ mod maven_proxy_document_and_retention {
 
     #[async_trait::async_trait]
     impl StorageBackend for HeldPut {
-        async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()> {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            sha256: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> Result<()> {
             if key == self.key && self.armed.swap(false, Ordering::SeqCst) {
                 self.reached.notify_one();
                 self.release.notified().await;
             }
-            self.inner.put(key, data, sha256).await
+            self.inner.put(key, data, sha256, annotations).await
         }
-        async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
+        async fn get(&self, key: &str) -> Result<(Bytes, crate::storage::Recorded)> {
             self.inner.get(key).await
         }
-        async fn pin(&self, key: &str) -> Option<String> {
-            self.inner.pin(key).await
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
         }
         async fn delete(&self, key: &str) -> Result<()> {
             self.inner.delete(key).await
@@ -5015,8 +5021,11 @@ mod maven_proxy_document_and_retention {
             key: &str,
             src: &std::path::Path,
             sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> Result<()> {
-            self.inner.put_from_path(key, src, sha256).await
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
         }
         async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> Result<()> {
             self.inner.copy(src, dst, sha256).await
@@ -5026,7 +5035,7 @@ mod maven_proxy_document_and_retention {
             key: &str,
         ) -> Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.inner.get_reader(key).await
