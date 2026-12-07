@@ -3664,12 +3664,111 @@ enum SpoolError {
     Io(#[from] std::io::Error),
 }
 
-/// Receive the first file of the multipart form into a temp file, hashing it as it comes: at
-/// most `nuget.push_limits.max_size` bytes, nothing for at most `nuget.push_limits.idle_timeout` seconds, and
-/// all of it within `nuget.push_limits.deadline` seconds. The NuGet client sends one field, `package`.
+/// The most of a push's form NORA takes in outside the package while it looks for a part: the
+/// preamble, the headers of a part, and what follows the package. The NuGet client sends a few
+/// hundred bytes of it.
+const PUSH_FORM_HEAD_MAX: u64 = 64 * 1024;
+
+/// The body of a push's form as the multipart parser takes it, counted while the parser looks for
+/// the next part. The parser keeps all it is given until it finds the part, so it is given no
+/// more once [`PUSH_FORM_HEAD_MAX`] bytes are taken: it holds at most that and one chunk of the
+/// body, not a request body's limit. It is given one chunk at a time ([`push_form`]), so what
+/// follows the package is counted too, not taken in while the package is read.
+#[derive(Default)]
+struct FormHead {
+    looking: std::sync::atomic::AtomicBool,
+    taken: std::sync::atomic::AtomicU64,
+}
+
+impl FormHead {
+    /// Count the body from here on, until [`Self::found`].
+    fn look(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.taken.store(0, SeqCst);
+        self.looking.store(true, SeqCst);
+    }
+
+    /// The part is found: its data is the package's, which `max_size` bounds.
+    fn found(&self) {
+        self.looking
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the parser was given no more of the body for being over the bound.
+    fn over(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.looking.load(SeqCst) && self.taken.load(SeqCst) > PUSH_FORM_HEAD_MAX
+    }
+
+    /// `chunk`, unless the parser looking for a part has been given more than the bound already.
+    fn pass(&self, chunk: axum::body::Bytes) -> std::io::Result<axum::body::Bytes> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.looking.load(SeqCst)
+            && self.taken.fetch_add(chunk.len() as u64, SeqCst) > PUSH_FORM_HEAD_MAX
+        {
+            return Err(std::io::Error::other(format!(
+                "the form sends more than {PUSH_FORM_HEAD_MAX} bytes outside the package"
+            )));
+        }
+        Ok(chunk)
+    }
+}
+
+/// The multipart form of a push, its body passed through `head`.
+async fn push_form(
+    request: axum::extract::Request,
+    head: &Arc<FormHead>,
+) -> Result<axum::extract::Multipart, axum::extract::multipart::MultipartRejection> {
+    use axum::extract::FromRequest;
+    use futures::StreamExt;
+    let (parts, body) = request.into_parts();
+    let watch = Arc::clone(head);
+    let body = body
+        .into_data_stream()
+        .map(move |chunk| watch.pass(chunk.map_err(std::io::Error::other)?));
+    let body = OneChunkPerPoll {
+        inner: body,
+        gave: false,
+    };
+    let request = axum::extract::Request::from_parts(parts, axum::body::Body::from_stream(body));
+    axum::extract::Multipart::from_request(request, &()).await
+}
+
+/// A stream that gives at most one item per poll: the poll after an item is answered pending, the
+/// task woken at once. The multipart parser takes all a body has ready before it looks at any of
+/// it; given one chunk per poll, it reads a part's data before it is given what follows, and
+/// never a chunk and the end of the body at once.
+struct OneChunkPerPoll<S> {
+    inner: S,
+    gave: bool,
+}
+
+impl<S: futures::Stream + Unpin> futures::Stream for OneChunkPerPoll<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<S::Item>> {
+        if std::mem::take(&mut self.gave) {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        let next = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        self.gave = matches!(next, std::task::Poll::Ready(Some(_)));
+        next
+    }
+}
+
+/// Receive the package of a push's form into a temp file, hashing it as it comes: at most
+/// `nuget.push_limits.max_size` bytes, nothing for at most `nuget.push_limits.idle_timeout`
+/// seconds, and all of the form within `nuget.push_limits.deadline` seconds. The form is the one
+/// the NuGet client sends: one part, `package`, and its closing boundary — read before the push
+/// is taken as received, so a body cut short after the package is not a push.
 async fn spool_push(
     state: &AppState,
     mut form: axum::extract::Multipart,
+    head: &FormHead,
 ) -> Result<Spooled, SpoolError> {
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
@@ -3690,13 +3789,29 @@ async fn spool_push(
             .await
             .ok()
     }
+    let malformed = |what: &str, e: axum::extract::multipart::MultipartError| {
+        if head.over() {
+            SpoolError::Malformed(format!(
+                "the form sends more than {PUSH_FORM_HEAD_MAX} bytes outside the package"
+            ))
+        } else {
+            SpoolError::Malformed(format!("{what}: {e}"))
+        }
+    };
 
+    head.look();
     let mut field = match within(idle, deadline, form.next_field()).await {
         None => return Err(timeout()),
         Some(Ok(Some(field))) => field,
         Some(Ok(None)) => return Err(SpoolError::Malformed("the form has no package".into())),
-        Some(Err(e)) => return Err(SpoolError::Malformed(format!("the form: {e}"))),
+        Some(Err(e)) => return Err(malformed("the form", e)),
     };
+    head.found();
+    if field.name() != Some("package") {
+        return Err(SpoolError::Malformed(
+            "the form's part is not named `package`".into(),
+        ));
+    }
     let dir = std::path::PathBuf::from(&state.config.storage.path).join(PUSH_TEMP_SUBDIR);
     tokio::fs::create_dir_all(&dir).await?;
     let path = dir.join(uuid::Uuid::new_v4().to_string());
@@ -3709,7 +3824,7 @@ async fn spool_push(
             None => return Err(timeout()),
             Some(Ok(Some(chunk))) => chunk,
             Some(Ok(None)) => break,
-            Some(Err(e)) => return Err(SpoolError::Malformed(format!("the package: {e}"))),
+            Some(Err(e)) => return Err(malformed("the package", e)),
         };
         size += chunk.len() as u64;
         if size > config.push_limits.max_size {
@@ -3717,6 +3832,19 @@ async fn spool_push(
         }
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
+    }
+    // The parser reads on only once the part it gave is gone.
+    drop(field);
+    head.look();
+    match within(idle, deadline, form.next_field()).await {
+        None => return Err(timeout()),
+        Some(Ok(None)) => {}
+        Some(Ok(Some(_))) => {
+            return Err(SpoolError::Malformed(
+                "the form has a part after the package".into(),
+            ))
+        }
+        Some(Err(e)) => return Err(malformed("the form after the package", e)),
     }
     file.flush().await?;
     Ok(Spooled {
@@ -3737,7 +3865,7 @@ async fn push_package(
     role: Option<axum::Extension<crate::auth::AuthenticatedRole>>,
     user: Option<axum::Extension<crate::auth::AuthenticatedUser>>,
     authority: Option<axum::Extension<crate::auth::NamespaceAuthority>>,
-    form: Result<axum::extract::Multipart, axum::extract::multipart::MultipartRejection>,
+    request: axum::extract::Request,
 ) -> Response {
     let actor = crate::auth::audit_actor(&user).to_string();
     let answer = Answer {
@@ -3748,7 +3876,8 @@ async fn push_package(
     if !role.as_ref().is_some_and(crate::tokens::Role::can_write) {
         return answer.refused(StatusCode::FORBIDDEN, "", "", "no role that writes");
     }
-    let form = match form {
+    let head = Arc::new(FormHead::default());
+    let form = match push_form(request, &head).await {
         Ok(form) => form,
         Err(e) => return answer.refused(StatusCode::BAD_REQUEST, "", "", &e.body_text()),
     };
@@ -3763,7 +3892,7 @@ async fn push_package(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
         return resp;
     };
-    let spooled = match spool_push(&state, form).await {
+    let spooled = match spool_push(&state, form, &head).await {
         Ok(spooled) => spooled,
         Err(e) => {
             let status = match e {
@@ -9812,5 +9941,172 @@ mod push {
             ));
             assert_eq!(got, expected, "{role:?} {authority:?} hosted={hosted}");
         }
+    }
+
+    /// `PUT` of `body` as it is, with `key` as `X-NuGet-ApiKey`.
+    async fn push_body(app: &axum::Router, key: &str, body: axum::body::Body) -> StatusCode {
+        let ct = content_type();
+        send_with_headers(
+            app,
+            Method::PUT,
+            PUSH,
+            vec![("content-type", ct.as_str()), ("x-nuget-apikey", key)],
+            body,
+        )
+        .await
+        .status()
+    }
+
+    /// A body of `head`, then — after a pause — `middle`, and then `times` chunks of 64 KiB of
+    /// `filler`, counting the bytes the server has taken of it.
+    fn counted_body(
+        head: Vec<u8>,
+        middle: Vec<u8>,
+        filler: u8,
+        times: usize,
+    ) -> (
+        axum::body::Body,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use futures::StreamExt;
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&taken);
+        let chunk = axum::body::Bytes::from(vec![filler; 64 * 1024]);
+        let middle = futures::stream::once(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            axum::body::Bytes::from(middle)
+        });
+        let stream = futures::stream::once(async move { axum::body::Bytes::from(head) })
+            .chain(middle)
+            .chain(futures::stream::iter(0..times).map(move |_| chunk.clone()))
+            .map(move |bytes| {
+                counter.fetch_add(bytes.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, std::io::Error>(bytes)
+            });
+        (axum::body::Body::from_stream(stream), taken)
+    }
+
+    /// The form around the package, outside it: a preamble with no boundary, or the headers of
+    /// the part that never end, is refused once it is larger than any client sends — before the
+    /// server has taken in more than a little of it, not at the limit of a request body. Nothing
+    /// is stored.
+    #[tokio::test]
+    async fn a_form_head_larger_than_a_client_sends_is_refused_early() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let part = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\n"
+        );
+        // The package's part whole, and the headers of another after it, sent once the package
+        // is being read.
+        let mut after = nupkg("Acme.Tools", "1.0.0", b"one");
+        after.extend_from_slice(format!("\r\n--{BOUNDARY}\r\nX-Padding: ").as_bytes());
+        for (case, head, middle) in [
+            ("preamble", b"x".to_vec(), b"x".to_vec()),
+            (
+                "part headers",
+                part.clone().into_bytes(),
+                b"X-Padding: ".to_vec(),
+            ),
+            (
+                "headers of a part after the package",
+                format!("{part}\r\n").into_bytes(),
+                after,
+            ),
+        ] {
+            // Then 32 MiB that never holds a boundary or the end of the headers.
+            let (body, taken) = counted_body(head, middle, b'a', 512);
+            assert_eq!(
+                push_body(&ctx.app, &key, body).await,
+                StatusCode::BAD_REQUEST,
+                "{case}"
+            );
+            let taken = taken.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(taken <= 1024 * 1024, "{case}: {taken} bytes taken in");
+        }
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+
+        // The bound is on what comes outside the package: a whole form of a package larger than
+        // it, sent in one chunk, pushes.
+        let large = nupkg("Acme.Tools", "1.0.0", &[7u8; 1024 * 1024]);
+        assert_eq!(push(&ctx.app, &key, &large).await, StatusCode::CREATED);
+    }
+
+    /// A push is a form of one part, `package`, that ends. A part under another name, a form
+    /// whose closing boundary never comes — the body ending or stalling after the package — and
+    /// a form with a part after the package are refused, 400 or 408, and store nothing. The
+    /// whole form then pushes.
+    #[tokio::test]
+    async fn a_push_is_a_whole_form_of_one_package_part() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_limits.idle_timeout = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let part = |name: &str, tail: &str| {
+            let mut body = format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name={name}; filename=package.nupkg\r\n\r\n"
+            )
+            .into_bytes();
+            body.extend_from_slice(&package);
+            body.extend_from_slice(tail.replace("{B}", BOUNDARY).as_bytes());
+            body
+        };
+        let open = part("package", "\r\n--{B}");
+        let stalled =
+            futures::stream::once(
+                async move { Ok::<_, std::io::Error>(axum::body::Bytes::from(open)) },
+            )
+            .chain(futures::stream::pending());
+        for (case, body, expected) in [
+            (
+                "a part not named package",
+                axum::body::Body::from(part("file", "\r\n--{B}--\r\n")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that ends inside the package",
+                axum::body::Body::from(part("package", "")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that ends before the closing boundary",
+                axum::body::Body::from(part("package", "\r\n--{B}")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a part after the package",
+                axum::body::Body::from(part(
+                    "package",
+                    "\r\n--{B}\r\nContent-Disposition: form-data; name=extra\r\n\r\nmore\r\n--{B}--\r\n",
+                )),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that stalls before the closing boundary",
+                axum::body::Body::from_stream(stalled),
+                StatusCode::REQUEST_TIMEOUT,
+            ),
+        ] {
+            assert_eq!(push_body(&ctx.app, &key, body).await, expected, "{case}");
+            assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new(), "{case}");
+        }
+        // The name as RFC 7578 writes it, quoted, is the same part.
+        let quoted = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"package\"; filename=\"package.nupkg\"\r\n\r\n"
+        );
+        let mut body = quoted.into_bytes();
+        body.extend_from_slice(&package);
+        body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+        assert_eq!(
+            push_body(&ctx.app, &key, axum::body::Body::from(body)).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
     }
 }
