@@ -51,6 +51,75 @@ async fn reindex(State(state): State<AppState>) -> Response {
     StatusCode::OK.into_response()
 }
 
+/// What [`raw_gate`] learned about the stored file while deciding.
+enum RawSnapshot {
+    /// The decision needed no release date: storage was not asked.
+    NotRead,
+    /// The decision read the file's date, and `stat` found nothing — absent, or the call failed.
+    /// The file is not opened in this request: the decision was made without its date.
+    Missing,
+    /// The decision read this metadata; a HEAD describes the file by it.
+    Meta(crate::storage::FileMeta),
+}
+
+/// The curation decision for the raw file at `path` (storage key `key`), made once for GET
+/// (`download`) and HEAD (`check_exists`), so HEAD never tells more about a file than GET would
+/// serve (#1368). `Err(refusal)` when curation refuses it.
+///
+/// One version of the curation config decides, and storage is asked at most once: not at all
+/// when the decision needs no release date (a refusal by name reads nothing), else one `stat`,
+/// whose metadata is the file's description for HEAD.
+///
+/// Raw files are treated as name=path, no version, publish date = the stored mtime (raw is
+/// always hosted). #733: raw is hosted-only (no upstream), so an internal-namespace file is
+/// operator-owned — curation is skipped and the local copy served; a missing one 404s naturally
+/// (nothing is ever proxied).
+async fn raw_gate(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+    key: &str,
+) -> Result<RawSnapshot, Response> {
+    use crate::curation::{RegistryType, RequestVersion};
+    let rc = state.curation_snapshot();
+    let engine = &rc.curation_engine;
+    if crate::curation::is_internal_namespace(engine, RegistryType::Raw, path) {
+        return Ok(RawSnapshot::NotRead);
+    }
+    let needs_date = crate::curation::download_needs_release_date(
+        engine,
+        rc.bypass(),
+        headers,
+        RegistryType::Raw,
+        path,
+        RequestVersion::Unspecified,
+    );
+    let snapshot = if needs_date {
+        match state.storage.stat(key).await {
+            Some(meta) => RawSnapshot::Meta(meta),
+            None => RawSnapshot::Missing,
+        }
+    } else {
+        RawSnapshot::NotRead
+    };
+    let publish_date = match &snapshot {
+        RawSnapshot::Meta(meta) => Some(crate::curation::publish_date_of(meta)),
+        RawSnapshot::NotRead | RawSnapshot::Missing => None,
+    };
+    match crate::curation::check_download(
+        engine,
+        rc.bypass(),
+        headers,
+        RegistryType::Raw,
+        path,
+        RequestVersion::Unspecified,
+        publish_date,
+    ) {
+        Some(refusal) => Err(refusal),
+        None => Ok(snapshot),
+    }
+}
+
 async fn download(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -65,28 +134,11 @@ async fn download(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    // mtime fallback — Raw is always hosted (no proxy)
-    let publish_date = crate::curation::extract_mtime_as_publish_date(&state.storage, &key).await;
-
-    // Curation check — raw files are treated as name=path, no version. #733: raw is hosted-only
-    // (no upstream), so an internal-namespace file is operator-owned — skip curation and serve the
-    // local copy below; a missing one 404s naturally (nothing is ever proxied).
-    if !crate::curation::is_internal_namespace(
-        &state.curation().curation_engine,
-        crate::curation::RegistryType::Raw,
-        &path,
-    ) {
-        if let Some(response) = crate::curation::check_download(
-            &state.curation().curation_engine,
-            state.bypass_token().as_deref(),
-            &headers,
-            crate::curation::RegistryType::Raw,
-            &path,
-            crate::curation::RequestVersion::Unspecified,
-            publish_date,
-        ) {
-            return response;
-        }
+    match raw_gate(&state, &headers, &path, &key).await {
+        Err(refusal) => return refusal,
+        // Decided without the file's date because none could be read: not opened now (#1368).
+        Ok(RawSnapshot::Missing) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(RawSnapshot::NotRead | RawSnapshot::Meta(_)) => {}
     }
 
     // Streamed serve with STREAMING integrity verification. The buffered
@@ -601,7 +653,11 @@ async fn delete_file(
     }
 }
 
-async fn check_exists(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+async fn check_exists(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     if !state.config.raw.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -610,7 +666,17 @@ async fn check_exists(State(state): State<AppState>, Path(path): Path<String>) -
     if validate_storage_key(&key).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match state.storage.stat(&key).await {
+    // Same decision as GET, before the file is described (#1368): a refused HEAD is GET's
+    // refusal - axum drops the body of a HEAD response and keeps its headers - and says nothing
+    // about the file's size, pin or mtime. The file is described by the one `stat` the decision
+    // read, or by one `stat` now when it read none.
+    let meta = match raw_gate(&state, &headers, &path, &key).await {
+        Err(refusal) => return refusal,
+        Ok(RawSnapshot::Missing) => None,
+        Ok(RawSnapshot::Meta(meta)) => Some(meta),
+        Ok(RawSnapshot::NotRead) => state.storage.stat(&key).await,
+    };
+    match meta {
         Some(meta) => {
             let mut builder = axum::http::Response::builder()
                 .status(StatusCode::OK)
@@ -1210,6 +1276,152 @@ mod integration_tests {
         assert_eq!(put2.status(), StatusCode::OK);
         let get2 = send(&ctx.app, Method::GET, "/raw/public.txt", "").await;
         assert_eq!(get2.status(), StatusCode::OK);
+    }
+
+    /// Enforce mode with `secret*` and `internal*` blocklisted for raw, `internal*` an
+    /// internal namespace, and an optional bypass token.
+    fn curated_context(
+        bypass: Option<&str>,
+    ) -> (crate::test_helpers::TestContext, tempfile::TempDir) {
+        use crate::config::CurationMode;
+        let blocklist_dir = tempfile::TempDir::new().unwrap();
+        let blocklist_path = blocklist_dir.path().join("blocklist.json");
+        std::fs::write(
+            &blocklist_path,
+            r#"{"version": 1, "rules": [
+                {"registry": "raw", "name": "secret*", "version": "*", "reason": "blocked"},
+                {"registry": "raw", "name": "internal*", "version": "*", "reason": "blocked"}
+            ]}"#,
+        )
+        .unwrap();
+        let bp = blocklist_path.to_str().unwrap().to_string();
+        let bypass = bypass.map(crate::secrets::ProtectedString::from);
+        let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
+            cfg.curation.mode = CurationMode::Enforce;
+            cfg.curation.blocklist_path = Some(bp);
+            cfg.curation.internal_namespaces = vec!["internal*".to_string()];
+            cfg.curation.bypass_token = bypass;
+        });
+        (ctx, blocklist_dir)
+    }
+
+    // #1368: HEAD on a path curation blocks answers exactly what GET answers - same status,
+    // and none of the file's own metadata (size, pin, mtime).
+    #[tokio::test]
+    async fn head_on_a_curation_blocked_path_refuses_like_get() {
+        let (ctx, _dir) = curated_context(None);
+        let content = b"thirty-seven bytes of a blocked file!".to_vec();
+        let put = send(&ctx.app, Method::PUT, "/raw/secret.bin", content.clone()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let get = send(&ctx.app, Method::GET, "/raw/secret.bin", "").await;
+        let head = send(&ctx.app, Method::HEAD, "/raw/secret.bin", "").await;
+        assert_eq!(get.status(), StatusCode::FORBIDDEN, "GET must be refused");
+        assert_eq!(head.status(), get.status(), "HEAD must answer as GET does");
+        for name in ["content-type", "content-length"] {
+            assert_eq!(
+                head.headers().get(name),
+                get.headers().get(name),
+                "a refused HEAD carries GET's {name}"
+            );
+        }
+        for name in ["etag", "last-modified"] {
+            assert!(
+                head.headers().get(name).is_none(),
+                "a refused HEAD must not carry the file's {name}"
+            );
+        }
+        let len = content.len().to_string();
+        assert_ne!(
+            head.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(len.as_str()),
+            "a refused HEAD must not carry the file's size"
+        );
+        assert!(body_bytes(head).await.is_empty(), "HEAD has no body");
+
+        // A nested blocked path and a missing blocked path are refused the same way:
+        // HEAD tells nothing about whether the file exists.
+        let missing = send(&ctx.app, Method::HEAD, "/raw/secret-never-uploaded.bin", "").await;
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+    }
+
+    // #1368: the internal-namespace exception is the same for HEAD as for GET (#733): an
+    // operator-owned file is served locally, even when a blocklist rule names it.
+    #[tokio::test]
+    async fn head_on_an_internal_namespace_path_is_served_like_get() {
+        let (ctx, _dir) = curated_context(None);
+        let put = send(&ctx.app, Method::PUT, "/raw/internal.bin", b"ours".to_vec()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let get = send(&ctx.app, Method::GET, "/raw/internal.bin", "").await;
+        let head = send(&ctx.app, Method::HEAD, "/raw/internal.bin", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.headers().get("etag").is_some());
+        assert_eq!(head.headers().get("content-length").unwrap(), "4");
+    }
+
+    // #1368: a path curation lets through answers HEAD as before.
+    #[tokio::test]
+    async fn head_on_an_allowed_path_is_unchanged_under_curation() {
+        let (ctx, _dir) = curated_context(None);
+        let put = send(&ctx.app, Method::PUT, "/raw/public.bin", b"hello".to_vec()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let head = send(&ctx.app, Method::HEAD, "/raw/public.bin", "").await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.headers().get("etag").is_some());
+        assert!(head.headers().get("last-modified").is_some());
+        assert_eq!(head.headers().get("content-length").unwrap(), "5");
+        let missing = send(&ctx.app, Method::HEAD, "/raw/public-missing.bin", "").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    // #1368: audit mode logs and serves - for HEAD as for GET.
+    #[tokio::test]
+    async fn head_in_audit_mode_is_served_like_get() {
+        use crate::config::CurationMode;
+        let blocklist_dir = tempfile::TempDir::new().unwrap();
+        let blocklist_path = blocklist_dir.path().join("blocklist.json");
+        std::fs::write(
+            &blocklist_path,
+            r#"{"version": 1, "rules": [{"registry": "raw", "name": "secret*", "version": "*", "reason": "blocked"}]}"#,
+        )
+        .unwrap();
+        let bp = blocklist_path.to_str().unwrap().to_string();
+        let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
+            cfg.curation.mode = CurationMode::Audit;
+            cfg.curation.blocklist_path = Some(bp);
+        });
+        let put = send(&ctx.app, Method::PUT, "/raw/secret.bin", b"hello".to_vec()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+        let get = send(&ctx.app, Method::GET, "/raw/secret.bin", "").await;
+        let head = send(&ctx.app, Method::HEAD, "/raw/secret.bin", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.headers().get("etag").is_some());
+    }
+
+    // #1368: the bypass token opens HEAD exactly as it opens GET.
+    #[tokio::test]
+    async fn head_with_the_bypass_token_is_served_like_get() {
+        let (ctx, _dir) = curated_context(Some("let-me-in"));
+        let put = send(&ctx.app, Method::PUT, "/raw/secret.bin", b"hello".to_vec()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let token = vec![("x-nora-bypass-token", "let-me-in")];
+        let get =
+            send_with_headers(&ctx.app, Method::GET, "/raw/secret.bin", token.clone(), "").await;
+        let head = send_with_headers(&ctx.app, Method::HEAD, "/raw/secret.bin", token, "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.headers().get("etag").is_some());
+
+        let wrong = vec![("x-nora-bypass-token", "wrong")];
+        let head = send_with_headers(&ctx.app, Method::HEAD, "/raw/secret.bin", wrong, "").await;
+        assert_eq!(head.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

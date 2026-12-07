@@ -943,6 +943,31 @@ async fn check_exists(
     if !state.config.rpm.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
+    // A package of a proxied repo under an active quarantine: the decision GET takes on a cache
+    // hit, on the same checked path and verified bytes (#1368). Otherwise — quarantine off,
+    // mutable path, hosted repo — HEAD answers from `stat` as it always did.
+    if state.config.rpm.proxies.contains_key(&repo) {
+        let lower = path.to_ascii_lowercase();
+        let immutable = lower.ends_with(".rpm") || lower.ends_with(".drpm");
+        let policy = crate::registry::repo_quarantine_policy(&state, "rpm");
+        if immutable && policy.0 != crate::digest_quarantine::QuarantineMode::Off {
+            if !crate::registry::rpm_upstream_path_ok(&path) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let key = package_key(&repo, &path);
+            if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            return crate::registry::repo_proxy_head(
+                &state,
+                "rpm",
+                &key,
+                &policy,
+                content_type(&path),
+            )
+            .await;
+        }
+    }
     let key = package_key(&repo, &path);
     if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
         return StatusCode::BAD_REQUEST.into_response();

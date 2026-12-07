@@ -481,6 +481,13 @@ pub struct ReloadableConfig {
     pub loaded_at: i64,
 }
 
+impl ReloadableConfig {
+    /// The bypass token of this version of the config.
+    pub fn bypass(&self) -> Option<&str> {
+        self.bypass_token.as_ref().map(|t| t.expose())
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Storage,
@@ -563,6 +570,13 @@ impl AppState {
     /// Load a snapshot of the current curation engine (lock-free read via ArcSwap).
     pub fn curation(&self) -> arc_swap::Guard<Arc<ReloadableConfig>> {
         self.reloadable.load()
+    }
+
+    /// One version of the reloadable curation config — engine and bypass token together — held
+    /// for a whole request, across its awaits. A decision that reads the engine and the token
+    /// through two loads can see two versions when a reload lands between them (#1368).
+    pub fn curation_snapshot(&self) -> Arc<ReloadableConfig> {
+        self.reloadable.load_full()
     }
 
     /// Shorthand for the curation bypass token from the reloadable config.

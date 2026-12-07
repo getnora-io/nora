@@ -1273,7 +1273,13 @@ impl crate::storage::StorageBackend for OutageBackend {
     )> {
         self.outage.wait_answer().await;
         self.check_read(key)?;
-        self.inner.get_reader(key).await
+        if self.outage.read_fault(key) != Some(ReadFault::Tampered) {
+            return self.inner.get_reader(key).await;
+        }
+        // A tampered copy streams other bytes under the pin of the bytes written, as `get` does.
+        let (data, pin) = self.get(key).await?;
+        let len = data.len() as u64;
+        Ok((len, pin, Box::pin(std::io::Cursor::new(data.to_vec()))))
     }
 
     async fn get_range(
