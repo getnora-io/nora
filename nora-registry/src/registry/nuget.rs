@@ -10038,6 +10038,132 @@ mod push {
         assert_eq!(push(&ctx.app, &key, &large).await, StatusCode::CREATED);
     }
 
+    /// `PUT` of `chunks`, one chunk of the body each, with `key` as `X-NuGet-ApiKey`: the status
+    /// and the body of the answer.
+    async fn push_chunks(
+        app: &axum::Router,
+        key: &str,
+        chunks: Vec<Vec<u8>>,
+    ) -> (StatusCode, String) {
+        use futures::StreamExt;
+        let stream = futures::stream::iter(chunks)
+            .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)));
+        let ct = content_type();
+        let resp = send_with_headers(
+            app,
+            Method::PUT,
+            PUSH,
+            vec![("content-type", ct.as_str()), ("x-nuget-apikey", key)],
+            axum::body::Body::from_stream(stream),
+        )
+        .await;
+        let status = resp.status();
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        (status, body)
+    }
+
+    /// The files left in the push spool.
+    fn spooled(ctx: &TestContext) -> Vec<std::path::PathBuf> {
+        let spool =
+            std::path::Path::new(&ctx.state.config.storage.path).join(super::PUSH_TEMP_SUBDIR);
+        std::fs::read_dir(&spool)
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The head of a push's form — up to the end of the headers of its first part — is judged by
+    /// its bytes, not by how the body is cut: the first boundary cut in two with the headers and
+    /// a MiB of the package in the next chunk, and a form sent a byte at a time, push as the same
+    /// form in one chunk does, and the package is served as its bytes.
+    #[tokio::test]
+    async fn a_form_head_pushes_however_the_body_is_cut() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+
+        let package = nupkg("Acme.Tools", "1.0.0", &[7u8; 1024 * 1024]);
+        let body = form("package.nupkg", &package);
+        let head_end = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let half = BOUNDARY.len() / 2;
+        let cut = vec![
+            body[..half].to_vec(),
+            body[half..head_end + 1024 * 1024].to_vec(),
+            body[head_end + 1024 * 1024..].to_vec(),
+        ];
+        let (status, why) = push_chunks(&ctx.app, &key, cut).await;
+        assert_eq!(status, StatusCode::CREATED, "{why}");
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+
+        let small = nupkg("Acme.Tools", "2.0.0", b"two");
+        let bytes = form("package.nupkg", &small)
+            .into_iter()
+            .map(|b| vec![b])
+            .collect();
+        let pushed = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            push_chunks(&ctx.app, &key, bytes),
+        )
+        .await
+        .expect("a form a byte at a time pushes within 30 s");
+        assert_eq!(pushed.0, StatusCode::CREATED, "{}", pushed.1);
+        assert_eq!(
+            get(
+                &ctx,
+                "/nuget/v3/flatcontainer/acme.tools/2.0.0/acme.tools.2.0.0.nupkg"
+            )
+            .await,
+            (StatusCode::OK, small)
+        );
+    }
+
+    /// More than the bound outside the package is refused wherever it is: a preamble of empty
+    /// lines before the first boundary, a header line of the package's part, and the headers of
+    /// a part after the package — each in one chunk with the rest of the form, and the preamble
+    /// cut too. Nothing is stored or left in the spool.
+    #[tokio::test]
+    async fn a_form_head_over_the_bound_is_refused_in_any_chunk() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let whole = form("package.nupkg", &package);
+        let padding = "a".repeat(100 * 1024);
+
+        let mut preamble = b"\r\n\r\n".repeat(25 * 1024);
+        preamble.extend_from_slice(&whole);
+
+        let mut header = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\nX-Padding: {padding}\r\n\r\n"
+        )
+        .into_bytes();
+        header.extend_from_slice(&package);
+        header.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+
+        let mut after = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\n\r\n"
+        )
+        .into_bytes();
+        after.extend_from_slice(&package);
+        after.extend_from_slice(
+            format!("\r\n--{BOUNDARY}\r\nX-Padding: {padding}\r\n\r\nmore\r\n--{BOUNDARY}--\r\n")
+                .as_bytes(),
+        );
+
+        let preamble_cut = preamble.chunks(48 * 1024).map(<[u8]>::to_vec).collect();
+        for (case, chunks) in [
+            ("a preamble of empty lines", vec![preamble]),
+            ("a preamble of empty lines, cut", preamble_cut),
+            ("a header line of the package's part", vec![header]),
+            ("the headers of a part after the package", vec![after]),
+        ] {
+            let (status, why) = push_chunks(&ctx.app, &key, chunks).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {why}");
+            assert!(why.contains("outside the package"), "{case}: {why}");
+            assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new(), "{case}");
+            assert_eq!(spooled(&ctx), Vec::<std::path::PathBuf>::new(), "{case}");
+        }
+    }
+
     /// A push is a form of one part, `package`, that ends. A part under another name, a form
     /// whose closing boundary never comes — the body ending or stalling after the package — and
     /// a form with a part after the package are refused, 400 or 408, and store nothing. The
