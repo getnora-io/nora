@@ -85,6 +85,8 @@ mod validation;
 mod test_env;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod upstream_connect_tests;
 
 use arc_swap::ArcSwap;
 use axum::{body::Bytes, extract::DefaultBodyLimit, http::HeaderValue, middleware, Router};
@@ -718,6 +720,21 @@ fn build_http_client(
     http_client_builder(tls, timeout, no_proxy, redirect)
         .build()
         .expect("Failed to build HTTP client")
+}
+
+/// The builder of an upstream client of `nora serve`, for a redirect policy: the shared
+/// builder with no request timeout of its own (each request sets its format's
+/// `proxy_timeout`), and `server.upstream_connect_timeout` for a connection to become ready,
+/// unless it is `0` (#1361). A request timeout shorter than it ends the attempt first.
+pub(crate) fn serve_upstream_builder(
+    config: &Config,
+    redirect: Option<reqwest::redirect::Policy>,
+) -> reqwest::ClientBuilder {
+    let builder = http_client_builder(&config.tls, None, false, redirect.unwrap_or_default());
+    match config.server.upstream_connect_timeout {
+        0 => builder,
+        secs => builder.connect_timeout(std::time::Duration::from_secs(secs)),
+    }
 }
 
 /// The builder [`build_http_client`] finishes: user agent, redirect policy, timeout, proxy
@@ -3678,13 +3695,17 @@ async fn run_server(
     config.warn_plaintext_credentials();
 
     log_outbound_proxy();
+    match config.server.upstream_connect_timeout {
+        0 => info!("Upstream connect timeout: none, an attempt ends at the request timeout"),
+        secs => info!(seconds = secs, "Upstream connect timeout"),
+    }
     // Built before NuGet discovery writes into the configuration: what discovery finds is not
     // the operator's.
     let clients = match upstream_client::upstream_clients(
         &config,
         upstream_client::ProxySource::Env,
         &[],
-        |redirect| http_client_builder(&config.tls, None, false, redirect.unwrap_or_default()),
+        |redirect| serve_upstream_builder(&config, redirect),
     ) {
         Ok(clients) => clients,
         Err(e) => {
