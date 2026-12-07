@@ -269,6 +269,8 @@ fn build_context_full(
             enabled: true,
             max_file_size: 1_048_576, // 1 MB
             cache_control: "no-cache".to_string(),
+            proxies: Default::default(),
+            proxy_timeout: 5,
         },
         gems: GemsConfig::default(),
         terraform: TerraformConfig::default(),
@@ -454,6 +456,7 @@ fn build_context_full(
         proxy_coalesce: crate::proxy_coalesce::InflightMap::new(),
         blob_flights: crate::proxy_coalesce::InflightMap::new(),
         package_fills: crate::proxy_coalesce::InflightMap::new(),
+        raw_fills: crate::proxy_coalesce::InflightMap::new(),
         manifest_flights: crate::proxy_coalesce::InflightMap::new(),
         manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
         digest_store: Arc::new(crate::digest_quarantine::DigestStore::empty(&storage_path)),

@@ -53,7 +53,7 @@ Open [http://localhost:4000/ui/](http://localhost:4000/ui/): the registry is rea
 | Debian / APT | opt-in | ✅ |
 | Hugging Face Hub | opt-in | — |
 
-Opt-in: the Hugging Face proxy (`NORA_HF_ENABLED=true`) and RPM/Debian pull-through (`[rpm.proxies]`, `[deb.proxies]`). Default upstreams, protocol coverage and client notes for each format: [COMPAT.md](COMPAT.md).
+Opt-in: the Hugging Face proxy (`NORA_HF_ENABLED=true`) and pull-through for RPM, Debian and raw files (`[rpm.proxies]`, `[deb.proxies]`, `[raw.proxies]`). Default upstreams, protocol coverage and client notes for each format: [COMPAT.md](COMPAT.md).
 
 ## Install
 

@@ -2612,6 +2612,23 @@ mod package_proxy_tests {
     }
 
     #[tokio::test]
+    async fn an_upstream_429_for_a_package_is_not_found_and_opens_no_rate_limit_window() {
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "17"))
+            .expect(2)
+            .mount(&up)
+            .await;
+        let ctx = create_test_context_with_config(proxying(up.uri(), |_| {}));
+
+        for attempt in ["first", "second"] {
+            let resp = send(&ctx.app, Method::GET, URI, "").await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{attempt}");
+        }
+        up.verify().await;
+    }
+
+    #[tokio::test]
     async fn a_package_that_declares_a_length_above_the_limit_is_refused_before_its_body_is_read() {
         const LIMIT: u64 = 32 * 1024 * 1024;
         let (up, counted) = counting_upstream(LIMIT + 1).await;

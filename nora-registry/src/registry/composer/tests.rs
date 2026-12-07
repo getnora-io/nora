@@ -2069,7 +2069,7 @@ async fn a_version_an_upstream_adds_later_starts_young() {
 async fn the_first_seen_ledger_is_internal_state_backup_carries() {
     let key = first_seen_key(&p2_key("acme/lib", false));
     assert!(
-        crate::registry::npm::INTERNAL_PREFIXES
+        crate::registry::INTERNAL_PREFIXES
             .iter()
             .any(|prefix| key.starts_with(prefix)),
         "{key}"

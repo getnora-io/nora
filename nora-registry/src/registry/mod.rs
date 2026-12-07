@@ -29,6 +29,13 @@ pub(crate) mod terraform;
 #[cfg(test)]
 mod ns_isolation_metadata_tests;
 
+/// The internal state carried by backup and migrate along with what `list()` shows.
+pub(crate) const INTERNAL_PREFIXES: &[&str] = &[
+    npm::ORIGINS_PREFIX,
+    npm::FIRST_SEEN_PREFIX,
+    raw::PIN_RECORD_PREFIX,
+];
+
 pub use ansible::routes as ansible_routes;
 pub(crate) use cargo_registry::canonical_crate_name;
 pub use cargo_registry::rebuild_crate_name_records as rebuild_cargo_name_records;
@@ -296,7 +303,7 @@ fn upstream_auth_header(
 /// with `Retry-After` (#1198). An upstream that rate-limited NORA may have the artifact and can
 /// be asked again soon: that decides the miss over every other answer, as a 429 with the
 /// shortest `Retry-After` among them, since clients retry a 429 and not a 5xx (#1191).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct UpstreamMiss {
     /// An upstream sent NORA where the guard refuses to go: decides the miss over every other
     /// answer (502).
@@ -965,14 +972,14 @@ pub(crate) async fn proxy_fetch_on_429(
 pub(crate) async fn proxy_fetch_response(
     client: &crate::upstream_client::UpstreamClient,
     url: &str,
-    timeout: Duration,
+    (timeout, on_429): (Duration, On429),
     auth: Option<UpstreamAuth<'_>>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
 ) -> Result<reqwest::Response, ProxyError> {
     proxy_fetch_core_with(
         client,
         url,
-        (timeout, Retry::Once, On429::NotFound),
+        (timeout, Retry::Once, on_429),
         auth,
         None,
         (
@@ -1373,7 +1380,7 @@ impl RepoProxyFile<'_> {
         let response = proxy_fetch_response(
             &self.state.http_client,
             &self.url,
-            Duration::from_secs(self.timeout_secs),
+            (Duration::from_secs(self.timeout_secs), On429::NotFound),
             self.auth,
             (&self.state.circuit_breaker, self.rt.into()),
         )
