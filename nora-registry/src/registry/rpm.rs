@@ -2517,7 +2517,12 @@ mod package_proxy_tests {
         std::fs::write(&src, BODY).unwrap();
         ctx.state
             .storage
-            .put_from_path(KEY, &src, None)
+            .put_from_path(
+                KEY,
+                &src,
+                None,
+                &nora_registry::annotations::Annotations::default(),
+            )
             .await
             .unwrap();
         assert_eq!(ctx.state.storage.pin(KEY).await, None);

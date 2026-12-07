@@ -540,7 +540,7 @@ impl Storage {
             Ok(actual) if actual == expected => Ok((data, recorded)),
             // Genuine hash mismatch — tampering or at-rest corruption.
             // Fail-closed: never serve the tampered bytes (#582).
-            Ok(actual) => Err(integrity_violation(key, &expected, &actual)),
+            Ok(actual) => Err(integrity_violation(key, expected, &actual)),
             // Verification task itself panicked. We cannot prove the bytes are
             // intact, so fail closed too — a crashed verifier must not become an
             // integrity bypass (#582).

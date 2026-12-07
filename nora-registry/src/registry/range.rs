@@ -404,7 +404,15 @@ mod tests {
         use axum::http::{header, HeaderMap, StatusCode};
         let backend = crate::storage::ObjectStorage::in_memory();
         let pin = "0".repeat(64);
-        backend.put("raw/f.bin", b"0123456789", &pin).await.unwrap();
+        backend
+            .put(
+                "raw/f.bin",
+                b"0123456789",
+                &pin,
+                &nora_registry::annotations::Annotations::default(),
+            )
+            .await
+            .unwrap();
         let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(backend));
         let mut headers = HeaderMap::new();
         headers.insert(header::RANGE, "bytes=0-3".parse().unwrap());

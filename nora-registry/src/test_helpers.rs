@@ -2399,15 +2399,24 @@ pub fn mutation_probe(path: &str) -> (Storage, ProbeHandle) {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for MutationProbe {
-    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+    async fn put(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+        annotations: &nora_registry::annotations::Annotations,
+    ) -> crate::storage::Result<()> {
         self.probe.mutated("put", key).await;
-        self.inner.put(key, data, sha256).await
+        self.inner.put(key, data, sha256, annotations).await
     }
-    async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
         self.inner.get(key).await
     }
-    async fn pin(&self, key: &str) -> Option<String> {
-        self.inner.pin(key).await
+    async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+        self.inner.recorded(key).await
     }
     async fn delete(&self, key: &str) -> crate::storage::Result<()> {
         self.probe.mutated("delete", key).await;
@@ -2454,9 +2463,12 @@ impl crate::storage::StorageBackend for MutationProbe {
         key: &str,
         src: &std::path::Path,
         sha256: Option<&str>,
+        annotations: &nora_registry::annotations::Annotations,
     ) -> crate::storage::Result<()> {
         self.probe.mutated("put_from_path", key).await;
-        self.inner.put_from_path(key, src, sha256).await
+        self.inner
+            .put_from_path(key, src, sha256, annotations)
+            .await
     }
     async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
         self.probe.mutated("copy", dst).await;
@@ -2467,7 +2479,7 @@ impl crate::storage::StorageBackend for MutationProbe {
         key: &str,
     ) -> crate::storage::Result<(
         u64,
-        Option<String>,
+        crate::storage::Recorded,
         std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     )> {
         self.inner.get_reader(key).await
