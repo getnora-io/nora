@@ -9943,6 +9943,11 @@ mod push {
         }
     }
 
+    /// The SHA-256 of `bytes`, as a record names it.
+    fn sha(bytes: &[u8]) -> String {
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
+    }
+
     /// `PUT` of `body` as it is, with `key` as `X-NuGet-ApiKey`.
     async fn push_body(app: &axum::Router, key: &str, body: axum::body::Body) -> StatusCode {
         let ct = content_type();
@@ -10139,5 +10144,133 @@ mod push {
         assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
         assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
         assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The records of versions stored, one per version.
+    async fn records(ctx: &TestContext) -> Vec<String> {
+        let mut keys = nuget_keys(ctx).await;
+        keys.retain(|k| k.ends_with("/version.json"));
+        keys
+    }
+
+    /// Readiness 11: two pushes of one version as other bytes at once — the first held at its
+    /// record while the second has passed its checks. One is recorded (201), the other refused
+    /// 409, and the version is served as the bytes of the one recorded.
+    #[tokio::test]
+    async fn concurrent_pushes_of_one_version_record_one_of_them() {
+        let upstream = upstream().await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let uri = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+            &[("alice", "secret")],
+            storage,
+            move |cfg| configure(cfg, &uri),
+        );
+        let key = token(&ctx, Role::Write);
+        let first = nupkg("Acme.Tools", "1.0.0", b"one");
+        let second = nupkg("Acme.Tools", "1.0.0", b"two");
+        let spawn_push = |package: Vec<u8>| {
+            let (app, key) = (ctx.app.clone(), key.clone());
+            tokio::spawn(async move { push(&app, &key, &package).await })
+        };
+
+        let hold = outage.hold_write_of("/version.json", sha(&first).as_bytes());
+        let one = spawn_push(first.clone());
+        // CANCEL-SAFETY: `reached` only waits on a notification; dropping it on the deadline
+        // fails the test and leaves nothing behind.
+        tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+            .await
+            .expect("the first push never reached its record");
+        let two = spawn_push(second.clone());
+        // The second has passed its checks once it holds the version's lock as well (the lock's
+        // table, the first push, the second and this test), or has ended: a commit not under the
+        // lock is still judged by what is recorded.
+        let lock = ctx.state.publish_lock("nuget/hosted/acme.tools@1.0.0");
+        let mut waited = 0;
+        while std::sync::Arc::strong_count(&lock) < 4 && !two.is_finished() {
+            assert!(waited < 2000, "the second push never reached the version");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        hold.release();
+        let answers = [one.await.unwrap(), two.await.unwrap()];
+
+        let winner = match answers {
+            [StatusCode::CREATED, StatusCode::CONFLICT] => first,
+            [StatusCode::CONFLICT, StatusCode::CREATED] => second,
+            other => panic!("one push recorded and one refused, not {other:?}"),
+        };
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, winner));
+        assert_eq!(records(&ctx).await.len(), 1);
+    }
+
+    /// Readiness 11: a push and an import of other bytes of one version at once — the import a
+    /// process of its own, outside the server's lock. Whichever records first decides the
+    /// version's bytes; the other is refused, and the version is served as the first one's.
+    #[tokio::test]
+    async fn a_push_and_an_import_of_one_version_at_once_record_one() {
+        for import_first in [true, false] {
+            let upstream = upstream().await;
+            let (storage, outage) = crate::test_helpers::outage_storage();
+            let uri = upstream.uri();
+            let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+                &[("alice", "secret")],
+                storage,
+                move |cfg| configure(cfg, &uri),
+            );
+            let key = token(&ctx, Role::Write);
+            let pushed = nupkg("Acme.Tools", "1.0.0", b"pushed");
+            let imported = nupkg("Acme.Tools", "1.0.0", b"imported");
+            let import = |package: Vec<u8>| {
+                let storage = ctx.state.storage.clone();
+                async move {
+                    let staged = tempfile::NamedTempFile::new().unwrap();
+                    std::fs::write(staged.path(), &package).unwrap();
+                    let read =
+                        super::pushed_package(std::io::Cursor::new(package.clone())).unwrap();
+                    super::commit_imported_package(&storage, &read, staged.path(), &sha(&package))
+                        .await
+                }
+            };
+            let winner = if import_first {
+                // The push holds at its record; the import records meanwhile.
+                let hold = outage.hold_write_of("/version.json", sha(&pushed).as_bytes());
+                let (app, owned_key, owned) = (ctx.app.clone(), key.clone(), pushed.clone());
+                let push_task = tokio::spawn(async move { push(&app, &owned_key, &owned).await });
+                // CANCEL-SAFETY: as above, a notification only.
+                tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+                    .await
+                    .expect("the push never reached its record");
+                assert_eq!(
+                    import(imported.clone()).await.unwrap(),
+                    super::Committed::Recorded
+                );
+                hold.release();
+                assert_eq!(push_task.await.unwrap(), StatusCode::CONFLICT);
+                imported
+            } else {
+                // The import holds at its record; the push records meanwhile.
+                let hold = outage.hold_write_of("/version.json", sha(&imported).as_bytes());
+                let import_task = tokio::spawn(import(imported.clone()));
+                // CANCEL-SAFETY: as above, a notification only.
+                tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+                    .await
+                    .expect("the import never reached its record");
+                assert_eq!(push(&ctx.app, &key, &pushed).await, StatusCode::CREATED);
+                hold.release();
+                let refused = import_task.await.unwrap();
+                assert!(
+                    matches!(refused, Err(super::CommitError::OtherBytes { .. })),
+                    "{refused:?}"
+                );
+                pushed
+            };
+            assert_eq!(
+                get(&ctx, FILE).await,
+                (StatusCode::OK, winner),
+                "import first: {import_first}"
+            );
+            assert_eq!(records(&ctx).await.len(), 1, "import first: {import_first}");
+        }
     }
 }
