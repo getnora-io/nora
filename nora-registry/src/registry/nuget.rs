@@ -10515,31 +10515,43 @@ mod push {
         let key = token(&ctx, Role::Write);
         let first = nupkg("Acme.Tools", "1.0.0", b"one");
         let second = nupkg("Acme.Tools", "1.0.0", b"two");
-        let spawn_push = |package: Vec<u8>| {
-            let (app, key) = (ctx.app.clone(), key.clone());
-            tokio::spawn(async move { push(&app, &key, &package).await })
-        };
-
         let hold = outage.hold_write_of("/version.json", sha(&first).as_bytes());
-        let one = spawn_push(first.clone());
-        // CANCEL-SAFETY: `reached` only waits on a notification; dropping it on the deadline
-        // fails the test and leaves nothing behind.
-        tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
-            .await
-            .expect("the first push never reached its record");
-        let two = spawn_push(second.clone());
-        // The second has passed its checks once it holds the version's lock as well (the lock's
-        // table, the first push, the second and this test), or has ended: a commit not under the
-        // lock is still judged by what is recorded.
-        let lock = ctx.state.publish_lock("nuget/hosted/acme.tools@1.0.0");
-        let mut waited = 0;
-        while std::sync::Arc::strong_count(&lock) < 4 && !two.is_finished() {
-            assert!(waited < 2000, "the second push never reached the version");
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            waited += 1;
-        }
-        hold.release();
-        let answers = [one.await.unwrap(), two.await.unwrap()];
+        let one = push(&ctx.app, &key, &first);
+        let rest = async {
+            // CANCEL-SAFETY: `reached` only waits on a notification; dropping it on the deadline
+            // fails the test and leaves nothing behind.
+            tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+                .await
+                .expect("the first push never reached its record");
+            let two = push(&ctx.app, &key, &second);
+            tokio::pin!(two);
+            // The second has passed its checks once it holds the version's lock as well (the
+            // lock's table, the first push, the second and this test), or has ended: a commit not
+            // under the lock is still judged by what is recorded.
+            let lock = ctx.state.publish_lock("nuget/hosted/acme.tools@1.0.0");
+            let mut ended = None;
+            let mut waited = 0;
+            while std::sync::Arc::strong_count(&lock) < 4 {
+                assert!(waited < 2000, "the second push never reached the version");
+                // CANCEL-SAFETY: the sleep is dropped when the second push ends first; the push is
+                // polled through `&mut`, so it is not dropped, and once ended it is not polled again.
+                tokio::select! {
+                    answer = &mut two => {
+                        ended = Some(answer);
+                        break;
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                }
+                waited += 1;
+            }
+            hold.release();
+            match ended {
+                Some(answer) => answer,
+                None => two.await,
+            }
+        };
+        let (one, two) = futures::future::join(one, rest).await;
+        let answers = [one, two];
 
         let winner = match answers {
             [StatusCode::CREATED, StatusCode::CONFLICT] => first,
