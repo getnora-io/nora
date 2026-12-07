@@ -10258,6 +10258,8 @@ mod push {
         };
         let exact = headers_end(MAX - part.len());
         assert_eq!(exact.len(), MAX);
+        let past = headers_end(MAX - part.len() + 1);
+        assert_eq!(past.len(), MAX + 1);
         let over = headers_end(MAX - part.len() + 2);
         let mut with_package = exact.clone();
         with_package.extend_from_slice(&[7u8; 200 * 1024]);
@@ -10270,6 +10272,7 @@ mod push {
         for (case, body, expected) in [
             ("a client's head", part.clone().into_bytes(), (true, true)),
             ("a head ending at the bound", exact, (true, true)),
+            ("a head ending a byte past the bound", past, (false, false)),
             ("a head ending past the bound", over, (false, false)),
             (
                 "a head and a package past the bound",
