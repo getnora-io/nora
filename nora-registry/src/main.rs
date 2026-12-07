@@ -85,6 +85,8 @@ mod validation;
 mod test_env;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod upstream_connect_tests;
 
 use arc_swap::ArcSwap;
 use axum::{body::Bytes, extract::DefaultBodyLimit, http::HeaderValue, middleware, Router};
@@ -704,6 +706,15 @@ fn build_http_client(
     http_client_builder(tls, timeout, no_proxy, redirect)
         .build()
         .expect("Failed to build HTTP client")
+}
+
+/// The builder of an upstream client of `nora serve`, for a redirect policy: the shared
+/// builder with no timeout of its own (each request sets its format's `proxy_timeout`).
+pub(crate) fn serve_upstream_builder(
+    config: &Config,
+    redirect: Option<reqwest::redirect::Policy>,
+) -> reqwest::ClientBuilder {
+    http_client_builder(&config.tls, None, false, redirect.unwrap_or_default())
 }
 
 /// The builder [`build_http_client`] finishes: user agent, redirect policy, timeout, proxy
@@ -3670,7 +3681,7 @@ async fn run_server(
         &config,
         upstream_client::ProxySource::Env,
         &[],
-        |redirect| http_client_builder(&config.tls, None, false, redirect.unwrap_or_default()),
+        |redirect| serve_upstream_builder(&config, redirect),
     ) {
         Ok(clients) => clients,
         Err(e) => {

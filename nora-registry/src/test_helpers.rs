@@ -193,6 +193,7 @@ fn build_context_full(
             maintenance_stall_secs: 300,
             trust_upstream_dates: true,
             upstream_inside: "refuse".to_string(),
+            upstream_connect_timeout: 5,
             upstream_inside_hosts: Vec::new(),
             nat64_prefixes: Vec::new(),
         },
@@ -406,8 +407,7 @@ fn build_context_full(
         },
         &["127.0.0.0/8", "::1/128"],
         |redirect| {
-            let builder =
-                crate::http_client_builder(&config.tls, None, false, redirect.unwrap_or_default());
+            let builder = crate::serve_upstream_builder(&config, redirect);
             // No idle connections: every request opens its own, so the recorder sees each one.
             if egress {
                 builder.pool_max_idle_per_host(0)
