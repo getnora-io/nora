@@ -10273,4 +10273,73 @@ mod push {
             assert_eq!(records(&ctx).await.len(), 1, "import first: {import_first}");
         }
     }
+
+    /// Readiness 4, through the server's own layers: a JWT whose provider only audits its
+    /// namespace scope, sent as `dotnet nuget push -k` sends a key, pushes no id outside the
+    /// scope of its rule — 403 and no key stored — and pushes the one inside it.
+    #[tokio::test]
+    async fn an_oidc_push_outside_its_scope_is_refused_by_the_server() {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        let upstream = upstream().await;
+        let issuer = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                crate::auth::oidc_integration_tests::TEST_JWKS_JSON,
+                "application/json",
+            ))
+            .mount(&issuer)
+            .await;
+        let (uri, iss) = (upstream.uri(), issuer.uri());
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.auth.oidc = crate::config::OidcConfig {
+                enabled: true,
+                leeway_secs: 60,
+                jwks_cache_secs: 300,
+                providers: vec![crate::config::OidcProvider {
+                    name: "ci".to_string(),
+                    issuer: iss.clone(),
+                    jwks_uri: Some(format!("{iss}/jwks")),
+                    audience: "nora".to_string(),
+                    any_audience: false,
+                    algorithms: vec!["RS256".to_string()],
+                    max_token_lifetime_secs: 900,
+                    namespace_scope: vec!["*".to_string()],
+                    namespace_scope_enforcement: crate::config::ScopeEnforcement::Audit,
+                    enabled: true,
+                    role_rules: vec![crate::config::OidcRoleRule {
+                        pattern: "repo:acme/*".to_string(),
+                        role: "write".to_string(),
+                        namespace_scope: Some(vec!["acme.other".to_string()]),
+                    }],
+                }],
+            };
+        });
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("test-key-1".to_string());
+        let claims = serde_json::json!({
+            "iss": issuer.uri(), "sub": "repo:acme/tools", "aud": "nora", "iat": now, "exp": now + 600,
+        });
+        let pem = crate::auth::oidc_integration_tests::TEST_RSA_PRIVATE_KEY;
+        let jwt = encode(
+            &header,
+            &claims,
+            &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+        )
+        .unwrap();
+
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        assert_eq!(push(&ctx.app, &jwt, &package).await, StatusCode::FORBIDDEN);
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+        let inside = nupkg("Acme.Other", "1.0.0", b"one");
+        assert_eq!(push(&ctx.app, &jwt, &inside).await, StatusCode::CREATED);
+        assert!(nuget_keys(&ctx)
+            .await
+            .iter()
+            .all(|k| !k.contains("acme.tools")));
+    }
 }

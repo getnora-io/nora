@@ -446,6 +446,13 @@ fn build_context_full(
         (clients.follow, clients.no_redirect, clients.same_origin);
     let docker_auth = registry::DockerAuth::new(http_client.clone(), config.docker.proxy_timeout);
     let (tasks, maintenance) = crate::supervision(&config.server);
+    // As `nora serve` builds it: a validator only when OIDC is on, over the same client.
+    let oidc = config.auth.oidc.enabled.then(|| {
+        Arc::new(crate::auth::OidcValidator::new(
+            config.auth.oidc.clone(),
+            http_client.clone(),
+        ))
+    });
     let state = AppState {
         storage,
         config: Arc::new(config),
@@ -472,7 +479,7 @@ fn build_context_full(
         publish_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         reloadable,
         auth_failures: Arc::new(crate::auth::AuthFailureTracker::new(5, 900)),
-        oidc: None,
+        oidc,
         circuit_breaker: Arc::new(crate::circuit_breaker::CircuitBreakerRegistry::new(
             cb_config,
         )),
