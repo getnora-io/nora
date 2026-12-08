@@ -5209,7 +5209,7 @@ mod integration_tests {
             "versions": { "1.0.0": { "description": "skipped \"unread\"" } },
             "time": {
                 "1.0.0": "2020-01-15T10:30:00.000Z",
-                "2.0.0": "2020-01-15T10:30:00.000Z",
+                "2.0.0": "2020\u002d01\u002d15T10:30:00.000\u005a",
                 "unpublished": { "time": "2021-01-01T00:00:00.000Z", "versions": ["0.9.0"] }
             }
         }"#;
@@ -16244,6 +16244,55 @@ mod revalidation_1064_round3 {
             obs.reads() - before,
             1,
             "the release-date lookup should reuse the self-prime's read (main reads the packument twice)"
+        );
+    }
+
+    /// The date the release-date lookup parses from the self-prime's bytes decides the age gate:
+    /// a version the trusted cached packument lists as published an hour ago is held by a
+    /// seven-day `min_release_age`, and the packument is still read once.
+    #[tokio::test]
+    async fn tarball_of_a_young_listed_version_is_held_by_the_date_in_the_self_primes_bytes() {
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+            cfg.curation.mode = crate::config::CurationMode::Enforce;
+            cfg.curation.min_release_age = Some("7d".to_string());
+        });
+        let an_hour_ago =
+            crate::datetime::UtcTime::from_unix(crate::datetime::UtcTime::now().unix() - 3600, 0)
+                .unwrap();
+        let cached = serde_json::json!({"name": "testpkg",
+            "versions": {"1.0.0": {"name": "testpkg", "version": "1.0.0",
+                "dist": {"tarball": "http://nora.test/npm/testpkg/-/testpkg-1.0.0.tgz"}}},
+            "time": {"1.0.0": an_hour_ago.rfc3339()}});
+        ctx.state
+            .storage
+            .put(PACKUMENT, &serde_json::to_vec(&cached).unwrap())
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("npm/testpkg/tarballs/testpkg-1.0.0.tgz", b"TGZ")
+            .await
+            .unwrap();
+        ctx.state.cache_writes.settled().await;
+        let before = obs.reads();
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg/-/testpkg-1.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("min-release-age"), "{body}");
+        ctx.state.cache_writes.settled().await;
+
+        assert_eq!(
+            obs.reads() - before,
+            1,
+            "the age gate reads the date from the self-prime's bytes"
         );
     }
 
