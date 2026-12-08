@@ -10461,6 +10461,237 @@ mod push {
         assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
     }
 
+    /// The package's part up to its closing boundary, `--` and all, as the NuGet client sends it.
+    fn closed_form(package: &[u8]) -> Vec<u8> {
+        let mut body = form("package.nupkg", package);
+        body.truncate(body.len() - 2);
+        assert!(body.ends_with(format!("--{BOUNDARY}--").as_bytes()));
+        body
+    }
+
+    /// A push is taken as received only once its body has ended, and after the closing boundary
+    /// only line breaks, spaces and tabs come: bytes after it in the chunk that ends the package
+    /// or in a chunk of their own — sent at once or once the parser has had the whole form —
+    /// the closing boundary cut between chunks before them, line breaks past the bound, and a
+    /// body that fails after the closing boundary are refused, 400, and store nothing; the
+    /// version is not served, the spool is empty, and the push of the form alone is then 201.
+    #[tokio::test]
+    async fn a_push_whose_body_goes_on_after_its_closing_boundary_is_refused() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let closed = closed_form(&package);
+        let with = |tail: &[u8]| {
+            let mut body = closed.clone();
+            body.extend_from_slice(tail);
+            body
+        };
+        let cut = closed.len() - 1;
+        let mut padded = with(&b"\r\n".repeat(33 * 1024));
+        padded.extend_from_slice(b"\r\n");
+        for (case, chunks, why) in [
+            (
+                "bytes after it in the chunk that ends the package",
+                vec![with(b"\r\njunk")],
+                "after its closing boundary",
+            ),
+            (
+                "bytes right after it",
+                vec![with(b"x")],
+                "after its closing boundary",
+            ),
+            (
+                "bytes in a chunk of their own",
+                vec![with(b"\r\n"), b"junk".to_vec()],
+                "after its closing boundary",
+            ),
+            (
+                "the closing boundary cut, then bytes",
+                vec![closed[..cut].to_vec(), with(b"junk")[cut..].to_vec()],
+                "after its closing boundary",
+            ),
+            (
+                "a line feed alone",
+                vec![with(b"\n")],
+                "after its closing boundary",
+            ),
+            (
+                "a carriage return the body ends on",
+                vec![with(b"\r\n\r")],
+                "after its closing boundary",
+            ),
+            (
+                "line breaks past the bound",
+                vec![padded],
+                "outside the package",
+            ),
+        ] {
+            let (status, answer) = push_chunks(&ctx.app, &key, chunks).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {answer}");
+            assert!(answer.contains(why), "{case}: {answer}");
+            ctx.state.cache_writes.settled().await;
+            assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new(), "{case}");
+            assert_eq!(spooled(&ctx), Vec::<std::path::PathBuf>::new(), "{case}");
+            assert_eq!(get(&ctx, FILE).await.0, StatusCode::NOT_FOUND, "{case}");
+        }
+
+        // The form whole at once, then — once the parser has had all of it — bytes, or the body
+        // failing: a request cut short is not a push.
+        let reset = || Err(std::io::Error::other("the connection was reset"));
+        for (case, then, why) in [
+            (
+                "bytes sent later",
+                Ok(axum::body::Bytes::from_static(b"junk")),
+                "after its closing boundary",
+            ),
+            (
+                "line breaks past the bound sent later",
+                Ok(axum::body::Bytes::from(b"\r\n".repeat(33 * 1024))),
+                "outside the package",
+            ),
+            // Refused while the package or after it is read, as the body fails.
+            ("the body failing", reset(), ""),
+        ] {
+            for later in [false, true] {
+                let first = futures::stream::once({
+                    let form = with(b"\r\n");
+                    async move { Ok(axum::body::Bytes::from(form)) }
+                });
+                let then = futures::stream::once({
+                    let then = match &then {
+                        Ok(bytes) => Ok(bytes.clone()),
+                        Err(_) => reset(),
+                    };
+                    async move {
+                        if later {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        then
+                    }
+                });
+                let body = axum::body::Body::from_stream(first.chain(then));
+                let resp = send_with_headers(
+                    &ctx.app,
+                    Method::PUT,
+                    PUSH,
+                    vec![
+                        ("content-type", content_type().as_str()),
+                        ("x-nuget-apikey", &key),
+                    ],
+                    body,
+                )
+                .await;
+                let status = resp.status();
+                let answer = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{case}, later {later}: {answer}"
+                );
+                assert!(answer.contains(why), "{case}, later {later}: {answer}");
+                ctx.state.cache_writes.settled().await;
+                assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new(), "{case}");
+                assert_eq!(spooled(&ctx), Vec::<std::path::PathBuf>::new(), "{case}");
+            }
+        }
+
+        let (status, answer) = push_chunks(&ctx.app, &key, vec![with(b"\r\n")]).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+    }
+
+    /// After the closing boundary a form may end at once, with the line break the NuGet client
+    /// sends, or with more line breaks, spaces and tabs, in one chunk or many, and before the
+    /// first boundary may come a preamble of line breaks: each pushes, and the package is served
+    /// as its bytes.
+    #[tokio::test]
+    async fn a_closing_boundary_followed_by_line_breaks_pushes() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let padding = b"\r\n\r\n  \t\r\n".to_vec();
+        for (n, (case, tail, bytewise)) in [
+            ("nothing", Vec::new(), false),
+            ("the client's line break", b"\r\n".to_vec(), false),
+            ("line breaks, spaces and tabs", padding.clone(), false),
+            ("the same a byte at a time", padding.clone(), true),
+            (
+                "the bound of line breaks",
+                b"\r\n".repeat(32 * 1024 - 1),
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let version = format!("1.0.{n}");
+            let package = nupkg("Acme.Tools", &version, case.as_bytes());
+            let closed = closed_form(&package);
+            let chunks = if bytewise {
+                let mut chunks = vec![closed];
+                chunks.extend(tail.iter().map(|b| vec![*b]));
+                chunks
+            } else {
+                let mut body = closed;
+                body.extend_from_slice(&tail);
+                vec![body]
+            };
+            let (status, answer) = push_chunks(&ctx.app, &key, chunks).await;
+            assert_eq!(status, StatusCode::CREATED, "{case}: {answer}");
+            let file =
+                format!("/nuget/v3/flatcontainer/acme.tools/{version}/acme.tools.{version}.nupkg");
+            assert_eq!(get(&ctx, &file).await, (StatusCode::OK, package), "{case}");
+        }
+        // A preamble of line breaks before the first boundary is not the end of the package.
+        let package = nupkg("Acme.Tools", "2.0.0", b"preamble");
+        let mut body = b"\r\n\r\n".to_vec();
+        body.extend_from_slice(&form("package.nupkg", &package));
+        let (status, answer) = push_chunks(&ctx.app, &key, vec![body]).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(
+            get(
+                &ctx,
+                "/nuget/v3/flatcontainer/acme.tools/2.0.0/acme.tools.2.0.0.nupkg"
+            )
+            .await,
+            (StatusCode::OK, package)
+        );
+    }
+
+    /// A body that stalls after its closing boundary is answered 408 once the idle timeout has
+    /// passed: nothing is stored, the spool is empty and the slot is free.
+    #[tokio::test]
+    async fn a_body_that_stalls_after_its_closing_boundary_is_408() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_limits.slots = 1;
+            cfg.nuget.push_limits.idle_timeout = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let mut body = closed_form(&package);
+        body.extend_from_slice(b"\r\n");
+        let stalled =
+            futures::stream::once(
+                async move { Ok::<_, std::io::Error>(axum::body::Bytes::from(body)) },
+            )
+            .chain(futures::stream::pending());
+        let started = std::time::Instant::now();
+        let status = push_body(&ctx.app, &key, axum::body::Body::from_stream(stalled)).await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+        assert_eq!(spooled(&ctx), Vec::<std::path::PathBuf>::new());
+        assert_eq!(ctx.state.nuget_push_slots.available_permits(), 1);
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
+    }
+
     /// Readiness 10: the store failing to write the record of a version answers 503, and the
     /// version is not served; once the store is back, the push again is 201 and the version is
     /// served as its bytes.
