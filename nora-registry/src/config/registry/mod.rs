@@ -150,8 +150,24 @@ mod upstream_429_switch_tests {
                 "{value}"
             );
         }
-        let toml: super::DebConfig = toml::from_str("upstream_429_retryable = false").unwrap();
-        assert!(!toml.upstream_429_retryable);
+        // TOML: on when the key is absent, off when it says `false` — every format.
+        let absent: (super::NugetConfig, super::DebConfig, super::RpmConfig) = (
+            toml::from_str("").unwrap(),
+            toml::from_str("").unwrap(),
+            toml::from_str("").unwrap(),
+        );
+        assert!(absent.0.upstream_429_retryable);
+        assert!(absent.1.upstream_429_retryable);
+        assert!(absent.2.upstream_429_retryable);
+        let off = "upstream_429_retryable = false";
+        let set: (super::NugetConfig, super::DebConfig, super::RpmConfig) = (
+            toml::from_str(off).unwrap(),
+            toml::from_str(off).unwrap(),
+            toml::from_str(off).unwrap(),
+        );
+        assert!(!set.0.upstream_429_retryable);
+        assert!(!set.1.upstream_429_retryable);
+        assert!(!set.2.upstream_429_retryable);
     }
 }
 

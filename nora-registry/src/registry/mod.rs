@@ -774,9 +774,10 @@ where
     let auth_header = upstream_auth_header(auth)?;
     let registry_str = scope.registry().as_str();
     let cb_key = scope.key();
+    let window_key = scope.window_key();
     let limited = on_429 == On429::RateLimited;
     if limited {
-        cb.rate_limits().check(&cb_key)?;
+        cb.rate_limits().check(&window_key)?;
     }
     let probe = cb.check(&cb_key)?;
     let attempts = retry.attempts();
@@ -786,7 +787,7 @@ where
         // A second attempt follows a 5xx or a network error a second later; a 429 another request
         // got from this upstream meanwhile opened its window, which this attempt respects too.
         if limited && attempt > 0 {
-            if let Err(e) = cb.rate_limits().check(&cb_key) {
+            if let Err(e) = cb.rate_limits().check(&window_key) {
                 cb.record_failure(&cb_key, probe);
                 return Err(e);
             }
@@ -871,7 +872,7 @@ where
                         let retry_after = response.headers().get(header::RETRY_AFTER);
                         let e = cb
                             .rate_limits()
-                            .limited(&cb_key, retry_after.map(|v| v.as_bytes()));
+                            .limited(&window_key, retry_after.map(|v| v.as_bytes()));
                         cb.record_alive(&cb_key, probe);
                         return Err(e);
                     }
@@ -1201,9 +1202,9 @@ pub(crate) struct RepoProxyFile<'a> {
     pub(crate) timeout_secs: u64,
     pub(crate) content_type: &'static str,
     /// The configured upstream of the repo when an upstream `429` is a rate limit (#1325): the
-    /// breaker and the rate limit's window are that upstream's, so a 429 from one mirror is no
-    /// answer for a repo on another. `None` answers a 429 `404`, with one breaker for the
-    /// format, as 1.4.14 did.
+    /// rate limit's window is that upstream's, so a 429 from one mirror is no answer for a
+    /// repo on another. The breaker stays the format's either way: its key is a metric label
+    /// on `/metrics`, which names no mirror. `None` answers a 429 `404`, as 1.4.14 did.
     pub(crate) rate_limited_upstream: Option<&'a str>,
 }
 
@@ -1249,12 +1250,12 @@ type StoredReader = (
 );
 
 impl RepoProxyFile<'_> {
-    /// The breaker (and, for a rate limit, the window) the repo's upstream requests go through,
-    /// and what an upstream `429` is to them.
+    /// The breaker and the rate-limit window the repo's upstream requests go through, and what
+    /// an upstream `429` is to them.
     fn scope(&self) -> (BreakerScope<'_>, On429) {
         match self.rate_limited_upstream {
             Some(upstream) => (
-                BreakerScope::upstream(self.rt, upstream),
+                BreakerScope::format_with_upstream_window(self.rt, upstream),
                 On429::RateLimited,
             ),
             None => (self.rt.into(), On429::NotFound),
@@ -5289,14 +5290,14 @@ mod repo_proxy_upstream_429 {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The switch decides the breaker too: off, one breaker for the format, so an open one
-    /// answers 503 for every repo, as 1.4.14 did; on, each configured upstream's, so the
-    /// format's key opens nothing and a repo on another upstream is served.
+    /// The breaker stays the format's with the switch on or off, as 1.4.14 had it: an open one
+    /// answers 503 for every repo of the format, and `/metrics` — open to anonymous clients by
+    /// default — names no mirror, after a served request and after a rate limit alike.
     #[tokio::test]
-    async fn the_switch_decides_whose_breaker_a_repo_goes_through() {
+    async fn the_breaker_stays_the_formats_and_metrics_name_no_mirror() {
         for f in &FORMATS {
             for on in [false, true] {
-                let (a_up, b_up) = (serving().await, serving().await);
+                let (a_up, b_up) = (upstream(429, "17", 0).await, serving().await);
                 let (a, b, name) = (a_up.uri(), b_up.uri(), f.name);
                 let ctx = create_test_context_with_config(move |cfg| {
                     cfg.circuit_breaker.enabled = true;
@@ -5312,14 +5313,29 @@ mod repo_proxy_upstream_429 {
                         cfg.rpm.proxies.extend(proxies);
                     }
                 });
+                // A served request and a rate-limited one, then the metrics an anonymous client reads.
+                assert_eq!(get(&ctx, &f.url("b", f.package)).await.0, StatusCode::OK);
+                get(&ctx, &f.url("a", f.package)).await;
+                let (status, _, _, metrics) = get(&ctx, "/metrics").await;
+                assert_eq!(status, StatusCode::OK, "{} on={on}", f.name);
+                for mirror in [a_up.uri(), b_up.uri()] {
+                    let host = mirror.trim_start_matches("http://");
+                    assert!(
+                        !metrics.contains(host),
+                        "{} on={on}: /metrics names {host}",
+                        f.name
+                    );
+                }
                 ctx.state.circuit_breaker.open_for_test(f.name);
-                let status = get(&ctx, &f.url("b", f.package)).await.0;
-                let want = if on {
-                    StatusCode::OK
-                } else {
-                    StatusCode::SERVICE_UNAVAILABLE
-                };
-                assert_eq!(status, want, "{} on={on}", f.name);
+                // A package of `b` not asked before: its upstream is behind the format's breaker.
+                let fresh = f.package.replace("probe", "other");
+                let asked_fresh = get(&ctx, &f.url("b", &fresh)).await.0;
+                assert_eq!(
+                    asked_fresh,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{} on={on}: the format's breaker is open for every repo",
+                    f.name
+                );
             }
         }
     }

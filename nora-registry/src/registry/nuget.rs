@@ -11387,6 +11387,14 @@ mod upstream_429 {
         up.received_requests().await.map_or(0, |r| r.len())
     }
 
+    async fn registration_asked(up: &MockServer) -> usize {
+        up.received_requests().await.map_or(0, |r| {
+            r.iter()
+                .filter(|q| q.url.path().contains("/registration"))
+                .count()
+        })
+    }
+
     /// `(status, Retry-After, body)` of a GET.
     async fn get(ctx: &TestContext, path: &str) -> (StatusCode, Option<u64>, String) {
         let resp = send(&ctx.app, Method::GET, path, "").await;
@@ -11421,8 +11429,9 @@ mod upstream_429 {
             let ctx = context(&up, on, dates);
             let (status, retry_after, body) = get(&ctx, path).await;
             let after_first = asked(&up).await;
-            let (again, _, _) = get(&ctx, path).await;
+            let (again, again_secs, _) = get(&ctx, path).await;
             let after_second = asked(&up).await;
+            let registration = registration_asked(&up).await;
             if on {
                 match retry_after {
                     Some(secs @ 1..=17) if status == StatusCode::TOO_MANY_REQUESTS => {
@@ -11432,8 +11441,16 @@ mod upstream_429 {
                     }
                     _ => wrong.push(format!("{row}: {status} Retry-After {retry_after:?}")),
                 }
-                if again != StatusCode::TOO_MANY_REQUESTS {
-                    wrong.push(format!("{row}: repeat {again}"));
+                if again != StatusCode::TOO_MANY_REQUESTS || !matches!(again_secs, Some(1..=17)) {
+                    wrong.push(format!("{row}: repeat {again} Retry-After {again_secs:?}"));
+                }
+                // With a release date read, the one request is the registration's: the download
+                // met its window and was not sent.
+                let want_registration = usize::from(dates);
+                if registration != want_registration {
+                    wrong.push(format!(
+                        "{row}: registration asked {registration} times, want {want_registration}"
+                    ));
                 }
                 if after_first != 1 || after_second != 1 {
                     wrong.push(format!(

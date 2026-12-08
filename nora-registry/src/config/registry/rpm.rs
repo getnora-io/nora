@@ -30,9 +30,8 @@ pub struct RpmConfig {
     pub metadata_ttl: i64,
     /// An upstream `429` on a miss NORA holds no copy for is answered `429` with `Retry-After`,
     /// and that upstream is not asked again until then (#1325): the client reads a rate limit,
-    /// not a missing file, and the window and the breaker are each configured upstream's, not
-    /// the format's. `false` answers as 1.4.14 did: `404`, and one breaker for every
-    /// pull-through repo of the format.
+    /// not a missing file, and the window is each configured upstream's, not the format's (the
+    /// breaker stays the format's). `false` answers `404`, as 1.4.14 did.
     #[serde(default = "super::super::default_true")]
     pub upstream_429_retryable: bool,
 }
