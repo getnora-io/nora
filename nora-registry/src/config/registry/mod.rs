@@ -111,6 +111,51 @@ pub(in crate::config) fn parse_repo_proxies_env(
 }
 
 #[cfg(test)]
+mod upstream_429_switch_tests {
+    /// `NORA_{NUGET,DEB,RPM}_UPSTREAM_429_RETRYABLE` (#1325): on when unset; `false` and `0`
+    /// switch it off, anything else keeps it on — a mistyped value does not take the rate limit
+    /// away.
+    #[test]
+    fn the_switch_reads_false_and_0_as_off() {
+        let _lock = crate::test_env::env_lock();
+        assert!(super::NugetConfig::default().upstream_429_retryable);
+        assert!(super::DebConfig::default().upstream_429_retryable);
+        assert!(super::RpmConfig::default().upstream_429_retryable);
+        for (value, on) in [
+            ("false", false),
+            ("0", false),
+            ("true", true),
+            ("yes", true),
+            ("off", true),
+        ] {
+            std::env::set_var("NORA_NUGET_UPSTREAM_429_RETRYABLE", value);
+            std::env::set_var("NORA_DEB_UPSTREAM_429_RETRYABLE", value);
+            std::env::set_var("NORA_RPM_UPSTREAM_429_RETRYABLE", value);
+            let mut nuget = super::NugetConfig::default();
+            let mut deb = super::DebConfig::default();
+            let mut rpm = super::RpmConfig::default();
+            nuget.apply_env_overrides();
+            deb.apply_env_overrides();
+            rpm.apply_env_overrides();
+            std::env::remove_var("NORA_NUGET_UPSTREAM_429_RETRYABLE");
+            std::env::remove_var("NORA_DEB_UPSTREAM_429_RETRYABLE");
+            std::env::remove_var("NORA_RPM_UPSTREAM_429_RETRYABLE");
+            assert_eq!(
+                (
+                    nuget.upstream_429_retryable,
+                    deb.upstream_429_retryable,
+                    rpm.upstream_429_retryable
+                ),
+                (on, on, on),
+                "{value}"
+            );
+        }
+        let toml: super::DebConfig = toml::from_str("upstream_429_retryable = false").unwrap();
+        assert!(!toml.upstream_429_retryable);
+    }
+}
+
+#[cfg(test)]
 mod repo_proxy_tests {
     use super::*;
 

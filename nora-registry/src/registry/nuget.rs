@@ -11320,3 +11320,184 @@ mod push {
         assert!(left.is_empty(), "{left:?}");
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod upstream_429 {
+    //! #1325: an upstream `429` on a `.nupkg` or `.nuspec` NORA holds no copy for is a rate
+    //! limit, not a missing package.
+    use crate::digest_quarantine::QuarantineMode;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{header, Method, StatusCode};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const NUPKG: &str = "/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg";
+    const NUSPEC: &str = "/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.nuspec";
+
+    /// An upstream that answers every request `429` with `retry_after`, and a body naming it.
+    async fn limiting(retry_after: &str) -> MockServer {
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", retry_after)
+                    .set_body_string("You have been rate limited by mirror.internal.example"),
+            )
+            .mount(&up)
+            .await;
+        up
+    }
+
+    fn context(up: &MockServer, on: bool, dates: bool) -> TestContext {
+        let uri = up.uri();
+        create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri);
+            cfg.nuget.proxy_timeout = 5;
+            cfg.nuget.upstream_429_retryable = on;
+            if dates {
+                // A release date is read before a download: the registration is asked first.
+                cfg.server.trust_upstream_dates = true;
+                cfg.curation.quarantine = Some(QuarantineMode::Observe);
+            }
+        })
+    }
+
+    async fn asked(up: &MockServer) -> usize {
+        up.received_requests().await.map_or(0, |r| r.len())
+    }
+
+    /// `(status, Retry-After, body)` of a GET.
+    async fn get(ctx: &TestContext, path: &str) -> (StatusCode, Option<u64>, String) {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        (status, retry_after, body)
+    }
+
+    /// Switch on: `429` with what is left of the upstream's window, a body naming no upstream,
+    /// and inside the window no request reaches the upstream — the registration read for a
+    /// release date included. Switch off: `404` and the upstream asked on every request, as
+    /// 1.4.14 did.
+    #[tokio::test]
+    async fn an_upstream_429_on_a_cold_download_is_a_rate_limit() {
+        let mut wrong = Vec::new();
+        // (file, release date read, switch on)
+        for (path, dates, on) in [
+            (NUPKG, false, true),
+            (NUSPEC, false, true),
+            (NUPKG, true, true),
+            (NUPKG, false, false),
+            (NUSPEC, false, false),
+            (NUPKG, true, false),
+        ] {
+            let row = format!("{path} dates={dates} on={on}");
+            let up = limiting("17").await;
+            let ctx = context(&up, on, dates);
+            let (status, retry_after, body) = get(&ctx, path).await;
+            let after_first = asked(&up).await;
+            let (again, _, _) = get(&ctx, path).await;
+            let after_second = asked(&up).await;
+            if on {
+                match retry_after {
+                    Some(secs @ 1..=17) if status == StatusCode::TOO_MANY_REQUESTS => {
+                        if body != crate::registry::rate_limited_body(secs) {
+                            wrong.push(format!("{row}: body {body:?}"));
+                        }
+                    }
+                    _ => wrong.push(format!("{row}: {status} Retry-After {retry_after:?}")),
+                }
+                if again != StatusCode::TOO_MANY_REQUESTS {
+                    wrong.push(format!("{row}: repeat {again}"));
+                }
+                if after_first != 1 || after_second != 1 {
+                    wrong.push(format!(
+                        "{row}: upstream asked {after_first} then {after_second} times, want 1 and 1"
+                    ));
+                }
+            } else {
+                if status != StatusCode::NOT_FOUND || again != StatusCode::NOT_FOUND {
+                    wrong.push(format!("{row}: {status} then {again}, want 404 twice"));
+                }
+                if after_second != 2 * after_first || after_first == 0 {
+                    wrong.push(format!(
+                        "{row}: upstream asked {after_first} then {after_second} times, want every request"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A stored copy is served while the upstream rate-limits NORA, and the upstream is not
+    /// asked.
+    #[tokio::test]
+    async fn a_stored_copy_is_served_while_the_upstream_rate_limits() {
+        let up = limiting("17").await;
+        let ctx = context(&up, true, false);
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+                b"nupkg-data",
+            )
+            .await
+            .unwrap();
+        let (status, _, body) = get(&ctx, NUPKG).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "nupkg-data"));
+        assert_eq!(asked(&up).await, 0);
+    }
+
+    /// Outside the slice nothing changes: an upstream `404`, `500` or none reachable is still
+    /// `404` (#410).
+    #[tokio::test]
+    async fn other_upstream_failures_stay_404() {
+        for code in [404u16, 500] {
+            let up = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(code))
+                .mount(&up)
+                .await;
+            let ctx = context(&up, true, false);
+            assert_eq!(get(&ctx, NUPKG).await.0, StatusCode::NOT_FOUND, "{code}");
+        }
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some("http://127.0.0.1:1".to_string());
+            cfg.nuget.proxy_timeout = 1;
+        });
+        assert_eq!(get(&ctx, NUPKG).await.0, StatusCode::NOT_FOUND);
+    }
+
+    /// The window ends when the upstream said: the next request asks it again. `Retry-After`
+    /// is the normalized window: `0` is one second, a date the default.
+    #[tokio::test]
+    async fn the_window_ends_and_is_normalized() {
+        let up = limiting("0").await;
+        let ctx = context(&up, true, false);
+        let (status, secs, _) = get(&ctx, NUPKG).await;
+        assert_eq!((status, secs), (StatusCode::TOO_MANY_REQUESTS, Some(1)));
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        get(&ctx, NUPKG).await;
+        assert_eq!(
+            asked(&up).await,
+            2,
+            "the window ended, the upstream is asked again"
+        );
+
+        let up = limiting("Wed, 21 Oct 2037 07:28:00 GMT").await;
+        let ctx = context(&up, true, false);
+        let (status, secs, _) = get(&ctx, NUPKG).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            matches!(secs, Some(s) if (1..=crate::circuit_breaker::RATE_LIMIT_DEFAULT_SECS).contains(&s)),
+            "{secs:?}"
+        );
+    }
+}
