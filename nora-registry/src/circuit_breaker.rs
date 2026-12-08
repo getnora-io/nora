@@ -112,10 +112,16 @@ pub(crate) fn initial_gauge_keys(config: &crate::config::Config) -> Vec<String> 
 /// (`From<RegistryType>`, key = the format name) or the breaker of one
 /// configured upstream of that format ([`BreakerScope::upstream`], key =
 /// [`upstream_key`]). Metrics other than the breaker's own stay per format.
+///
+/// An upstream's rate-limit window ([`RateLimits`]) is the breaker's key, unless the scope
+/// names the window's upstream apart ([`BreakerScope::format_with_upstream_window`]): the
+/// window is then that upstream's while the breaker, whose key is a metric label on
+/// `/metrics`, stays the format's.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BreakerScope<'a> {
     registry: RegistryType,
     upstream: Option<&'a str>,
+    window: Option<&'a str>,
 }
 
 impl<'a> BreakerScope<'a> {
@@ -124,6 +130,21 @@ impl<'a> BreakerScope<'a> {
         Self {
             registry,
             upstream: Some(upstream_url),
+            window: None,
+        }
+    }
+
+    /// The format's shared breaker, with the rate-limit window of the configured upstream
+    /// `upstream_url` (#1325): a 429 from one mirror closes that mirror only, and the
+    /// breaker's metric label stays the format's name, as it was, naming no mirror.
+    pub(crate) fn format_with_upstream_window(
+        registry: RegistryType,
+        upstream_url: &'a str,
+    ) -> Self {
+        Self {
+            registry,
+            upstream: None,
+            window: Some(upstream_url),
         }
     }
 
@@ -139,6 +160,15 @@ impl<'a> BreakerScope<'a> {
             None => Cow::Borrowed(self.registry.as_str()),
         }
     }
+
+    /// The key of the rate-limit window: the window's own upstream when the scope names one,
+    /// else the breaker key.
+    pub(crate) fn window_key(&self) -> Cow<'static, str> {
+        match self.window {
+            Some(url) => Cow::Owned(upstream_key(self.registry.as_str(), url)),
+            None => self.key(),
+        }
+    }
 }
 
 impl From<RegistryType> for BreakerScope<'_> {
@@ -146,6 +176,7 @@ impl From<RegistryType> for BreakerScope<'_> {
         Self {
             registry,
             upstream: None,
+            window: None,
         }
     }
 }

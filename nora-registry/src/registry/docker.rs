@@ -355,14 +355,16 @@ pub(crate) fn canonicalize(
     }
 }
 
-/// Open a streaming reader for a blob, trying namespaced then legacy key (#580).
+/// Open a streaming reader for a blob, trying namespaced then legacy key (#580). The one place a
+/// blob request picks its stored copy: GET serves the copy it opens, HEAD describes only a copy it
+/// opens (#1368), so neither speaks of a copy the other could not use.
 ///
 /// This provides backward compatibility during migration from flat to namespaced storage.
 /// The fallback fires ONLY on `NotFound`: the two keys can hold different bytes (a
 /// proxied-current copy vs a pre-migration one), so falling back on a transient backend
 /// error would make which copy is served depend on backend weather — a per-request
 /// divergent answer for the same reference. Transient errors propagate instead.
-async fn storage_get_reader_with_fallback(
+async fn blob_open(
     storage: &Storage,
     ns_key: &str,
     legacy_key: &str,
@@ -1162,7 +1164,9 @@ async fn docker_v2_dispatch(
             return StatusCode::FORBIDDEN.into_response();
         }
         return match method {
-            Method::HEAD => check_blob(state, Path((name.to_string(), digest.to_string()))).await,
+            Method::HEAD => {
+                check_blob(state, headers, Path((name.to_string(), digest.to_string()))).await
+            }
             Method::GET => {
                 download_blob(state, headers, Path((name.to_string(), digest.to_string()))).await
             }
@@ -1324,14 +1328,23 @@ async fn catalog(State(state): State<AppState>) -> Response {
     Json(json!({ "repositories": repos })).into_response()
 }
 
+/// HEAD of a blob: the decision GET takes up to its first upstream request, by the same
+/// functions on one version of the rules (#1368) — the name, then the copy GET would open
+/// ([`blob_open`]) with its integrity and quarantine gates, and on a miss the integrity refusal
+/// GET gives before it asks an upstream. A copy GET could not open is not described; a blob GET
+/// would fetch from an upstream is 404 here (a HEAD fills no cache).
 async fn check_blob(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path((name, digest)): Path<(String, String)>,
 ) -> Response {
     let c = canonicalize(&name, &state.config.docker);
     if let Some(r) = c.denied_response() {
         return r;
     }
+    let has_upstream = !c
+        .upstreams_to_try(&state.config.docker.upstreams)
+        .is_empty();
     let name = c.name;
     let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
@@ -1341,45 +1354,83 @@ async fn check_blob(
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
+    let rc = state.curation_snapshot();
+    let internal = match blob_name_decision(&rc, &headers, &name, &digest) {
+        BlobName::Refused(response) => return response,
+        BlobName::Internal => true,
+        BlobName::Allowed => false,
+    };
+
     let (key, legacy_key) = blob_keys(c.namespace.as_deref(), &name, &local, &digest);
-    // Use stat() instead of get() to avoid loading multi-GB blobs into memory
-    // just to return Content-Length on a HEAD request (#526).
-    match storage_stat_with_fallback(&state.storage, &key, &legacy_key).await {
-        Some(meta) => {
-            // Mirror download_blob / HEAD-manifest: a proxy-cached blob still within its
-            // cooldown is reported as held (403), not available — so HEAD and GET agree.
-            // A local/internal blob has no proxy record (`New`) and acks normally.
-            if let Some(resp) = quarantine_cache_serve_gate(&state, &digest) {
+    // The copy GET would serve, opened the way GET opens it; the reader is dropped unread.
+    match blob_open(&state.storage, &key, &legacy_key).await {
+        Ok((size, _reader)) => {
+            if let Some(resp) = stored_blob_refusal(&rc, &state, &name, &digest) {
                 return resp;
             }
-            (
-                StatusCode::OK,
-                [(header::CONTENT_LENGTH, meta.size.to_string())],
-            )
-                .into_response()
+            (StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response()
         }
-        None => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => {
+            // GET goes on to its upstreams, the first of which it asks only after the integrity
+            // check of this name — a refusal it gives before any upstream answers, HEAD gives too.
+            if !internal && has_upstream {
+                if let Some(response) = upstream_integrity_refusal(&rc, &name, &digest) {
+                    return response;
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
     }
 }
 
-/// Serve a blob already in storage (`key`, or the pre-namespace `legacy_key`): curation
-/// integrity, the quarantine cooldown, `Range` (206/416), else the whole blob through the
-/// streaming digest check. `None` when storage has neither key.
-async fn serve_local_blob(
-    state: &AppState,
+/// What curation says about a blob request by its name and digest, before storage is asked.
+enum BlobName {
+    /// An internal-namespace image: served from local copies only, never proxied (#733).
+    Internal,
+    /// Curation lets the name through.
+    Allowed,
+    /// Curation refuses it: the response GET and HEAD give.
+    Refused(Response),
+}
+
+/// The name decision for a blob, made once per request on the request's version of the rules —
+/// GET, HEAD and every later step of the request read the same `rc` (#1368). Curation is
+/// defence in depth for blobs; an internal-namespace image is operator-owned and skips it.
+fn blob_name_decision(
+    rc: &crate::ReloadableConfig,
     headers: &axum::http::HeaderMap,
     name: &str,
     digest: &str,
-    key: &str,
-    legacy_key: &str,
+) -> BlobName {
+    let engine = &rc.curation_engine;
+    if crate::curation::is_internal_namespace(engine, crate::curation::RegistryType::Docker, name) {
+        return BlobName::Internal;
+    }
+    match crate::curation::check_download(
+        engine,
+        rc.bypass(),
+        headers,
+        crate::curation::RegistryType::Docker,
+        name,
+        crate::curation::RequestVersion::Known(digest.to_string()),
+        None,
+    ) {
+        Some(response) => BlobName::Refused(response),
+        None => BlobName::Allowed,
+    }
+}
+
+/// The gates a stored copy of a blob passes before it is served or described: curation
+/// integrity on the URL digest (content-addressed: the digest IS the hash, no rehash) and the
+/// quarantine cooldown. Internal images pass them too. `Some(403)` refuses.
+fn stored_blob_refusal(
+    rc: &crate::ReloadableConfig,
+    state: &AppState,
+    name: &str,
+    digest: &str,
 ) -> Option<Response> {
-    let (size, reader) = storage_get_reader_with_fallback(&state.storage, key, legacy_key)
-        .await
-        .ok()?;
-    // Curation integrity check using digest from URL (no full-data rehash).
-    // Docker blobs are content-addressed: the URL digest IS the integrity.
     if let Some(response) = crate::curation::verify_integrity_by_hash(
-        &state.curation().curation_engine,
+        &rc.curation_engine,
         crate::curation::RegistryType::Docker,
         name,
         Some(digest),
@@ -1387,12 +1438,45 @@ async fn serve_local_blob(
     ) {
         return Some(response);
     }
+    // A proxy-cached blob still within its cooldown window is held. A blob with no proxy
+    // record (a local push, or an entry pruned past 90d) reads as `New` and is served; only
+    // `Pending` blocks (enforce).
+    quarantine_cache_serve_gate(state, digest)
+}
 
-    // Quarantine: a proxy-cached blob still within its cooldown window is held.
-    // A blob with no proxy record (a local push, or an entry pruned past 90d)
-    // reads as `New` and is served; only `Pending` blocks (enforce). Covers both
-    // the 206 range serve and the 200 full serve below.
-    if let Some(resp) = quarantine_cache_serve_gate(state, digest) {
+/// The curation integrity check of a blob GET is about to ask an upstream for under
+/// `upstream_name`: the URL digest is the hash the spool verifies before storing, so it is
+/// checked before the upstream is opened — a refusal must not strand a circuit-breaker probe.
+fn upstream_integrity_refusal(
+    rc: &crate::ReloadableConfig,
+    upstream_name: &str,
+    digest: &str,
+) -> Option<Response> {
+    crate::curation::verify_integrity_by_hash(
+        &rc.curation_engine,
+        crate::curation::RegistryType::Docker,
+        upstream_name,
+        Some(digest),
+        digest,
+    )
+}
+
+/// Serve a blob already in storage (`key`, or the pre-namespace `legacy_key`): curation
+/// integrity, the quarantine cooldown, `Range` (206/416), else the whole blob through the
+/// streaming digest check. `None` when storage has neither key.
+async fn serve_local_blob(
+    state: &AppState,
+    rc: &crate::ReloadableConfig,
+    headers: &axum::http::HeaderMap,
+    name: &str,
+    digest: &str,
+    key: &str,
+    legacy_key: &str,
+) -> Option<Response> {
+    let (size, reader) = blob_open(&state.storage, key, legacy_key).await.ok()?;
+    // Integrity and quarantine — the gates HEAD asks too. Cover both the 206 range serve and
+    // the 200 full serve below.
+    if let Some(resp) = stored_blob_refusal(rc, state, name, digest) {
         return Some(resp);
     }
 
@@ -1469,33 +1553,22 @@ async fn download_blob(
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
-    // Curation check — defense in depth: check blobs too. #733 serve-local: an internal-namespace
-    // image is operator-owned — skip curation and serve any local blob below; block the upstream
-    // branch separately (never proxy an internal name).
-    let internal = crate::curation::is_internal_namespace(
-        &state.curation().curation_engine,
-        crate::curation::RegistryType::Docker,
-        &name,
-    );
-    if !internal {
-        if let Some(response) = crate::curation::check_download(
-            &state.curation().curation_engine,
-            state.bypass_token().as_deref(),
-            &headers,
-            crate::curation::RegistryType::Docker,
-            &name,
-            crate::curation::RequestVersion::Known(digest.to_string()),
-            None,
-        ) {
-            return response;
-        }
-    }
+    // One version of the rules for the whole request, upstream integrity and a finished fill
+    // included (#1368). #733 serve-local: an internal-namespace image is operator-owned — skip
+    // curation and serve any local blob below; block the upstream branch separately (never proxy
+    // an internal name).
+    let rc = state.curation_snapshot();
+    let internal = match blob_name_decision(&rc, &headers, &name, &digest) {
+        BlobName::Refused(response) => return response,
+        BlobName::Internal => true,
+        BlobName::Allowed => false,
+    };
 
     let (key, legacy_key) = blob_keys(ns.as_deref(), &name, &local, &digest);
 
     // Try local storage first — streaming read, never loads full blob into RAM (#580)
     if let Some(response) =
-        serve_local_blob(&state, &headers, &name, &digest, &key, &legacy_key).await
+        serve_local_blob(&state, &rc, &headers, &name, &digest, &key, &legacy_key).await
     {
         return response;
     }
@@ -1527,16 +1600,7 @@ async fn download_blob(
         .collect();
     for try_name in &names_to_try {
         for (upstream, miss) in upstreams_to_try.iter().zip(misses.iter_mut()) {
-            // Content-addressed: the URL digest is the hash the spool verifies before
-            // storing, so the curation integrity check runs on it before upstream is
-            // opened — a rejection must not strand a circuit-breaker probe.
-            if let Some(response) = crate::curation::verify_integrity_by_hash(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Docker,
-                try_name,
-                Some(&digest),
-                &digest,
-            ) {
+            if let Some(response) = upstream_integrity_refusal(&rc, try_name, &digest) {
                 return response;
             }
             // One upstream fetch per blob, shared by every request that asks while it fills
@@ -1566,6 +1630,7 @@ async fn download_blob(
                     )
                     .await;
                 let target = BlobTarget {
+                    rc: &rc,
                     name: &name,
                     upstream_name: try_name,
                     digest: &digest,
@@ -4218,6 +4283,9 @@ async fn join_fill(
 /// The blob a request asked for, as its own request resolved it: the canonical name and
 /// storage keys, and the upstream (with the name it goes by there) it is fetched from.
 struct BlobTarget<'a> {
+    /// The version of the rules the request started with: a fill that finished before the
+    /// request joined it is served from storage under the same rules (#1368).
+    rc: &'a crate::ReloadableConfig,
     name: &'a str,
     upstream_name: &'a str,
     digest: &'a str,
@@ -4240,6 +4308,7 @@ async fn follow_fill(
     }
     serve_local_blob(
         state,
+        blob.rc,
         headers,
         blob.name,
         blob.digest,
@@ -16829,7 +16898,9 @@ mod blob_single_flight_tests {
                 content_length: Some(blob.len() as u64),
             }
         };
+        let rc = ctx.state.curation_snapshot();
         let target = super::BlobTarget {
+            rc: &rc,
             name: &c.name,
             upstream_name: "library/test",
             digest: &digest,

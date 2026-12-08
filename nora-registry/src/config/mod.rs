@@ -1690,7 +1690,41 @@ impl Config {
             errors.extend(e);
         }
 
-        // 9d. raw proxies: each key is the one path segment a request is routed by
+        // 9d. NuGet push (#1210): it takes packages only from a caller who writes, so it needs
+        // authentication, and its limits must let a push through.
+        if self.nuget.push {
+            if !self.auth.enabled {
+                errors.push(
+                    "nuget.push=true needs auth.enabled=true: without authentication anyone could \
+                     push a version, and a pushed version is never replaced"
+                        .to_string(),
+                );
+            }
+            for (key, value) in [
+                (
+                    "nuget.push_limits.max_size",
+                    self.nuget.push_limits.max_size,
+                ),
+                (
+                    "nuget.push_limits.idle_timeout",
+                    self.nuget.push_limits.idle_timeout,
+                ),
+                (
+                    "nuget.push_limits.deadline",
+                    self.nuget.push_limits.deadline,
+                ),
+                (
+                    "nuget.push_limits.slots",
+                    self.nuget.push_limits.slots as u64,
+                ),
+            ] {
+                if value == 0 {
+                    errors.push(format!("{key} must not be 0 with nuget.push=true"));
+                }
+            }
+        }
+
+        // 9e. raw proxies: each key is the one path segment a request is routed by
         errors.extend(self.raw.proxies_problems());
 
         // 10. [registries].enable validation

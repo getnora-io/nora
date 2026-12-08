@@ -5,8 +5,10 @@ pub mod answer;
 mod local;
 mod object;
 
-pub use local::LocalStorage;
+#[cfg(test)]
+pub(crate) use local::sync_faults;
 pub(crate) use local::NameTaken;
+pub use local::{create_store_dir, LocalStorage};
 pub use object::{root_certificates, ObjectStorage};
 
 /// A certificate the S3 or GCS client trusts besides the system trust store (`[tls] ca_cert`).
@@ -211,6 +213,26 @@ pub enum RepinOutcome {
     DiskMismatch { disk: String, expected: String },
 }
 
+/// Whether a store's conditional create is known to hold: an object written only when none is
+/// at its key, atomically against any other writer, and an error — never a write — when the store
+/// cannot tell whether one is there. Known for the local disk and AWS S3; any other store is
+/// `Unknown` with the reason, whatever a probe of it shows: a probe passes on a healthy store and
+/// says nothing of the same store under a fault (#1210).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalCreate {
+    Known,
+    Unknown(String),
+}
+
+/// What a conditional create ([`StorageBackend::put_if_absent`]) found at its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Created {
+    /// Nothing was there: the object written is the one at the key.
+    New,
+    /// An object was there already, and was left as it is.
+    Existing,
+}
+
 /// Storage backend trait.
 ///
 /// Every backend owns the SHA-256 integrity pin of the artifacts it stores and
@@ -222,6 +244,45 @@ pub trait StorageBackend: Send + Sync {
     /// Store `data` under `key`, pinned to `sha256`. Fails closed: a body whose
     /// pin cannot be recorded is reported as a failed write (#582/#604).
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()>;
+    /// Whether [`put_if_absent`](Self::put_if_absent) of this store is known to hold
+    /// ([`ConditionalCreate`]). A backend that does not say is `Unknown`.
+    fn conditional_create(&self) -> ConditionalCreate {
+        ConditionalCreate::Unknown(format!(
+            "the {} store is not one whose conditional create is known to hold",
+            self.backend_name()
+        ))
+    }
+    /// Store `data` under `key`, pinned to `sha256`, only if no object is at `key`: an existing
+    /// object is left as it is ([`Created::Existing`]). Once `New` is returned the object is
+    /// durable, as after [`sync_key`](Self::sync_key). A store without a conditional create
+    /// refuses.
+    async fn put_if_absent(&self, key: &str, _data: &[u8], _sha256: &str) -> Result<Created> {
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("{}: this store has no conditional create", key),
+        )))
+    }
+    /// Store the file at `src` under `key`, pinned to `sha256`, only if no object is at `key`, as
+    /// [`put_if_absent`](Self::put_if_absent) does: an object that is there is left as it is
+    /// ([`Created::Existing`]) and no byte of `src` reaches it. Once `New` is returned the object
+    /// is durable. The local disk links the file under its name and holds no copy in memory; any
+    /// other store reads the file whole and creates the object from it. The caller removes `src`.
+    async fn put_from_path_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        sha256: &str,
+    ) -> Result<Created> {
+        let data = tokio::fs::read(src).await?;
+        self.put_if_absent(key, &data, sha256).await
+    }
+    /// Make the object at `key`, as it is now, survive a power loss: on the local disk its data
+    /// and every directory entry from it up to the store's root, which may have been written by
+    /// another process that has not made them durable yet. A no-op where a write the store
+    /// acknowledged is already durable (an object store).
+    async fn sync_key(&self, _key: &str) -> Result<()> {
+        Ok(())
+    }
     /// Bytes plus the recorded pin, from ONE backend round-trip. `None` means
     /// the object carries no pin (open-world).
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)>;
@@ -860,6 +921,52 @@ impl Storage {
                 Err(e)
             }
         }
+    }
+
+    /// Whether the store's conditional create is known to hold ([`ConditionalCreate`]).
+    pub fn conditional_create(&self) -> ConditionalCreate {
+        self.inner.conditional_create()
+    }
+
+    /// Store `data` under `key` only if no object is there ([`StorageBackend::put_if_absent`]),
+    /// pinned to its SHA-256.
+    pub async fn put_if_absent(&self, key: &str, data: &[u8]) -> Result<Created> {
+        validate_storage_key(key)?;
+        let hash = sha256_hex(data);
+        let result = self.inner.put_if_absent(key, data, &hash).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["put", outcome])
+            .inc();
+        result
+    }
+
+    /// Store the file at `src` under `key` only if no object is there
+    /// ([`StorageBackend::put_from_path_if_absent`]), pinned to `expected`: the file's SHA-256,
+    /// computed as it was staged.
+    pub async fn put_from_path_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        expected: &str,
+    ) -> Result<Created> {
+        validate_storage_key(key)?;
+        let expected = expected.to_ascii_lowercase();
+        let result = self
+            .inner
+            .put_from_path_if_absent(key, src, &expected)
+            .await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["put", outcome])
+            .inc();
+        result
+    }
+
+    /// Make the object at `key` durable as it is now ([`StorageBackend::sync_key`]).
+    pub async fn sync_key(&self, key: &str) -> Result<()> {
+        validate_storage_key(key)?;
+        self.inner.sync_key(key).await
     }
 
     /// Server-side copy of `src` to `dst` (see [`StorageBackend::copy`]).
@@ -1936,9 +2043,12 @@ mod tests {
         "pin",
         "put",
         "put_from_path",
+        "put_from_path_if_absent",
+        "put_if_absent",
         "repin",
         "stat",
         "stat_exact",
+        "sync_key",
     ];
 
     /// Every key- or prefix-taking wrapper method refuses an empty segment on both backends
@@ -1967,6 +2077,8 @@ mod tests {
                 let copy_from = refused(&s.copy(key, "raw/c", None).await);
                 let checks = [
                     ("put", refused(&s.put(key, b"x").await)),
+                    ("put_if_absent", refused(&s.put_if_absent(key, b"x").await)),
+                    ("sync_key", refused(&s.sync_key(key).await)),
                     ("get", refused(&s.get(key).await)),
                     ("get_verified", refused(&s.get_verified(key).await)),
                     ("get_reader", refused(&s.get_reader(key).await)),
@@ -1976,6 +2088,10 @@ mod tests {
                     (
                         "put_from_path",
                         refused(&s.put_from_path(key, &src_file, None).await),
+                    ),
+                    (
+                        "put_from_path_if_absent",
+                        refused(&s.put_from_path_if_absent(key, &src_file, "00").await),
                     ),
                     ("copy", copy_to && copy_from),
                     ("stat", s.stat(key).await.is_none()),

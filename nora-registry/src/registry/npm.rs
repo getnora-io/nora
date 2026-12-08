@@ -3697,7 +3697,13 @@ mod install_v1 {
         map: &mut A,
     ) -> Result<T, A::Error> {
         let text: String = map.next_value()?;
-        serde_json::from_str(&text).map_err(de::Error::custom)
+        if text.trim_matches([' ', '\n', '\t', '\r']) != text {
+            return Err(de::Error::custom(
+                "raw value text has leading or trailing whitespace",
+            ));
+        }
+        let raw = serde_json::value::RawValue::from_string(text).map_err(de::Error::custom)?;
+        serde_json::from_str(raw.get()).map_err(de::Error::custom)
     }
 
     /// A packument's abbreviated form, still in parts: the kept top-level fields, and each

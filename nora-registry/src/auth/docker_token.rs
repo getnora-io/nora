@@ -1272,7 +1272,7 @@ mod tests {
         let ctx = ctx();
         let get =
             |app: axum::Router| async move { send(&app, Method::GET, TOKEN, "").await.status() };
-        let docker = crate::registry_routes(&HashSet::from([crate::RegistryType::Docker]))
+        let docker = crate::registry_routes(&HashSet::from([crate::RegistryType::Docker]), false)
             .with_state(ctx.state.clone());
         assert_eq!(get(docker).await, StatusCode::OK);
         let auth = crate::auth::token_routes().with_state(ctx.state.clone());

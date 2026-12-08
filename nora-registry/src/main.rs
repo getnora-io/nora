@@ -85,6 +85,8 @@ mod validation;
 mod test_env;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod upstream_connect_tests;
 
 use arc_swap::ArcSwap;
 use axum::{body::Bytes, extract::DefaultBodyLimit, http::HeaderValue, middleware, Router};
@@ -481,6 +483,13 @@ pub struct ReloadableConfig {
     pub loaded_at: i64,
 }
 
+impl ReloadableConfig {
+    /// The bypass token of this version of the config.
+    pub fn bypass(&self) -> Option<&str> {
+        self.bypass_token.as_ref().map(|t| t.expose())
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Storage,
@@ -550,6 +559,8 @@ pub struct AppState {
     pub(crate) maintenance: Arc<supervise::Heartbeat>,
     /// Cache writes running after their response; a graceful stop waits for them.
     pub(crate) cache_writes: cache_writes::CacheWrites,
+    /// Pushes of NuGet packages received at once (`nuget.push_limits.slots`).
+    pub(crate) nuget_push_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Whether a proxied answer is left uncached: the object store left the current request
@@ -566,6 +577,13 @@ impl AppState {
     /// Load a snapshot of the current curation engine (lock-free read via ArcSwap).
     pub fn curation(&self) -> arc_swap::Guard<Arc<ReloadableConfig>> {
         self.reloadable.load()
+    }
+
+    /// One version of the reloadable curation config — engine and bypass token together — held
+    /// for a whole request, across its awaits. A decision that reads the engine and the token
+    /// through two loads can see two versions when a reload lands between them (#1368).
+    pub fn curation_snapshot(&self) -> Arc<ReloadableConfig> {
+        self.reloadable.load_full()
     }
 
     /// Shorthand for the curation bypass token from the reloadable config.
@@ -707,6 +725,21 @@ fn build_http_client(
     http_client_builder(tls, timeout, no_proxy, redirect)
         .build()
         .expect("Failed to build HTTP client")
+}
+
+/// The builder of an upstream client of `nora serve`, for a redirect policy: the shared
+/// builder with no request timeout of its own (each request sets its format's
+/// `proxy_timeout`), and `server.upstream_connect_timeout` for a connection to become ready,
+/// unless it is `0` (#1361). A request timeout shorter than it ends the attempt first.
+pub(crate) fn serve_upstream_builder(
+    config: &Config,
+    redirect: Option<reqwest::redirect::Policy>,
+) -> reqwest::ClientBuilder {
+    let builder = http_client_builder(&config.tls, None, false, redirect.unwrap_or_default());
+    match config.server.upstream_connect_timeout {
+        0 => builder,
+        secs => builder.connect_timeout(std::time::Duration::from_secs(secs)),
+    }
 }
 
 /// The builder [`build_http_client`] finishes: user agent, redirect policy, timeout, proxy
@@ -3552,9 +3585,11 @@ async fn run_server(
 
     // The local store directory exists from the start on: a listing takes a missing one for a
     // fault, not for an empty store. One that cannot be made, or is not a directory once
-    // made (a file, a dangling link), stops the server here with its path.
+    // made (a file, a dangling link), stops the server here with its path. A directory made
+    // here is made durably — its name and the names of those made above it are fsync'd — so
+    // nothing acknowledged under it is lost with the store's own name in a power loss.
     if config.storage.mode == StorageMode::Local {
-        if let Err(e) = std::fs::create_dir_all(&config.storage.path) {
+        if let Err(e) = storage::create_store_dir(std::path::Path::new(&config.storage.path)) {
             error!(path = %config.storage.path, error = %e, "the storage directory cannot be created; not starting");
             return Err(Exit(1));
         }
@@ -3676,13 +3711,17 @@ async fn run_server(
     config.warn_plaintext_credentials();
 
     log_outbound_proxy();
+    match config.server.upstream_connect_timeout {
+        0 => info!("Upstream connect timeout: none, an attempt ends at the request timeout"),
+        secs => info!(seconds = secs, "Upstream connect timeout"),
+    }
     // Built before NuGet discovery writes into the configuration: what discovery finds is not
     // the operator's.
     let clients = match upstream_client::upstream_clients(
         &config,
         upstream_client::ProxySource::Env,
         &[],
-        |redirect| http_client_builder(&config.tls, None, false, redirect.unwrap_or_default()),
+        |redirect| serve_upstream_builder(&config, redirect),
     ) {
         Ok(clients) => clients,
         Err(e) => {
@@ -3763,8 +3802,12 @@ async fn run_server(
     // the enabled registries (matching the dashboard body). Set once, immutable.
     ui::components::set_enabled_registries(enabled_registries.clone());
 
+    // NuGet push stays on only over a store whose conditional create holds (#1210).
+    registry::nuget::settle_push(&mut config, &storage).await;
+    let nuget_push_slots = config.nuget.push_limits.slots;
+
     // Registry routes — only merge enabled registries
-    let registry_routes = registry_routes(&enabled_registries);
+    let registry_routes = registry_routes(&enabled_registries, config.nuget.push);
 
     // Routes WITHOUT rate limiting (health, metrics, UI)
     let public_routes = Router::new()
@@ -3897,6 +3940,7 @@ async fn run_server(
         tasks,
         maintenance,
         cache_writes: cache_writes::CacheWrites::default(),
+        nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
     };
 
     // Initialize circuit breaker gauge to 0 (Closed) for every breaker key (#441)
@@ -4086,6 +4130,8 @@ async fn run_server(
     if state.config.raw.enabled || state.config.rpm.enabled || state.config.deb.enabled {
         registry::cleanup_stream_temp_dir(&state.config.storage.path);
     }
+    // ...and NuGet pushes spooled when a crash or a lost commit ended them.
+    registry::nuget::cleanup_push_temp_dir(&state.config.storage.path);
     // ...and Hugging Face cache fills a crash cut off mid-file.
     if state.config.hf.enabled {
         registry::hf::cleanup_fill_temp_dir(&state.config.storage.path);
@@ -4394,6 +4440,7 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
             // so in-progress uploads are never reaped.
             registry::docker::cleanup_upload_temp_dir(&storage_path);
             registry::cleanup_stream_temp_dir(&storage_path);
+            registry::nuget::cleanup_push_temp_dir(&storage_path);
         });
     }
 }
@@ -5655,7 +5702,8 @@ fn build_curation_engine(config: &Config) -> Result<curation::CurationEngine, St
 
 /// The routes of the enabled registries — one assembly for the server and the tests, so a test
 /// reaches every route a client does (the NuGet aliases included).
-fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
+/// `nuget_push`: whether NuGet push is on, as [`registry::nuget::settle_push`] left it.
+fn registry_routes(enabled: &HashSet<RegistryType>, nuget_push: bool) -> Router<AppState> {
     let mut registry_routes = Router::new();
     for reg in enabled {
         match reg {
@@ -5687,7 +5735,10 @@ fn registry_routes(enabled: &HashSet<RegistryType>) -> Router<AppState> {
             RegistryType::Nuget => {
                 registry_routes = registry_routes
                     .merge(registry::nuget_routes())
-                    .merge(registry::nuget_alias_routes())
+                    .merge(registry::nuget_alias_routes());
+                if nuget_push {
+                    registry_routes = registry_routes.merge(registry::nuget_push_routes());
+                }
             }
             RegistryType::PubDart => {
                 registry_routes = registry_routes.merge(registry::pub_dart_routes())
