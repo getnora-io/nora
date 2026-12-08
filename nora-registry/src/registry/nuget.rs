@@ -3701,6 +3701,9 @@ struct FirstHead {
     needle: Vec<u8>,
     seen: Vec<u8>,
     stage: HeadStage,
+    /// Where the first part's data starts in the chunk last taken, once, when its headers end
+    /// in that chunk.
+    data: Option<usize>,
 }
 
 impl FirstHead {
@@ -3718,6 +3721,7 @@ impl FirstHead {
             needle,
             seen: Vec::new(),
             stage,
+            data: None,
         }
     }
 
@@ -3728,6 +3732,9 @@ impl FirstHead {
             return true;
         }
         let room = (MAX + 1).saturating_sub(self.seen.len());
+        // Where the chunk starts in the body: all the body before it is in `seen`, or the head
+        // was refused before it came.
+        let chunk_at = self.seen.len();
         self.seen.extend_from_slice(&chunk[..chunk.len().min(room)]);
         let seen = &self.seen[..];
         loop {
@@ -3766,7 +3773,10 @@ impl FirstHead {
                 }
                 HeadStage::Headers { start, from } => {
                     match memchr::memmem::find(&seen[from..], b"\r\n\r\n") {
-                        Some(i) if from + i + 4 <= MAX => HeadStage::Passed,
+                        Some(i) if from + i + 4 <= MAX => {
+                            self.data = Some(from + i + 4 - chunk_at);
+                            HeadStage::Passed
+                        }
                         Some(_) => return false,
                         None => {
                             let from = from.max(start).max(seen.len().saturating_sub(3));
@@ -3785,17 +3795,166 @@ impl FirstHead {
     }
 }
 
+/// Why a push's form is refused for what follows its closing boundary.
+fn form_goes_on() -> std::io::Error {
+    std::io::Error::other("the form sends more than line breaks after its closing boundary")
+}
+
+/// Where [`FormEnd`] is in the body after the headers of the first part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EndStage {
+    /// The headers of the first part have not ended.
+    Waiting,
+    /// In the package, looking for `\r\n--<boundary>`; `carry` is the end of what came before,
+    /// too short to hold it.
+    Package { carry: Vec<u8> },
+    /// Past `\r\n--<boundary>`, with this many of the `--` that closes the form.
+    Closing { dashes: u8 },
+    /// Past the closing boundary, `taken` bytes after it; `cr` when the last was a carriage
+    /// return.
+    Epilogue { cr: bool, taken: u64 },
+    /// Another part, or a boundary line the parser refuses: the parser judges the rest.
+    Other,
+    /// A byte after the closing boundary that is not part of a line break, a space or a tab,
+    /// or more than [`PUSH_FORM_HEAD_MAX`] bytes after it.
+    Refused(EndRefused),
+}
+
+/// Why what follows the closing boundary of a push's form is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndRefused {
+    /// A byte that is not part of a line break, a space or a tab.
+    GoesOn,
+    /// More than [`PUSH_FORM_HEAD_MAX`] bytes.
+    Over,
+}
+
+/// The end of a push's form, judged by the bytes of the body as they come, whatever chunks they
+/// come in: the package ends where the parser ends it, at the first `\r\n--<boundary>` after the
+/// headers of its part; when `--` follows, the form is closed, and only line breaks (`\r\n`),
+/// spaces and tabs may come after it until the body ends, at most [`PUSH_FORM_HEAD_MAX`] bytes
+/// of them. At most the length of the delimiter is kept, and each byte is looked at a bounded
+/// number of times.
+#[derive(Debug)]
+struct FormEnd {
+    delimiter: Vec<u8>,
+    stage: EndStage,
+}
+
+impl FormEnd {
+    /// The end of a form whose boundary is `boundary`.
+    fn new(boundary: &str) -> Self {
+        Self {
+            delimiter: format!("\r\n--{boundary}").into_bytes(),
+            stage: EndStage::Waiting,
+        }
+    }
+
+    /// The headers of the first part are over: what comes next is its data.
+    fn start(&mut self) {
+        self.stage = EndStage::Package { carry: Vec::new() };
+    }
+
+    /// Whether the form was closed and only line breaks, spaces and tabs came after it.
+    fn ended(&self) -> bool {
+        matches!(self.stage, EndStage::Epilogue { cr: false, .. })
+    }
+
+    /// Take the next bytes of the body: refused once what follows the closing boundary is more
+    /// than line breaks, spaces and tabs, or more than the bound.
+    fn take(&mut self, bytes: &[u8]) -> Result<(), EndRefused> {
+        let mut rest = bytes;
+        loop {
+            self.stage = match std::mem::replace(&mut self.stage, EndStage::Waiting) {
+                stage @ (EndStage::Waiting | EndStage::Other) => {
+                    self.stage = stage;
+                    return Ok(());
+                }
+                EndStage::Refused(why) => {
+                    self.stage = EndStage::Refused(why);
+                    return Err(why);
+                }
+                EndStage::Package { mut carry } => {
+                    let d = &self.delimiter;
+                    // A delimiter that starts in what came before ends within its length of here.
+                    let mut joined = carry.clone();
+                    joined.extend_from_slice(&rest[..rest.len().min(d.len() - 1)]);
+                    let past = match memchr::memmem::find(&joined, d) {
+                        Some(i) => Some(i + d.len() - carry.len()),
+                        None => memchr::memmem::find(rest, d).map(|i| i + d.len()),
+                    };
+                    match past {
+                        Some(past) => {
+                            rest = &rest[past..];
+                            EndStage::Closing { dashes: 0 }
+                        }
+                        None => {
+                            carry.extend_from_slice(rest);
+                            let keep = carry.len().saturating_sub(d.len() - 1);
+                            carry.drain(..keep);
+                            self.stage = EndStage::Package { carry };
+                            return Ok(());
+                        }
+                    }
+                }
+                EndStage::Closing { dashes } => match rest.split_first() {
+                    None => {
+                        self.stage = EndStage::Closing { dashes };
+                        return Ok(());
+                    }
+                    Some((b'-', more)) => {
+                        rest = more;
+                        match dashes + 1 {
+                            2 => EndStage::Epilogue {
+                                cr: false,
+                                taken: 0,
+                            },
+                            dashes => EndStage::Closing { dashes },
+                        }
+                    }
+                    Some(_) => EndStage::Other,
+                },
+                EndStage::Epilogue { mut cr, taken } => {
+                    let taken = taken.saturating_add(rest.len() as u64);
+                    if taken > PUSH_FORM_HEAD_MAX {
+                        EndStage::Refused(EndRefused::Over)
+                    } else {
+                        for b in rest {
+                            cr = match (cr, b) {
+                                (true, b'\n') => false,
+                                (false, b'\r') => true,
+                                (false, b' ' | b'\t') => false,
+                                _ => {
+                                    self.stage = EndStage::Refused(EndRefused::GoesOn);
+                                    return Err(EndRefused::GoesOn);
+                                }
+                            };
+                        }
+                        self.stage = EndStage::Epilogue { cr, taken };
+                        return Ok(());
+                    }
+                }
+            };
+        }
+    }
+}
+
 /// What follows the package in a push's form, as the multipart parser takes it: counted from
 /// [`Self::look`] on. The parser keeps all it is given until it finds the next part or the end
 /// of the form, so it is given no more once [`PUSH_FORM_HEAD_MAX`] bytes are taken after the
 /// package: it holds at most that and the one chunk it takes as it ends the package's part, not a
 /// request body's limit. It is given one chunk at a time ([`push_form`]), so what follows the
-/// package is counted, not taken in while the package is read. The head of the form before the package is [`FirstHead`]'s.
+/// package is counted, not taken in while the package is read. The head of the form before the package is [`FirstHead`]'s,
+/// and what follows its closing boundary [`FormEnd`]'s.
 #[derive(Default)]
 struct FormHead {
     looking: std::sync::atomic::AtomicBool,
     taken: std::sync::atomic::AtomicU64,
     refused: std::sync::atomic::AtomicBool,
+    /// A byte after the closing boundary was not part of a line break, a space or a tab.
+    went_on: std::sync::atomic::AtomicBool,
+    /// The form was closed, and only line breaks, spaces and tabs came after it so far.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl FormHead {
@@ -3811,10 +3970,22 @@ impl FormHead {
         self.refused.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// `chunk`, unless it takes the head of the form or what follows the package over the bound.
+    /// Whether the parser was given no more of the body for what came after the closing boundary.
+    fn went_on(&self) -> bool {
+        self.went_on.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the form was closed and only line breaks, spaces and tabs came after it.
+    fn ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `chunk`, unless it takes the head of the form or what follows the package over the bound,
+    /// or sends more than line breaks, spaces and tabs after the closing boundary.
     fn pass(
         &self,
         first: &mut FirstHead,
+        end: &mut FormEnd,
         chunk: axum::body::Bytes,
     ) -> std::io::Result<axum::body::Bytes> {
         use std::sync::atomic::Ordering::SeqCst;
@@ -3826,6 +3997,22 @@ impl FormHead {
             self.refused.store(true, SeqCst);
             return Err(form_head_too_large());
         }
+        let data = first.data.take();
+        if data.is_some() {
+            end.start();
+        }
+        match end.take(&chunk[data.unwrap_or(0)..]) {
+            Ok(()) => {}
+            Err(EndRefused::Over) => {
+                self.refused.store(true, SeqCst);
+                return Err(form_head_too_large());
+            }
+            Err(EndRefused::GoesOn) => {
+                self.went_on.store(true, SeqCst);
+                return Err(form_goes_on());
+            }
+        }
+        self.ended.store(end.ended(), SeqCst);
         Ok(chunk)
     }
 }
@@ -3833,12 +4020,15 @@ impl FormHead {
 /// Why a push's request is not a multipart form at all.
 const NO_FORM_BOUNDARY: &str = "Invalid `boundary` for `multipart/form-data` request";
 
-/// The multipart form of a push: the request body, within the server's body limit, passed
-/// through `head` one chunk at a time to the parser. `None` when the request names no boundary.
+/// The body of a push's form and its boundary: the request body, within the server's body
+/// limit, passed through `head` one chunk at a time. `None` when the request names no boundary.
 fn push_form(
     request: axum::extract::Request,
     head: &Arc<FormHead>,
-) -> Option<multer::Multipart<'static>> {
+) -> Option<(
+    impl futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + Unpin,
+    String,
+)> {
     use axum::RequestExt;
     use futures::StreamExt;
     // The boundary as the parser takes it; with none, there is no form to parse.
@@ -3848,18 +4038,19 @@ fn push_form(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| multer::parse_boundary(v).ok())?;
     let mut first = FirstHead::new(Some(&boundary));
+    let mut end = FormEnd::new(&boundary);
     let watch = Arc::clone(head);
     // The limit the multipart extractor puts on a body: the server's, unless a route lifts it.
     let body = request
         .with_limited_body()
         .into_body()
         .into_data_stream()
-        .map(move |chunk| watch.pass(&mut first, chunk.map_err(std::io::Error::other)?));
+        .map(move |chunk| watch.pass(&mut first, &mut end, chunk.map_err(std::io::Error::other)?));
     let body = OneChunkPerPoll {
         inner: body,
         gave: false,
     };
-    Some(multer::Multipart::new(body, boundary))
+    Some((body, boundary))
 }
 
 /// A stream that gives at most one item per poll: the poll after an item is answered pending, the
@@ -3891,15 +4082,19 @@ impl<S: futures::Stream + Unpin> futures::Stream for OneChunkPerPoll<S> {
 /// Receive the package of a push's form into a temp file, hashing it as it comes: at most
 /// `nuget.push_limits.max_size` bytes, nothing for at most `nuget.push_limits.idle_timeout`
 /// seconds, and all of the form within `nuget.push_limits.deadline` seconds. The form is the one
-/// the NuGet client sends: one part, `package`, and its closing boundary — read before the push
-/// is taken as received, so a body cut short after the package is not a push.
+/// the NuGet client sends: one part, `package`, its closing boundary and at most line breaks,
+/// spaces and tabs after it — the body read to its end before the push is taken as received, so
+/// a body cut short, stalled or going on after the package is not a push.
 async fn spool_push(
     state: &AppState,
-    mut form: multer::Multipart<'static>,
+    mut body: impl futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + Unpin,
+    boundary: String,
     head: &FormHead,
 ) -> Result<Spooled, SpoolError> {
+    use futures::StreamExt;
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
+    let mut form = multer::Multipart::new(&mut body, boundary);
     let config = &state.config.nuget;
     let idle = Duration::from_secs(config.push_limits.idle_timeout);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(config.push_limits.deadline);
@@ -3917,9 +4112,11 @@ async fn spool_push(
             .await
             .ok()
     }
-    let malformed = |what: &str, e: multer::Error| {
+    let malformed = |what: &str, e: &dyn std::fmt::Display| {
         if head.over() {
             SpoolError::Malformed(form_head_too_large().to_string())
+        } else if head.went_on() {
+            SpoolError::Malformed(form_goes_on().to_string())
         } else {
             SpoolError::Malformed(format!("{what}: {e}"))
         }
@@ -3929,7 +4126,7 @@ async fn spool_push(
         None => return Err(timeout()),
         Some(Ok(Some(field))) => field,
         Some(Ok(None)) => return Err(SpoolError::Malformed("the form has no package".into())),
-        Some(Err(e)) => return Err(malformed("the form", e)),
+        Some(Err(e)) => return Err(malformed("the form", &e)),
     };
     if field.name() != Some("package") {
         return Err(SpoolError::Malformed(
@@ -3948,7 +4145,7 @@ async fn spool_push(
             None => return Err(timeout()),
             Some(Ok(Some(chunk))) => chunk,
             Some(Ok(None)) => break,
-            Some(Err(e)) => return Err(malformed("the package", e)),
+            Some(Err(e)) => return Err(malformed("the package", &e)),
         };
         size += chunk.len() as u64;
         if size > config.push_limits.max_size {
@@ -3968,7 +4165,20 @@ async fn spool_push(
                 "the form has a part after the package".into(),
             ))
         }
-        Some(Err(e)) => return Err(malformed("the form after the package", e)),
+        Some(Err(e)) => return Err(malformed("the form after the package", &e)),
+    }
+    // The parser stops at the closing boundary; the rest of the body is read here, to its end.
+    drop(form);
+    loop {
+        match within(idle, deadline, body.next()).await {
+            None => return Err(timeout()),
+            Some(None) => break,
+            Some(Some(Ok(_))) => {}
+            Some(Some(Err(e))) => return Err(malformed("the form after its closing boundary", &e)),
+        }
+    }
+    if !head.ended() {
+        return Err(SpoolError::Malformed(form_goes_on().to_string()));
     }
     file.flush().await?;
     Ok(Spooled {
@@ -4001,7 +4211,7 @@ async fn push_package(
         return answer.refused(StatusCode::FORBIDDEN, "", "", "no role that writes");
     }
     let head = Arc::new(FormHead::default());
-    let Some(form) = push_form(request, &head) else {
+    let Some((body, boundary)) = push_form(request, &head) else {
         return answer.refused(StatusCode::BAD_REQUEST, "", "", NO_FORM_BOUNDARY);
     };
     let Ok(slot) = Arc::clone(&state.nuget_push_slots).try_acquire_owned() else {
@@ -4015,7 +4225,7 @@ async fn push_package(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
         return resp;
     };
-    let spooled = match spool_push(&state, form, &head).await {
+    let spooled = match spool_push(&state, body, boundary, &head).await {
         Ok(spooled) => spooled,
         Err(e) => {
             let status = match e {
@@ -10328,6 +10538,120 @@ mod push {
         }
         // With no boundary the parser refuses the form; the head is not looked at.
         assert!(super::FirstHead::new(None).take(&vec![b'x'; 2 * MAX]));
+    }
+
+    /// The end of a form, judged by its bytes alone: the same verdict whatever chunks it comes in.
+    /// The package ends at the first `\r\n--<boundary>`, however much of one comes before it; after
+    /// the closing boundary only line breaks, spaces and tabs come, at most the bound of them;
+    /// another part or a broken boundary line is left to the parser.
+    #[test]
+    fn the_end_of_a_form_is_the_same_however_it_is_cut() {
+        use super::EndRefused::{GoesOn, Over};
+        const MAX: usize = super::PUSH_FORM_HEAD_MAX as usize;
+        let judge = |body: &[u8], size: usize| {
+            let mut end = super::FormEnd::new(BOUNDARY);
+            end.start();
+            let verdict = body
+                .chunks(size)
+                .map(|chunk| end.take(chunk))
+                .find(Result::is_err)
+                .unwrap_or(Ok(()));
+            (verdict, end.ended())
+        };
+        let closed = |package: &str, tail: &[u8]| {
+            let mut body = format!("{package}\r\n--{BOUNDARY}--").into_bytes();
+            body.extend_from_slice(tail);
+            body
+        };
+        let half = &BOUNDARY[..BOUNDARY.len() / 2];
+        let near = format!("PK\r\n--{half}\r\n-\r\r\n-\r\n--x--{BOUNDARY}--");
+        for (case, body, expected) in [
+            (
+                "the closing boundary alone",
+                closed("PK", b""),
+                (Ok(()), true),
+            ),
+            (
+                "the client's line break",
+                closed("PK", b"\r\n"),
+                (Ok(()), true),
+            ),
+            (
+                "line breaks, spaces and tabs",
+                closed("PK", b"\r\n\r\n  \t\r\n"),
+                (Ok(()), true),
+            ),
+            (
+                "the bound of line breaks",
+                closed("PK", &b"\r\n".repeat(MAX / 2)),
+                (Ok(()), true),
+            ),
+            (
+                "a byte past the bound",
+                closed("PK", &b" ".repeat(MAX + 1)),
+                (Err(Over), false),
+            ),
+            ("an empty package", closed("", b"\r\n"), (Ok(()), true)),
+            // Near misses of the delimiter in the package do not end it.
+            (
+                "near misses in the package",
+                closed(&near, b"\r\n"),
+                (Ok(()), true),
+            ),
+            // The first delimiter decides: a closing boundary after another part's is not the end.
+            (
+                "a closing boundary after the first delimiter",
+                format!("PK\r\n--{BOUNDARY}x\r\n--{BOUNDARY}--\r\n").into_bytes(),
+                (Ok(()), false),
+            ),
+            ("a byte after it", closed("PK", b"x"), (Err(GoesOn), false)),
+            (
+                "a byte after its line break",
+                closed("PK", b"\r\nx"),
+                (Err(GoesOn), false),
+            ),
+            (
+                "a line feed alone",
+                closed("PK", b"\n"),
+                (Err(GoesOn), false),
+            ),
+            (
+                "a carriage return then a byte",
+                closed("PK", b"\r "),
+                (Err(GoesOn), false),
+            ),
+            (
+                "a carriage return the body ends on",
+                closed("PK", b"\r\n\r"),
+                (Ok(()), false),
+            ),
+            (
+                "another part",
+                format!("PK\r\n--{BOUNDARY}\r\nX: y\r\n\r\nmore").into_bytes(),
+                (Ok(()), false),
+            ),
+            (
+                "a boundary line the parser refuses",
+                format!("PK\r\n--{BOUNDARY}-x").into_bytes(),
+                (Ok(()), false),
+            ),
+            ("no closing boundary", b"PK".to_vec(), (Ok(()), false)),
+        ] {
+            for size in [
+                1,
+                2,
+                3,
+                7,
+                BOUNDARY.len(),
+                BOUNDARY.len() + 4,
+                4096,
+                body.len(),
+            ] {
+                assert_eq!(judge(&body, size), expected, "{case}, chunks of {size}");
+            }
+        }
+        // Before the headers of the first part end, nothing is judged.
+        assert_eq!(super::FormEnd::new(BOUNDARY).take(b"x"), Ok(()));
     }
 
     /// More than the bound outside the package is refused wherever it is: a preamble of empty
