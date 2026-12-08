@@ -778,6 +778,7 @@ async fn download(
             auth: entry.auth().map(UpstreamAuth::Basic),
             timeout_secs: state.config.deb.proxy_timeout,
             content_type: content_type(&path),
+            rate_limited_upstream: state.config.deb.upstream_429_retryable.then(|| entry.url()),
         };
         return if lower.ends_with(".deb") || lower.ends_with(".udeb") {
             file.package(state.config.deb.max_file_size).await

@@ -25,6 +25,12 @@ pub struct DebConfig {
     /// not a `.deb`/`.udeb`); a non-positive value revalidates every pull.
     #[serde(default = "super::super::default_metadata_ttl")]
     pub metadata_ttl: i64,
+    /// An upstream `429` on a miss NORA holds no copy for is answered `429` with `Retry-After`,
+    /// and that upstream is not asked again until then (#1325): the client reads a rate limit,
+    /// not a missing file, and the window is each configured upstream's, not the format's (the
+    /// breaker stays the format's). `false` answers `404`, as 1.4.14 did.
+    #[serde(default = "super::super::default_true")]
+    pub upstream_429_retryable: bool,
 }
 
 fn default_deb_max_file_size() -> u64 {
@@ -39,6 +45,7 @@ impl Default for DebConfig {
             proxies: BTreeMap::new(),
             proxy_timeout: 30,
             metadata_ttl: 300,
+            upstream_429_retryable: true,
         }
     }
 }
@@ -59,6 +66,9 @@ impl DebConfig {
         }
         if let Ok(val) = env::var("NORA_DEB_METADATA_TTL") {
             super::super::parse_env_warn("NORA_DEB_METADATA_TTL", &val, &mut self.metadata_ttl);
+        }
+        if let Ok(val) = env::var("NORA_DEB_UPSTREAM_429_RETRYABLE") {
+            self.upstream_429_retryable = !matches!(val.as_str(), "false" | "0");
         }
     }
 }

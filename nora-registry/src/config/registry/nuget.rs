@@ -50,6 +50,12 @@ pub struct NugetConfig {
     /// What one push may take (`[nuget.push_limits]`).
     #[serde(default)]
     pub push_limits: PushLimits,
+    /// An upstream `429` on a miss NORA holds no copy for is answered `429` with `Retry-After`,
+    /// and that upstream is not asked again until then (#1325): dotnet retries a `429` and gives
+    /// up on a `404`. Covers the `.nupkg` and `.nuspec` downloads and the registration read for
+    /// a release date before a download. `false` answers `404`, as 1.4.14 did.
+    #[serde(default = "super::super::default_true")]
+    pub upstream_429_retryable: bool,
 }
 
 /// What one NuGet push may take: its size, its time, and how many run at once.
@@ -129,6 +135,7 @@ impl Default for NugetConfig {
             hosted_ids: Vec::new(),
             push: false,
             push_limits: PushLimits::default(),
+            upstream_429_retryable: true,
         }
     }
 }
@@ -215,6 +222,9 @@ impl NugetConfig {
             if !val.is_empty() {
                 self.autocomplete = val;
             }
+        }
+        if let Ok(val) = env::var("NORA_NUGET_UPSTREAM_429_RETRYABLE") {
+            self.upstream_429_retryable = !matches!(val.as_str(), "false" | "0");
         }
     }
 }
