@@ -20,7 +20,7 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | RubyGems | ✅ | ❌ | `rubygems.org` | proxy only — `gem push` not implemented |
 | Terraform | ✅ | — | `registry.terraform.io` | proxy only; client configuration notes in COMPAT.md |
 | Ansible Galaxy | ✅ | ❌ | `galaxy.ansible.com` | proxy only — `ansible-galaxy collection publish` not implemented |
-| NuGet | ✅ | ❌ | `api.nuget.org` | proxy only — `dotnet nuget push` not implemented |
+| NuGet | ✅ | ✅ | `api.nuget.org` | proxy; hosted ids by `nora import`, and by `dotnet nuget push` when `nuget.push` is on (off by default, needs auth) |
 | Pub (Dart/Flutter) | ✅ | ❌ | `pub.dev` | proxy only — `dart pub publish` not implemented |
 | CPAN | ✅ | — | `www.cpan.org` | proxy only |
 | Composer (PHP) | ✅ | ✅ | `repo.packagist.org` | hosted + proxy; Composer 2 only; off by default (`NORA_COMPOSER_ENABLED=true`, included in `all`); `composer audit` forwarded to the upstream |
@@ -269,7 +269,7 @@ Caching proxy for api.nuget.org. Service index URLs are rewritten to point throu
 | Version list (flat container) | Full | TTL-cached |
 | `.nupkg` download | Full | Immutable cache |
 | `.nuspec` download | Full | Immutable cache |
-| Package push | — | Proxy-only (read) |
+| Package push (`dotnet nuget push`) | Partial | Off by default (`NORA_NUGET_PUSH=true`); needs `auth.enabled` and a local or AWS S3 store. Only ids NORA hosts (`nuget.hosted_ids` or an import). The key of `-k` is an API token with a role that writes; Basic credentials from `nuget.config` work too. A new version 201, the same bytes again 200, other bytes under a pushed version 409; no key 401, a read-only token 403. Checked with dotnet SDK 6.0, 7.0, 8.0 and 9.0: push, `--skip-duplicate`, and restore of the pushed version as the same bytes (#1210). `dotnet nuget delete` and unlist are 405: a pushed version is not removed or replaced. nuget.exe not checked |
 | Search (`/v3/query`) | Full | Proxied to the upstream, local results from the cache when it is unreachable. Listed as `SearchQueryService`, `/3.0.0-beta` and `/3.0.0-rc`; checked with `dotnet package search` (SDK 10.0.404) (#1215). No `packageType` filter (`/3.5.0` not listed) |
 | Autocomplete (`/v3/autocomplete`) | Full | Listed as `SearchAutocompleteService`, `/3.0.0-beta` and `/3.0.0-rc` |
 
