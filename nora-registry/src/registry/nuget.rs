@@ -34,6 +34,7 @@ use axum::{
     Router,
 };
 use serde::Deserialize;
+use std::sync::Arc;
 use std::time::Duration;
 
 const UPSTREAM_DEFAULT: &str = "https://api.nuget.org";
@@ -353,6 +354,37 @@ pub fn alias_routes() -> Router<AppState> {
     routes_with_prefix("chocolatey").merge(routes_with_prefix("pwsh"))
 }
 
+/// Where the NuGet client pushes, under `/nuget`: the `@id` of `PackagePublish/2.0.0`. The client
+/// appends a `/` to it, and deletes at `{id}/{version}` beneath it.
+const PUSH_PATH: &str = "/api/v2/package";
+
+/// The publish resource (#1210), routed only while push is on: with it off NORA has no such path,
+/// as before push existed. `PUT` pushes; `DELETE` and `POST` — a delete, an unlist, a replace —
+/// are 405, on the resource and beneath it: a pushed version is not removed or replaced.
+pub fn push_routes() -> Router<AppState> {
+    use axum::routing::{any, put};
+    let refused = || async { StatusCode::METHOD_NOT_ALLOWED };
+    Router::new()
+        .route(
+            &format!("/nuget{PUSH_PATH}"),
+            put(push_package).delete(refused).post(refused),
+        )
+        .route(
+            &format!("/nuget{PUSH_PATH}/"),
+            put(push_package).delete(refused).post(refused),
+        )
+        .route(
+            &format!("/nuget{PUSH_PATH}/{{*rest}}"),
+            any(|method: axum::http::Method| async move {
+                if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::METHOD_NOT_ALLOWED
+                }
+            }),
+        )
+}
+
 fn routes_with_prefix(prefix: &str) -> Router<AppState> {
     Router::new()
         .route(&format!("/{prefix}/v3/index.json"), get(service_index))
@@ -380,7 +412,7 @@ fn routes_with_prefix(prefix: &str) -> Router<AppState> {
 
 async fn service_index(State(state): State<AppState>) -> Response {
     let base_url = nora_base_url(&state);
-    let index = generate_service_index(&base_url);
+    let index = generate_service_index(&base_url, state.config.nuget.push);
 
     state.metrics.record_download("nuget");
     state.activity.push(ActivityEntry::new(
@@ -1330,7 +1362,36 @@ async fn flatcontainer_download(
         hosted::Version::Foreign => return StatusCode::NOT_FOUND.into_response(),
         hosted::Version::Proxied => false,
     };
-    if hosted {
+    // The digest the record of a version stored under its digest names: such a version is served
+    // only as bytes that hash to it, its .nuspec read from them (#1210).
+    let mut recorded_sha256: Option<String> = None;
+    if hosted && versions.in_digest_keys(&ver.to_lowercase()) {
+        let (ver_lower, name) = (ver.to_lowercase(), filename.to_lowercase());
+        if name != format!("{id_lower}.{ver_lower}.nupkg") && name != format!("{id_lower}.nuspec") {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let record_key = hosted_version_key(&id_lower, &ver_lower);
+        let record: VersionRecord = match state.storage.get(&record_key).await {
+            Ok(data) => match serde_json::from_slice(&data) {
+                Ok(record) => record,
+                Err(e) => {
+                    tracing::error!(key = %record_key, error = %e, "nuget: hosted record not readable");
+                    return crate::registry::storage_unavailable("nuget", &record_key);
+                }
+            },
+            // Deleted since the listing: the version is no longer hosted.
+            Err(crate::storage::StorageError::NotFound) => {
+                return StatusCode::NOT_FOUND.into_response()
+            }
+            Err(e) => return crate::registry::local_copy_unreadable("nuget", &record_key, &e),
+        };
+        if record.sha256.len() != 64 || !record.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            tracing::error!(key = %record_key, "nuget: hosted record names no SHA-256");
+            return crate::registry::storage_unavailable("nuget", &record_key);
+        }
+        storage_key = hosted_digest_key(&id_lower, &ver_lower, &record.sha256.to_ascii_lowercase());
+        recorded_sha256 = Some(record.sha256.to_ascii_lowercase());
+    } else if hosted {
         // Its own two files, from where they are stored, and nothing else (#1210).
         match hosted_file_key(&versions, &id_lower, &ver.to_lowercase(), filename) {
             Some(key) => storage_key = key,
@@ -1379,15 +1440,25 @@ async fn flatcontainer_download(
     };
 
     // Immutable cache. get_verified discharges the integrity witness at serve
-    // (compile-time guarantee — see crate::verified).
-    let (cached, read_failure) =
-        crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
-    if let Some(outcome) = cached {
-        use nora_registry::verified::{verified_body, GateOutcome};
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
+    // (compile-time guarantee — see crate::verified). A version stored under its digest is
+    // checked against the digest its record names instead, whatever pin this process holds.
+    let (cached, read_failure) = match &recorded_sha256 {
+        Some(sha256) => match recorded_bytes(&state, &storage_key, sha256, filename).await {
+            Ok(data) => (Some(data), None),
+            Err(response) => return response,
+        },
+        None => {
+            use nora_registry::verified::{verified_body, GateOutcome};
+            let (cached, failure) =
+                crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
+            let data = cached.map(|outcome| match outcome {
+                GateOutcome::Verified(blob) => verified_body(blob),
+                GateOutcome::Unpinned(blob) => blob.into_inner(),
+            });
+            (data, failure)
+        }
+    };
+    if let Some(data) = cached {
         if ends_with_ci(filename, ".nupkg") {
             if let Some(response) = crate::curation::verify_integrity(
                 &state.curation().curation_engine,
@@ -1457,19 +1528,26 @@ async fn flatcontainer_download(
         // hash the client verifies itself (docker did the same in #657). An
         // absent/malformed range falls through to the full 200.
         if ends_with_ci(filename, ".nupkg") {
-            if let Some(response) = crate::registry::range::range_response(
-                &state.storage,
-                &[&storage_key],
-                &headers,
-                data.len() as u64,
-                content_type,
-                &[(
-                    header::CACHE_CONTROL,
-                    "public, max-age=31536000, immutable".to_string(),
-                )],
-            )
-            .await
-            {
+            let extra = [(
+                header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            )];
+            // A version checked against its record: the range is cut from the bytes just checked,
+            // not read again from the store (#1210).
+            let ranged = if recorded_sha256.is_some() {
+                crate::registry::range::range_of_bytes(&headers, &data, content_type, &extra)
+            } else {
+                crate::registry::range::range_response(
+                    &state.storage,
+                    &[&storage_key],
+                    &headers,
+                    data.len() as u64,
+                    content_type,
+                    &extra,
+                )
+                .await
+            };
+            if let Some(response) = ranged {
                 return response;
             }
         }
@@ -2789,7 +2867,9 @@ async fn local_autocomplete_results(
 /// only see resources with real handlers behind them. (#404)
 ///
 /// `base_url` is the full NORA base URL including scheme (e.g. `https://artifact.company.local`).
-fn generate_service_index(base_url: &str) -> String {
+/// The service index NORA serves. With `push` on (#1210) it names the publish resource as well;
+/// with push off it is the document NORA served before push existed.
+fn generate_service_index(base_url: &str, push: bool) -> String {
     let nora_nuget = format!("{}/nuget", base_url.trim_end_matches('/'));
 
     let mut resources = vec![
@@ -2823,6 +2903,13 @@ fn generate_service_index(base_url: &str) -> String {
                 "comment": comment,
             }));
         }
+    }
+    if push {
+        resources.push(serde_json::json!({
+            "@id": format!("{nora_nuget}{PUSH_PATH}"),
+            "@type": "PackagePublish/2.0.0",
+            "comment": "dotnet nuget push of a hosted package",
+        }));
     }
     let index = serde_json::json!({ "version": "3.0.0", "resources": resources });
 
@@ -3055,14 +3142,58 @@ fn rewrite_registration_urls(json_text: &str, upstream_url: &str, base_url: &str
     nora_registry::upstream_rewrite::rewrite_registration_urls(json_text, upstream_url, base_url)
 }
 
+/// The bytes a client gets for the file `filename` of a version stored under its digest: its .nupkg
+/// at `key` read whole and checked to hash to `sha256`, the digest its record names, or the .nuspec
+/// read from that checked package. A copy that does not hash to it sends nothing (500), and a store
+/// that cannot be read is unavailable (#1210).
+async fn recorded_bytes(
+    state: &AppState,
+    key: &str,
+    sha256: &str,
+    filename: &str,
+) -> Result<axum::body::Bytes, Response> {
+    let stored = match state.storage.get(key).await {
+        Ok(stored) => stored,
+        // The version is recorded and its package is gone: not found, as before, and not asked of
+        // an upstream.
+        Err(crate::storage::StorageError::NotFound) => {
+            tracing::error!(key = %key, "nuget: a recorded hosted package is missing from the store");
+            return Err(StatusCode::NOT_FOUND.into_response());
+        }
+        Err(e) => return Err(crate::registry::local_copy_unreadable("nuget", key, &e)),
+    };
+    if hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&stored)) != sha256 {
+        tracing::error!(key = %key, "nuget: a hosted package does not hash to the digest its record names; not served");
+        return Err(crate::registry::local_copy_unreadable(
+            "nuget",
+            key,
+            &crate::storage::StorageError::IntegrityViolation,
+        ));
+    }
+    if !ends_with_ci(filename, ".nuspec") {
+        return Ok(stored);
+    }
+    root_nuspec(std::io::Cursor::new(stored.as_ref()))
+        .map(axum::body::Bytes::from)
+        .map_err(|e| {
+            tracing::error!(key = %key, error = %e, "nuget: the .nuspec of a hosted package cannot be read");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+}
+
 // ── Hosted packages ─────────────────────────────────────────────────────
 //
 // NORA takes no push, but `nora import` brings packages in from the operator's own registry. An
-// imported version is stored under the flat-container keys a client reads — the .nupkg and its
-// .nuspec — and a record of it under `nuget/hosted/<id>/<version>.json`. Before it stores anything
-// of a package the import writes the marker `nuget/hosted/<id>/imported`. A package with the
-// marker or a record is NORA's own: its version list and registration are built from the
-// records, a version without one is not served, and no upstream is asked for the id.
+// imported version is stored under its package's own prefix: the .nupkg under a key named by its
+// SHA-256, `nuget/hosted/<id>/<version>/<sha256>/<id>.<version>.nupkg`, and one record,
+// `nuget/hosted/<id>/<version>/version.json`, that names the digest. The record is created only
+// where none is (`commit_imported_package`): the first writer of a version decides its bytes for
+// good. Before it stores anything of a package the import writes the marker
+// `nuget/hosted/<id>/imported`. A package with the marker or a record is NORA's own: its version
+// list and registration are built from the records, a version without one is not served, and no
+// upstream is asked for the id. Versions imported by earlier releases keep their records —
+// `<version>/record.json` beside the files, or `<version>.json` with the files under the
+// flat-container keys — and are served from there.
 
 /// The flat-container key of the .nupkg of `id` at `version`, as a client asks for it: the id and
 /// the normalized version, both in lowercase. `None` when either is not NuGet's. `nora import`
@@ -3081,8 +3212,20 @@ fn package_key_parts(key: &str) -> Option<(&str, &str)> {
     (file == format!("{id}.{version}.nupkg")).then_some((id, version))
 }
 
-fn nuspec_key(id_lower: &str, version: &str) -> String {
-    format!("{}{version}/{id_lower}.nuspec", hosted_prefix(id_lower))
+/// The record of a version stored under its digest: the one file whose creation makes the version
+/// NORA's, and which names the bytes it is (#1210). Neither `<version>.json` nor `record.json`, so
+/// a NORA of 1.4.12 or older does not take it for a version: after a rollback the version is not
+/// served, rather than served from keys that release reads.
+fn hosted_version_key(id_lower: &str, version: &str) -> String {
+    format!("{}{version}/version.json", hosted_prefix(id_lower))
+}
+
+/// The key of the .nupkg of a version whose bytes hash to `sha256`.
+fn hosted_digest_key(id_lower: &str, version: &str, sha256: &str) -> String {
+    format!(
+        "{}{version}/{sha256}/{id_lower}.{version}.nupkg",
+        hosted_prefix(id_lower)
+    )
 }
 
 fn hosted_prefix(id_lower: &str) -> String {
@@ -3099,7 +3242,9 @@ fn hosted_record_key(id_lower: &str, version: &str) -> String {
 /// Where the record of hosted version `version` is: beside its files, or, imported before,
 /// `<version>.json`.
 fn record_key_of(versions: &hosted::Versions, id_lower: &str, version: &str) -> String {
-    if versions.in_own_keys(version) {
+    if versions.in_digest_keys(version) {
+        hosted_version_key(id_lower, version)
+    } else if versions.in_own_keys(version) {
         hosted_record_key(id_lower, version)
     } else {
         format!("{}{version}.json", hosted_prefix(id_lower))
@@ -3116,7 +3261,9 @@ fn hosted_file_key(
     filename: &str,
 ) -> Option<String> {
     let filename = filename.to_lowercase();
-    if filename != format!("{id_lower}.{version}.nupkg") && filename != format!("{id_lower}.nuspec")
+    if versions.in_digest_keys(version)
+        || filename != format!("{id_lower}.{version}.nupkg")
+            && filename != format!("{id_lower}.nuspec")
     {
         return None;
     }
@@ -3162,6 +3309,9 @@ mod hosted {
         /// package's own prefix, where the proxy never writes (#1210). The others were imported
         /// before, under the flat-container keys, with a `<version>.json` record.
         own_keys: Vec<String>,
+        /// The versions whose record is `<version>/version.json`: their .nupkg is under a key
+        /// named by the digest the record holds (#1210).
+        digest_keys: Vec<String>,
     }
 
     impl Versions {
@@ -3172,6 +3322,7 @@ mod hosted {
                 reserved: false,
                 listed: Vec::new(),
                 own_keys: Vec::new(),
+                digest_keys: Vec::new(),
             }
         }
         /// The package as `nuget.hosted_ids` has it: a reserved id is hosted before anything of
@@ -3194,12 +3345,19 @@ mod hosted {
                 .filter(|v| version(v))
                 .map(str::to_string)
                 .collect();
+            let digest_keys: Vec<String> = names
+                .iter()
+                .filter_map(|name| name.strip_suffix("/version.json"))
+                .filter(|v| version(v))
+                .map(str::to_string)
+                .collect();
             let mut listed: Vec<String> = names
                 .iter()
                 .filter_map(|name| name.strip_suffix(".json"))
                 .filter(|v| version(v))
                 .map(str::to_string)
                 .chain(own_keys.iter().cloned())
+                .chain(digest_keys.iter().cloned())
                 .collect();
             listed.sort_by(|a, b| super::nuget_version_order(a, b).unwrap_or_else(|| a.cmp(b)));
             listed.dedup();
@@ -3208,6 +3366,7 @@ mod hosted {
                 reserved: false,
                 listed,
                 own_keys,
+                digest_keys,
             }
         }
 
@@ -3219,6 +3378,12 @@ mod hosted {
         /// Whether version `version` of the package is stored under the package's own prefix.
         pub(super) fn in_own_keys(&self, version: &str) -> bool {
             self.own_keys.iter().any(|v| v == version)
+        }
+
+        /// Whether version `version` of the package is stored under its digest, by a
+        /// `version.json` record.
+        pub(super) fn in_digest_keys(&self, version: &str) -> bool {
+            self.digest_keys.iter().any(|v| v == version)
         }
 
         /// The versions a hosted package serves: those it has records of, and no other.
@@ -3291,7 +3456,7 @@ pub(crate) async fn hosted_index(
 
 /// What NORA records of a hosted version: the .nuspec's id and version (normalized, in the case
 /// the package gives it) and what a registration leaf shows of it.
-#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Clone)]
 struct HostedRecord {
     id: String,
     version: String,
@@ -3303,7 +3468,7 @@ struct HostedRecord {
     dependency_groups: Vec<DependencyGroup>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Clone)]
 struct DependencyGroup {
     #[serde(
         rename = "targetFramework",
@@ -3315,22 +3480,28 @@ struct DependencyGroup {
     dependencies: Vec<Dependency>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Clone)]
 struct Dependency {
     id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     range: String,
 }
 
-/// What `nora import` stores beside an imported .nupkg: its .nuspec and its record, each with
-/// its key. The record is written last — it is what makes the version served.
+/// The record of a version stored under its digest, `<version>/version.json`: the SHA-256 of the
+/// version's .nupkg and what a registration leaf shows of it.
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+struct VersionRecord {
+    sha256: String,
+    #[serde(flatten)]
+    record: HostedRecord,
+}
+
+/// An imported .nupkg read before anything of it is stored: the id and version its .nuspec names,
+/// as NuGet reads them, and the record a registration leaf is built from.
 pub(crate) struct ImportedPackage {
-    /// The marker that makes the package hosted, written before anything of it is stored.
-    pub marker_key: String,
-    pub nuspec_key: String,
-    pub nuspec: Vec<u8>,
-    pub record_key: String,
-    pub record: Vec<u8>,
+    id_lower: String,
+    version: String,
+    record: HostedRecord,
 }
 
 /// Why a .nupkg is not imported.
@@ -3356,8 +3527,6 @@ pub(crate) enum ImportedPackageError {
     Mismatch { found: String, expected: String },
     #[error("reading the package: {0}")]
     Io(#[from] std::io::Error),
-    #[error("writing the record: {0}")]
-    Record(#[from] serde_json::Error),
 }
 
 /// The .nuspec and the record of the .nupkg read from `nupkg`, to be stored under `package_key`.
@@ -3381,12 +3550,1121 @@ pub(crate) fn imported_package(
         return Err(ImportedPackageError::Mismatch { found, expected });
     }
     Ok(ImportedPackage {
-        marker_key: hosted_marker_key(id_lower),
-        nuspec_key: nuspec_key(id_lower, version),
-        nuspec,
-        record_key: hosted_record_key(id_lower, version),
-        record: serde_json::to_vec(&record)?,
+        id_lower: id_lower.to_string(),
+        version: version.to_string(),
+        record,
     })
+}
+
+/// A pushed .nupkg read before anything of it is stored: the id and version are its .nuspec's,
+/// whatever the form or the URL calls it, as a package key names them (#1210).
+pub(crate) fn pushed_package<R: std::io::Read + std::io::Seek>(
+    mut nupkg: R,
+) -> Result<ImportedPackage, ImportedPackageError> {
+    let record = parse_nuspec(&root_nuspec(&mut nupkg)?)?;
+    let key = package_key(&record.id, &record.version).ok_or_else(|| {
+        ImportedPackageError::NotAPackageKey(format!("{} {}", record.id, record.version))
+    })?;
+    nupkg.seek(std::io::SeekFrom::Start(0))?;
+    imported_package(&key, nupkg)
+}
+
+/// Why a push is refused before anything of it is stored.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PushRefused {
+    /// The caller has no role that writes, or no role at all.
+    NoWriteRole,
+    /// NORA does not host the id: a push never makes an id hosted.
+    NotHosted,
+    /// The caller's namespace scope does not hold the id.
+    OutOfScope,
+}
+
+/// A pushed package its caller may write: made only by [`authorize_push`].
+pub(crate) struct AuthorizedPush {
+    package: ImportedPackage,
+}
+
+/// Whether a caller of `role` and `authority` may push `package`, of an id that is `hosted`
+/// already: a role that writes, an id NORA hosts before the push, and a namespace scope that
+/// holds the lowercase id — enforced, even where the provider of the identity only audits its
+/// scope, since a pushed version is never replaced.
+pub(crate) fn authorize_push(
+    role: Option<&crate::tokens::Role>,
+    authority: &crate::auth::NamespaceAuthority,
+    hosted: bool,
+    package: ImportedPackage,
+) -> Result<AuthorizedPush, PushRefused> {
+    if !role.is_some_and(crate::tokens::Role::can_write) {
+        return Err(PushRefused::NoWriteRole);
+    }
+    if !hosted {
+        return Err(PushRefused::NotHosted);
+    }
+    if crate::auth::enforce_namespace_scope(&authority.enforced(), &package.id_lower).is_err() {
+        return Err(PushRefused::OutOfScope);
+    }
+    Ok(AuthorizedPush { package })
+}
+
+/// Leave `nuget.push` on only over a store a pushed version can be committed into: one whose
+/// conditional create is known to hold and passes the probe ([`hosted_writes`]). Otherwise push
+/// is turned off and the reason logged; NORA serves as it does without push. The server and the
+/// tests settle it the same way, before the routes are built.
+pub(crate) async fn settle_push(
+    config: &mut crate::config::Config,
+    storage: &crate::storage::Storage,
+) {
+    if !config.nuget.push || !config.nuget.enabled {
+        return;
+    }
+    match hosted_writes(storage).await {
+        Ok(()) => tracing::info!(registry = "nuget", "nuget: push is on"),
+        Err(why) => {
+            tracing::error!(registry = "nuget", reason = %why, "nuget: push is off: the store cannot hold a pushed version");
+            config.nuget.push = false;
+        }
+    }
+}
+
+/// Where a push is spooled before it is committed, under the storage path: on a local store the
+/// commit is then a rename on one filesystem.
+const PUSH_TEMP_SUBDIR: &str = "tmp/nuget-pushes";
+
+/// Idle age after which a spooled push is an orphan, as for streamed raw uploads.
+const PUSH_TEMP_MAX_AGE: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Remove spooled pushes a crash or a lost commit left behind. Called at startup and with the
+/// other temp files; a push in progress keeps writing its file, so it is never this old.
+pub fn cleanup_push_temp_dir(data_dir: &str) {
+    let dir = std::path::PathBuf::from(data_dir).join(PUSH_TEMP_SUBDIR);
+    let removed = super::remove_stale_temp_files(&dir, PUSH_TEMP_MAX_AGE);
+    if removed > 0 {
+        tracing::info!(removed, dir = %dir.display(), "Cleaned up stale NuGet push temp files");
+    }
+}
+
+/// A push received whole into a temp file: the file, its SHA-256 and its size.
+struct Spooled {
+    guard: super::TempFileGuard,
+    path: std::path::PathBuf,
+    sha256: String,
+}
+
+/// Why a push was not received whole.
+#[derive(Debug, thiserror::Error)]
+enum SpoolError {
+    #[error("the package is larger than {0} bytes")]
+    TooLarge(u64),
+    #[error("the push sent nothing for {0} s, or did not end within its deadline")]
+    Timeout(u64),
+    #[error("{0}")]
+    Malformed(String),
+    #[error("the push cannot be spooled: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// The most of a push's form NORA takes in outside the package: the preamble and the headers of
+/// the first part, up to the end of those headers, and what follows the package. The NuGet client
+/// sends a few hundred bytes of it.
+const PUSH_FORM_HEAD_MAX: u64 = 64 * 1024;
+
+/// Why a push's form is refused before the parser is given more of it.
+fn form_head_too_large() -> std::io::Error {
+    std::io::Error::other(format!(
+        "the form sends more than {PUSH_FORM_HEAD_MAX} bytes outside the package"
+    ))
+}
+
+/// Where [`FirstHead`] is in the first bytes of a form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadStage {
+    /// Looking for `--<boundary>` from this offset on.
+    Boundary { from: usize },
+    /// Past the boundary, skipping the spaces and tabs from this offset on to its line's end.
+    Padding { at: usize },
+    /// Looking for the blank line that ends the first part's headers, which start at `start`,
+    /// from `from` on.
+    Headers { start: usize, from: usize },
+    /// The head of the form is within the bound, or is one the parser refuses by itself.
+    Passed,
+}
+
+/// The head of a push's form — the preamble, the first boundary and the headers of the first
+/// part — judged by the bytes of the body as they come, whatever chunks they come in, the way the
+/// multipart parser reads it: the first `--<boundary>`, any spaces and tabs, a line break, and the
+/// first blank line after it. The head must end within [`PUSH_FORM_HEAD_MAX`] bytes of the start
+/// of the body; until it ends, at most that and one byte of the body are kept, and each byte is
+/// looked at a bounded number of times.
+#[derive(Debug)]
+struct FirstHead {
+    needle: Vec<u8>,
+    seen: Vec<u8>,
+    stage: HeadStage,
+    /// Where the first part's data starts in the chunk last taken, once, when its headers end
+    /// in that chunk.
+    data: Option<usize>,
+}
+
+impl FirstHead {
+    /// The head of a form whose boundary is `boundary`; with none, the parser refuses the form,
+    /// and the head is not looked at.
+    fn new(boundary: Option<&str>) -> Self {
+        let (needle, stage) = match boundary {
+            Some(b) => (
+                format!("--{b}").into_bytes(),
+                HeadStage::Boundary { from: 0 },
+            ),
+            None => (Vec::new(), HeadStage::Passed),
+        };
+        Self {
+            needle,
+            seen: Vec::new(),
+            stage,
+            data: None,
+        }
+    }
+
+    /// Take the next chunk of the body: `false` once the head is not over within the bound.
+    fn take(&mut self, chunk: &[u8]) -> bool {
+        const MAX: usize = PUSH_FORM_HEAD_MAX as usize;
+        if self.stage == HeadStage::Passed {
+            return true;
+        }
+        let room = (MAX + 1).saturating_sub(self.seen.len());
+        // Where the chunk starts in the body: all the body before it is in `seen`, or the head
+        // was refused before it came.
+        let chunk_at = self.seen.len();
+        self.seen.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let seen = &self.seen[..];
+        loop {
+            self.stage = match self.stage {
+                HeadStage::Passed => break,
+                HeadStage::Boundary { from } => {
+                    match memchr::memmem::find(&seen[from..], &self.needle) {
+                        Some(i) => HeadStage::Padding {
+                            at: from + i + self.needle.len(),
+                        },
+                        None => {
+                            let from = from.max((seen.len() + 1).saturating_sub(self.needle.len()));
+                            self.stage = HeadStage::Boundary { from };
+                            break;
+                        }
+                    }
+                }
+                HeadStage::Padding { at } => {
+                    let Some(i) = seen[at..].iter().position(|b| *b != b' ' && *b != b'\t') else {
+                        self.stage = HeadStage::Padding { at: seen.len() };
+                        break;
+                    };
+                    let at = at + i;
+                    match seen.get(at..at + 2) {
+                        None => {
+                            self.stage = HeadStage::Padding { at };
+                            break;
+                        }
+                        Some(b"\r\n") => HeadStage::Headers {
+                            start: at + 2,
+                            from: at + 2,
+                        },
+                        // The closing boundary, or a boundary line the parser refuses.
+                        Some(_) => HeadStage::Passed,
+                    }
+                }
+                HeadStage::Headers { start, from } => {
+                    match memchr::memmem::find(&seen[from..], b"\r\n\r\n") {
+                        Some(i) if from + i + 4 <= MAX => {
+                            self.data = Some(from + i + 4 - chunk_at);
+                            HeadStage::Passed
+                        }
+                        Some(_) => return false,
+                        None => {
+                            let from = from.max(start).max(seen.len().saturating_sub(3));
+                            self.stage = HeadStage::Headers { start, from };
+                            break;
+                        }
+                    }
+                }
+            };
+        }
+        if self.stage == HeadStage::Passed {
+            self.seen = Vec::new();
+            return true;
+        }
+        self.seen.len() <= MAX
+    }
+}
+
+/// Why a push's form is refused for what follows its closing boundary.
+fn form_goes_on() -> std::io::Error {
+    std::io::Error::other("the form sends more than line breaks after its closing boundary")
+}
+
+/// Where [`FormEnd`] is in the body after the headers of the first part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EndStage {
+    /// The headers of the first part have not ended.
+    Waiting,
+    /// In the package, looking for `\r\n--<boundary>`; `carry` is the end of what came before,
+    /// too short to hold it.
+    Package { carry: Vec<u8> },
+    /// Past `\r\n--<boundary>`, with this many of the `--` that closes the form.
+    Closing { dashes: u8 },
+    /// Past the closing boundary, `taken` bytes after it; `cr` when the last was a carriage
+    /// return.
+    Epilogue { cr: bool, taken: u64 },
+    /// Another part, or a boundary line the parser refuses: the parser judges the rest.
+    Other,
+    /// A byte after the closing boundary that is not part of a line break, a space or a tab,
+    /// or more than [`PUSH_FORM_HEAD_MAX`] bytes after it.
+    Refused(EndRefused),
+}
+
+/// Why what follows the closing boundary of a push's form is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndRefused {
+    /// A byte that is not part of a line break, a space or a tab.
+    GoesOn,
+    /// More than [`PUSH_FORM_HEAD_MAX`] bytes.
+    Over,
+}
+
+/// The end of a push's form, judged by the bytes of the body as they come, whatever chunks they
+/// come in: the package ends where the parser ends it, at the first `\r\n--<boundary>` after the
+/// headers of its part; when `--` follows, the form is closed, and only line breaks (`\r\n`),
+/// spaces and tabs may come after it until the body ends, at most [`PUSH_FORM_HEAD_MAX`] bytes
+/// of them. At most the length of the delimiter is kept, and each byte is looked at a bounded
+/// number of times.
+#[derive(Debug)]
+struct FormEnd {
+    delimiter: Vec<u8>,
+    stage: EndStage,
+}
+
+impl FormEnd {
+    /// The end of a form whose boundary is `boundary`.
+    fn new(boundary: &str) -> Self {
+        Self {
+            delimiter: format!("\r\n--{boundary}").into_bytes(),
+            stage: EndStage::Waiting,
+        }
+    }
+
+    /// The headers of the first part are over: what comes next is its data.
+    fn start(&mut self) {
+        self.stage = EndStage::Package { carry: Vec::new() };
+    }
+
+    /// Whether the form was closed and only line breaks, spaces and tabs came after it.
+    fn ended(&self) -> bool {
+        matches!(self.stage, EndStage::Epilogue { cr: false, .. })
+    }
+
+    /// Take the next bytes of the body: refused once what follows the closing boundary is more
+    /// than line breaks, spaces and tabs, or more than the bound.
+    fn take(&mut self, bytes: &[u8]) -> Result<(), EndRefused> {
+        let mut rest = bytes;
+        loop {
+            self.stage = match std::mem::replace(&mut self.stage, EndStage::Waiting) {
+                stage @ (EndStage::Waiting | EndStage::Other) => {
+                    self.stage = stage;
+                    return Ok(());
+                }
+                EndStage::Refused(why) => {
+                    self.stage = EndStage::Refused(why);
+                    return Err(why);
+                }
+                EndStage::Package { mut carry } => {
+                    let d = &self.delimiter;
+                    // A delimiter that starts in what came before ends within its length of here.
+                    let mut joined = carry.clone();
+                    joined.extend_from_slice(&rest[..rest.len().min(d.len() - 1)]);
+                    let past = match memchr::memmem::find(&joined, d) {
+                        Some(i) => Some(i + d.len() - carry.len()),
+                        None => memchr::memmem::find(rest, d).map(|i| i + d.len()),
+                    };
+                    match past {
+                        Some(past) => {
+                            rest = &rest[past..];
+                            EndStage::Closing { dashes: 0 }
+                        }
+                        None => {
+                            carry.extend_from_slice(rest);
+                            let keep = carry.len().saturating_sub(d.len() - 1);
+                            carry.drain(..keep);
+                            self.stage = EndStage::Package { carry };
+                            return Ok(());
+                        }
+                    }
+                }
+                EndStage::Closing { dashes } => match rest.split_first() {
+                    None => {
+                        self.stage = EndStage::Closing { dashes };
+                        return Ok(());
+                    }
+                    Some((b'-', more)) => {
+                        rest = more;
+                        match dashes + 1 {
+                            2 => EndStage::Epilogue {
+                                cr: false,
+                                taken: 0,
+                            },
+                            dashes => EndStage::Closing { dashes },
+                        }
+                    }
+                    Some(_) => EndStage::Other,
+                },
+                EndStage::Epilogue { mut cr, taken } => {
+                    let taken = taken.saturating_add(rest.len() as u64);
+                    if taken > PUSH_FORM_HEAD_MAX {
+                        EndStage::Refused(EndRefused::Over)
+                    } else {
+                        for b in rest {
+                            cr = match (cr, b) {
+                                (true, b'\n') => false,
+                                (false, b'\r') => true,
+                                (false, b' ' | b'\t') => false,
+                                _ => {
+                                    self.stage = EndStage::Refused(EndRefused::GoesOn);
+                                    return Err(EndRefused::GoesOn);
+                                }
+                            };
+                        }
+                        self.stage = EndStage::Epilogue { cr, taken };
+                        return Ok(());
+                    }
+                }
+            };
+        }
+    }
+}
+
+/// What follows the package in a push's form, as the multipart parser takes it: counted from
+/// [`Self::look`] on. The parser keeps all it is given until it finds the next part or the end
+/// of the form, so it is given no more once [`PUSH_FORM_HEAD_MAX`] bytes are taken after the
+/// package: it holds at most that and the one chunk it takes as it ends the package's part, not a
+/// request body's limit. It is given one chunk at a time ([`push_form`]), so what follows the
+/// package is counted, not taken in while the package is read. The head of the form before the package is [`FirstHead`]'s,
+/// and what follows its closing boundary [`FormEnd`]'s.
+#[derive(Default)]
+struct FormHead {
+    looking: std::sync::atomic::AtomicBool,
+    taken: std::sync::atomic::AtomicU64,
+    refused: std::sync::atomic::AtomicBool,
+    /// A byte after the closing boundary was not part of a line break, a space or a tab.
+    went_on: std::sync::atomic::AtomicBool,
+    /// The form was closed, and only line breaks, spaces and tabs came after it so far.
+    ended: std::sync::atomic::AtomicBool,
+}
+
+impl FormHead {
+    /// Count the body from here on.
+    fn look(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.taken.store(0, SeqCst);
+        self.looking.store(true, SeqCst);
+    }
+
+    /// Whether the parser was given no more of the body for the form being over the bound.
+    fn over(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the parser was given no more of the body for what came after the closing boundary.
+    fn went_on(&self) -> bool {
+        self.went_on.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the form was closed and only line breaks, spaces and tabs came after it.
+    fn ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `chunk`, unless it takes the head of the form or what follows the package over the bound,
+    /// or sends more than line breaks, spaces and tabs after the closing boundary.
+    fn pass(
+        &self,
+        first: &mut FirstHead,
+        end: &mut FormEnd,
+        chunk: axum::body::Bytes,
+    ) -> std::io::Result<axum::body::Bytes> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let len = chunk.len() as u64;
+        let over = !first.take(&chunk)
+            || (self.looking.load(SeqCst)
+                && self.taken.fetch_add(len, SeqCst).saturating_add(len) > PUSH_FORM_HEAD_MAX);
+        if over {
+            self.refused.store(true, SeqCst);
+            return Err(form_head_too_large());
+        }
+        let data = first.data.take();
+        if data.is_some() {
+            end.start();
+        }
+        match end.take(&chunk[data.unwrap_or(0)..]) {
+            Ok(()) => {}
+            Err(EndRefused::Over) => {
+                self.refused.store(true, SeqCst);
+                return Err(form_head_too_large());
+            }
+            Err(EndRefused::GoesOn) => {
+                self.went_on.store(true, SeqCst);
+                return Err(form_goes_on());
+            }
+        }
+        self.ended.store(end.ended(), SeqCst);
+        Ok(chunk)
+    }
+}
+
+/// Why a push's request is not a multipart form at all.
+const NO_FORM_BOUNDARY: &str = "Invalid `boundary` for `multipart/form-data` request";
+
+/// The body of a push's form and its boundary: the request body, within the server's body
+/// limit, passed through `head` one chunk at a time. `None` when the request names no boundary.
+fn push_form(
+    request: axum::extract::Request,
+    head: &Arc<FormHead>,
+) -> Option<(
+    impl futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + Unpin,
+    String,
+)> {
+    use axum::RequestExt;
+    use futures::StreamExt;
+    // The boundary as the parser takes it; with none, there is no form to parse.
+    let boundary = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| multer::parse_boundary(v).ok())?;
+    let mut first = FirstHead::new(Some(&boundary));
+    let mut end = FormEnd::new(&boundary);
+    let watch = Arc::clone(head);
+    // The limit the multipart extractor puts on a body: the server's, unless a route lifts it.
+    let body = request
+        .with_limited_body()
+        .into_body()
+        .into_data_stream()
+        .map(move |chunk| watch.pass(&mut first, &mut end, chunk.map_err(std::io::Error::other)?));
+    let body = OneChunkPerPoll {
+        inner: body,
+        gave: false,
+    };
+    Some((body, boundary))
+}
+
+/// A stream that gives at most one item per poll: the poll after an item is answered pending, the
+/// task woken at once. The multipart parser takes all a body has ready before it looks at any of
+/// it; given one chunk per poll, it reads a part's data before it is given what follows, and
+/// never a chunk and the end of the body at once.
+struct OneChunkPerPoll<S> {
+    inner: S,
+    gave: bool,
+}
+
+impl<S: futures::Stream + Unpin> futures::Stream for OneChunkPerPoll<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<S::Item>> {
+        if std::mem::take(&mut self.gave) {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        let next = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        self.gave = matches!(next, std::task::Poll::Ready(Some(_)));
+        next
+    }
+}
+
+/// Receive the package of a push's form into a temp file, hashing it as it comes: at most
+/// `nuget.push_limits.max_size` bytes, nothing for at most `nuget.push_limits.idle_timeout`
+/// seconds, and all of the form within `nuget.push_limits.deadline` seconds. The form is the one
+/// the NuGet client sends: one part, `package`, its closing boundary and at most line breaks,
+/// spaces and tabs after it — the body read to its end before the push is taken as received, so
+/// a body cut short, stalled or going on after the package is not a push.
+async fn spool_push(
+    state: &AppState,
+    mut body: impl futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + Unpin,
+    boundary: String,
+    head: &FormHead,
+) -> Result<Spooled, SpoolError> {
+    use futures::StreamExt;
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    let mut form = multer::Multipart::new(&mut body, boundary);
+    let config = &state.config.nuget;
+    let idle = Duration::from_secs(config.push_limits.idle_timeout);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(config.push_limits.deadline);
+    let timeout = || SpoolError::Timeout(config.push_limits.idle_timeout);
+    // The next part of the body, within the idle time and the deadline.
+    async fn within<T>(
+        idle: Duration,
+        deadline: tokio::time::Instant,
+        next: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        // CANCEL-SAFETY: `next` reads the request body; dropped on a timeout, the push is
+        // answered 408 and its body is never read again, so the bytes it would have read are lost
+        // with it, and the temp file is removed by its guard.
+        tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + idle), next)
+            .await
+            .ok()
+    }
+    let malformed = |what: &str, e: &dyn std::fmt::Display| {
+        if head.over() {
+            SpoolError::Malformed(form_head_too_large().to_string())
+        } else if head.went_on() {
+            SpoolError::Malformed(form_goes_on().to_string())
+        } else {
+            SpoolError::Malformed(format!("{what}: {e}"))
+        }
+    };
+
+    let mut field = match within(idle, deadline, form.next_field()).await {
+        None => return Err(timeout()),
+        Some(Ok(Some(field))) => field,
+        Some(Ok(None)) => return Err(SpoolError::Malformed("the form has no package".into())),
+        Some(Err(e)) => return Err(malformed("the form", &e)),
+    };
+    if field.name() != Some("package") {
+        return Err(SpoolError::Malformed(
+            "the form's part is not named `package`".into(),
+        ));
+    }
+    let dir = std::path::PathBuf::from(&state.config.storage.path).join(PUSH_TEMP_SUBDIR);
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(uuid::Uuid::new_v4().to_string());
+    let guard = super::TempFileGuard::new(path.clone());
+    let mut file = tokio::fs::File::create(&path).await?;
+    let mut hasher = sha2::Sha256::new();
+    let mut size: u64 = 0;
+    loop {
+        let chunk = match within(idle, deadline, field.chunk()).await {
+            None => return Err(timeout()),
+            Some(Ok(Some(chunk))) => chunk,
+            Some(Ok(None)) => break,
+            Some(Err(e)) => return Err(malformed("the package", &e)),
+        };
+        size += chunk.len() as u64;
+        if size > config.push_limits.max_size {
+            return Err(SpoolError::TooLarge(config.push_limits.max_size));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+    }
+    // The parser reads on only once the part it gave is gone.
+    drop(field);
+    head.look();
+    match within(idle, deadline, form.next_field()).await {
+        None => return Err(timeout()),
+        Some(Ok(None)) => {}
+        Some(Ok(Some(_))) => {
+            return Err(SpoolError::Malformed(
+                "the form has a part after the package".into(),
+            ))
+        }
+        Some(Err(e)) => return Err(malformed("the form after the package", &e)),
+    }
+    // The parser stops at the closing boundary; the rest of the body is read here, to its end.
+    drop(form);
+    loop {
+        match within(idle, deadline, body.next()).await {
+            None => return Err(timeout()),
+            Some(None) => break,
+            Some(Some(Ok(_))) => {}
+            Some(Some(Err(e))) => return Err(malformed("the form after its closing boundary", &e)),
+        }
+    }
+    if !head.ended() {
+        return Err(SpoolError::Malformed(form_goes_on().to_string()));
+    }
+    file.flush().await?;
+    Ok(Spooled {
+        guard,
+        path,
+        sha256: hex::encode(hasher.finalize()),
+    })
+}
+
+/// `PUT /nuget/api/v2/package/` — `dotnet nuget push` (#1210). The caller's role must write; the
+/// package is received whole and read; its .nuspec names the id and version, the id must be one
+/// NORA hosts already, and the caller's namespace scope must hold it, enforced. The version is
+/// then committed by the one writer of hosted versions, in a task of its own that a client gone
+/// mid-push does not stop: 201 when this push recorded it, 200 when it was recorded before as
+/// the same bytes, 409 when as other bytes, which stay. Every answer is audited.
+async fn push_package(
+    State(state): State<AppState>,
+    role: Option<axum::Extension<crate::auth::AuthenticatedRole>>,
+    user: Option<axum::Extension<crate::auth::AuthenticatedUser>>,
+    authority: Option<axum::Extension<crate::auth::NamespaceAuthority>>,
+    request: axum::extract::Request,
+) -> Response {
+    let actor = crate::auth::audit_actor(&user).to_string();
+    let answer = Answer {
+        state: &state,
+        actor: &actor,
+    };
+    let role = role.map(|axum::Extension(crate::auth::AuthenticatedRole(role))| role);
+    if !role.as_ref().is_some_and(crate::tokens::Role::can_write) {
+        return answer.refused(StatusCode::FORBIDDEN, "", "", "no role that writes");
+    }
+    let head = Arc::new(FormHead::default());
+    let Some((body, boundary)) = push_form(request, &head) else {
+        return answer.refused(StatusCode::BAD_REQUEST, "", "", NO_FORM_BOUNDARY);
+    };
+    let Ok(slot) = Arc::clone(&state.nuget_push_slots).try_acquire_owned() else {
+        let mut resp = answer.refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "",
+            "",
+            "every push slot is taken",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return resp;
+    };
+    let spooled = match spool_push(&state, body, boundary, &head).await {
+        Ok(spooled) => spooled,
+        Err(e) => {
+            let status = match e {
+                SpoolError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+                SpoolError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
+                SpoolError::Malformed(_) => StatusCode::BAD_REQUEST,
+                SpoolError::Io(ref io) => {
+                    tracing::error!(registry = "nuget", error = %io, "nuget: a push cannot be spooled");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            return answer.refused(status, "", "", &e.to_string());
+        }
+    };
+    let sha256 = spooled.sha256.clone();
+    let read = {
+        let path = spooled.path.clone();
+        tokio::task::spawn_blocking(move || pushed_package(std::fs::File::open(path)?)).await
+    };
+    let package = match read {
+        Ok(Ok(package)) => package,
+        Ok(Err(e)) => return answer.refused(StatusCode::BAD_REQUEST, "", &sha256, &e.to_string()),
+        Err(e) => {
+            tracing::error!(registry = "nuget", error = %e, "nuget: reading a pushed package failed");
+            return answer.refused(StatusCode::INTERNAL_SERVER_ERROR, "", &sha256, "");
+        }
+    };
+    let artifact = format!("{}@{}", package.id_lower, package.version);
+    let Some(versions) = hosted_versions(&state, &package.id_lower).await else {
+        return answer.refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &artifact,
+            &sha256,
+            "the hosted records cannot be listed",
+        );
+    };
+    let authority = authority
+        .map(|axum::Extension(a)| a)
+        .unwrap_or(crate::auth::NamespaceAuthority::Unrestricted);
+    let authorized = match authorize_push(role.as_ref(), &authority, versions.hosted(), package) {
+        Ok(authorized) => authorized,
+        Err(refused) => {
+            let why = match refused {
+                PushRefused::NoWriteRole => "no role that writes",
+                PushRefused::NotHosted => {
+                    "NORA does not host this id; a push does not make it hosted"
+                }
+                PushRefused::OutOfScope => "the id is outside the caller's namespace scope",
+            };
+            return answer.refused(StatusCode::FORBIDDEN, &artifact, &sha256, why);
+        }
+    };
+
+    // The commit runs in a task of its own, holding the version's lock and the slot: a client
+    // gone mid-commit does not stop it, and its repeat then finds the version recorded.
+    let (done, outcome) = tokio::sync::oneshot::channel();
+    let task_state = state.clone();
+    let lock = state.publish_lock(&format!("nuget/hosted/{artifact}"));
+    state.cache_writes.spawn("nuget", async move {
+        let _slot = slot;
+        let spooled = spooled;
+        let _locked = lock.lock().await;
+        let result = commit_imported_package(
+            &task_state.storage,
+            &authorized.package,
+            &spooled.path,
+            &spooled.sha256,
+        )
+        .await;
+        drop(spooled.guard);
+        let answer = Answer {
+            state: &task_state,
+            actor: &actor,
+        };
+        let artifact = format!(
+            "{}@{}",
+            authorized.package.id_lower, authorized.package.version
+        );
+        let resp = answer.committed(&artifact, &spooled.sha256, result);
+        let _ = done.send(resp);
+    });
+    match outcome.await {
+        Ok(resp) => resp.into_response(),
+        Err(_) => {
+            tracing::error!(registry = "nuget", package = %artifact, "nuget: a push commit ended without an answer");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the push failed; see the server log",
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The answer to a push, audited.
+struct Answer<'a> {
+    state: &'a AppState,
+    actor: &'a str,
+}
+
+impl Answer<'_> {
+    fn audit(&self, action: &str, status: StatusCode, artifact: &str, sha256: &str, why: &str) {
+        let mut detail = format!("status={}", status.as_u16());
+        if !sha256.is_empty() {
+            detail.push_str(&format!(" sha256={sha256}"));
+        }
+        if !why.is_empty() {
+            detail.push_str(&format!(" reason={why}"));
+        }
+        self.state.audit.log(AuditEntry::new(
+            action, self.actor, artifact, "nuget", &detail,
+        ));
+    }
+
+    /// A push refused with `status` before anything of it is stored.
+    fn refused(&self, status: StatusCode, artifact: &str, sha256: &str, why: &str) -> Response {
+        self.audit("push_refused", status, artifact, sha256, why);
+        let body = if why.is_empty() {
+            status.canonical_reason().unwrap_or_default().to_string()
+        } else {
+            why.to_string()
+        };
+        (status, body).into_response()
+    }
+
+    /// The answer to the commit of `artifact`: the index is rebuilt on any success, the one of a
+    /// version recorded before included, since its first answer may have been lost.
+    fn committed(
+        &self,
+        artifact: &str,
+        sha256: &str,
+        result: Result<Committed, CommitError>,
+    ) -> (StatusCode, String) {
+        let (status, why) = match &result {
+            Ok(Committed::Recorded) => (StatusCode::CREATED, String::new()),
+            Ok(Committed::AlreadyRecorded) => (StatusCode::OK, String::new()),
+            Err(e @ CommitError::OtherBytes { .. }) => (StatusCode::CONFLICT, e.to_string()),
+            Err(e @ (CommitError::StoredDamaged { .. } | CommitError::StoredOtherBytes { .. })) => {
+                tracing::error!(registry = "nuget", package = %artifact, error = %e, "nuget: a pushed version's stored copy is damaged");
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            }
+            Err(e @ CommitError::Storage(_)) => {
+                tracing::error!(registry = "nuget", package = %artifact, error = %e, "nuget: a push was not committed");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the store failed; push again".to_string(),
+                )
+            }
+        };
+        if result.is_ok() {
+            self.state.repo_index.invalidate("nuget");
+            self.audit("push", status, artifact, sha256, "");
+            if status == StatusCode::CREATED {
+                self.state.metrics.record_upload("nuget");
+                self.state.activity.push(ActivityEntry::new(
+                    ActionType::Push,
+                    artifact.to_string(),
+                    RegistryType::Nuget,
+                    "LOCAL",
+                ));
+            }
+        } else {
+            self.audit("push_refused", status, artifact, sha256, &why);
+        }
+        (status, why)
+    }
+}
+
+/// What [`commit_imported_package`] did with a version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Committed {
+    /// The version is recorded now, as these bytes.
+    Recorded,
+    /// The version was recorded before as the very same bytes, which are stored whole and durable.
+    AlreadyRecorded,
+}
+
+/// Why a version was not committed. Nothing a client can see changed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CommitError {
+    #[error("version {version} is recorded as other bytes (sha256 {recorded}); a version's bytes are not replaced")]
+    OtherBytes { version: String, recorded: String },
+    #[error("version {version} is recorded, but the stored package no longer hashes to its record: restore it from a backup")]
+    StoredDamaged { version: String },
+    #[error("version {version}: the package stored under its digest does not hash to it, or the store pins it to another digest, so the version is not recorded; remove the damaged file {key} and import it again")]
+    StoredOtherBytes { version: String, key: String },
+    #[error("the store failed: {0}")]
+    Storage(String),
+}
+
+impl From<crate::storage::StorageError> for CommitError {
+    fn from(e: crate::storage::StorageError) -> Self {
+        CommitError::Storage(e.operator_detail())
+    }
+}
+
+/// Commit the .nupkg staged at `staged`, whose SHA-256 is `sha256`, as version `package` of a hosted
+/// package — the one writer of a hosted version (#1210). The marker first, so the id is hosted
+/// before any file of it is stored; then the .nupkg under its digest, created only where no file
+/// is — a file there, another writer's of the same bytes, is never written over — and read back:
+/// `version.json` is created, only where no record is, once the bytes stored under the digest
+/// hash to it. The first writer of a version decides its bytes: a later commit of
+/// other bytes changes nothing and fails, and one of the same bytes succeeds only once the stored
+/// copy is read back whole as those bytes and made durable — so success never vouches for a
+/// copy that is damaged or that another process has not made durable yet. A version an earlier
+/// release recorded is compared the same way, and nothing is written for it.
+pub(crate) async fn commit_imported_package(
+    storage: &crate::storage::Storage,
+    package: &ImportedPackage,
+    staged: &std::path::Path,
+    sha256: &str,
+) -> Result<Committed, CommitError> {
+    let (id, version) = (package.id_lower.as_str(), package.version.as_str());
+    let sha256 = sha256.to_ascii_lowercase();
+    storage.put_if_absent(&hosted_marker_key(id), b"").await?;
+
+    let prefix = hosted_prefix(id);
+    let names = storage.list(&prefix).await?;
+    let versions =
+        hosted::Versions::from_listing(names.iter().filter_map(|k| k.strip_prefix(&prefix)));
+    if versions.in_digest_keys(version) {
+        return same_as_recorded(storage, id, version, &sha256).await;
+    }
+    if matches!(versions.version(version), hosted::Version::Own) {
+        // Recorded by an earlier release, beside its files or under the flat-container keys.
+        let key = if versions.in_own_keys(version) {
+            format!("{prefix}{version}/{id}.{version}.nupkg")
+        } else {
+            format!("nuget/flatcontainer/{id}/{version}/{id}.{version}.nupkg")
+        };
+        let stored = storage.get(&key).await.map_err(|e| match e {
+            crate::storage::StorageError::IntegrityViolation => CommitError::StoredDamaged {
+                version: version.to_string(),
+            },
+            other => other.into(),
+        })?;
+        let recorded = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&stored));
+        if recorded != sha256 {
+            return Err(CommitError::OtherBytes {
+                version: version.to_string(),
+                recorded,
+            });
+        }
+        storage.sync_key(&key).await?;
+        storage
+            .sync_key(&record_key_of(&versions, id, version))
+            .await?;
+        return Ok(Committed::AlreadyRecorded);
+    }
+
+    let file = hosted_digest_key(id, version, &sha256);
+    storage
+        .put_from_path_if_absent(&file, staged, &sha256)
+        .await?;
+    storage.sync_key(&file).await?;
+    if !stored_as(storage, &file, &sha256).await? {
+        return Err(CommitError::StoredOtherBytes {
+            version: version.to_string(),
+            key: file,
+        });
+    }
+    let record = serde_json::to_vec(&VersionRecord {
+        sha256: sha256.clone(),
+        record: package.record.clone(),
+    })
+    .map_err(|e| CommitError::Storage(format!("writing the record: {e}")))?;
+    match storage
+        .put_if_absent(&hosted_version_key(id, version), &record)
+        .await?
+    {
+        crate::storage::Created::New => Ok(Committed::Recorded),
+        // Another writer recorded the version first: its bytes are the version's.
+        crate::storage::Created::Existing => same_as_recorded(storage, id, version, &sha256).await,
+    }
+}
+
+/// Whether the object at `key` is stored as `sha256`: the pin the store gives back with it, if any,
+/// is that digest — a read checks the bytes against it — and the bytes, read as they are now and
+/// hashed as they stream, hash to it. A damaged object the store refuses to read, or one that is
+/// gone, is not.
+async fn stored_as(
+    storage: &crate::storage::Storage,
+    key: &str,
+    sha256: &str,
+) -> Result<bool, CommitError> {
+    use sha2::Digest as _;
+    use tokio::io::AsyncReadExt as _;
+    let (_, pin, mut reader) = match storage.get_reader(key).await {
+        Ok(reader) => reader,
+        Err(crate::storage::StorageError::IntegrityViolation)
+        | Err(crate::storage::StorageError::NotFound) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if pin.is_some_and(|pin| !pin.eq_ignore_ascii_case(sha256)) {
+        return Ok(false);
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|e| CommitError::Storage(format!("reading {key} back: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()) == sha256)
+}
+
+/// Whether `sha256` is the version recorded under `version.json`, and its .nupkg is stored whole as
+/// those bytes and durable: `AlreadyRecorded`, or why not.
+async fn same_as_recorded(
+    storage: &crate::storage::Storage,
+    id: &str,
+    version: &str,
+    sha256: &str,
+) -> Result<Committed, CommitError> {
+    let record_key = hosted_version_key(id, version);
+    let record: VersionRecord = serde_json::from_slice(&storage.get(&record_key).await?)
+        .map_err(|e| CommitError::Storage(format!("{record_key}: {e}")))?;
+    if record.sha256 != sha256 {
+        return Err(CommitError::OtherBytes {
+            version: version.to_string(),
+            recorded: record.sha256,
+        });
+    }
+    let file = hosted_digest_key(id, version, sha256);
+    let damaged = || CommitError::StoredDamaged {
+        version: version.to_string(),
+    };
+    let stored = match storage.get(&file).await {
+        Ok(bytes) => bytes,
+        Err(crate::storage::StorageError::IntegrityViolation)
+        | Err(crate::storage::StorageError::NotFound) => return Err(damaged()),
+        Err(e) => return Err(e.into()),
+    };
+    if hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&stored)) != sha256 {
+        return Err(damaged());
+    }
+    storage.sync_key(&file).await?;
+    storage.sync_key(&record_key).await?;
+    Ok(Committed::AlreadyRecorded)
+}
+
+/// Whether NORA may write hosted NuGet packages into `storage`, and if not, why (#1210). Only a store
+/// whose conditional create is known to hold may: the record of a version is created only where
+/// none is, and a store that might replace it under a fault would let a later writer change the
+/// bytes of a version clients already have. The store is then probed — writers at once creating
+/// one key, exactly one of them must, and what is read back by the key and by a listing must be
+/// that one — and a failed probe forbids writing too. A probe never allows a store that is not
+/// known: it passes on a healthy store and says nothing of the same store under a fault.
+pub(crate) async fn hosted_writes(
+    storage: &crate::storage::Storage,
+) -> Result<(), HostedWritesRefused> {
+    if let crate::storage::ConditionalCreate::Unknown(why) = storage.conditional_create() {
+        return Err(HostedWritesRefused(why));
+    }
+    const ROUNDS: usize = 3;
+    const WRITERS: usize = 8;
+    for _ in 0..ROUNDS {
+        let key = format!("{PROBE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let bodies: Vec<Vec<u8>> = (0..WRITERS)
+            .map(|n| format!("{key} writer {n}").into_bytes())
+            .collect();
+        let outcomes =
+            futures::future::join_all(bodies.iter().map(|body| storage.put_if_absent(&key, body)))
+                .await;
+        let verdict = probe_verdict(storage, &key, &bodies, &outcomes).await;
+        if let Err(e) = storage.delete(&key).await {
+            // The key lies outside every package's prefix and names nothing; it is left for the
+            // operator to remove.
+            tracing::warn!(key = %key, error = %e.operator_detail(), "nuget: a key of the conditional-create probe could not be deleted and is left in the store");
+        }
+        verdict?;
+    }
+    Ok(())
+}
+
+/// Why [`hosted_writes`] refuses a store: the reason, for the operator's log.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct HostedWritesRefused(pub(crate) String);
+
+/// Where [`hosted_writes`] probes the store: under `nuget/`, outside every package's prefix.
+const PROBE_PREFIX: &str = "nuget/.conditional-create-probe/";
+
+/// Whether one round of the probe of [`hosted_writes`] found what a conditional create must do.
+async fn probe_verdict(
+    storage: &crate::storage::Storage,
+    key: &str,
+    bodies: &[Vec<u8>],
+    outcomes: &[crate::storage::Result<crate::storage::Created>],
+) -> Result<(), HostedWritesRefused> {
+    let mut created = Vec::new();
+    for (n, outcome) in outcomes.iter().enumerate() {
+        match outcome {
+            Ok(crate::storage::Created::New) => created.push(n),
+            Ok(crate::storage::Created::Existing) => {}
+            Err(e) => {
+                return Err(HostedWritesRefused(format!(
+                    "a conditional create failed: {}",
+                    e.operator_detail()
+                )))
+            }
+        }
+    }
+    let [winner] = created[..] else {
+        return Err(HostedWritesRefused(format!(
+            "{} of {} writers at once created one key; a conditional create lets exactly one",
+            created.len(),
+            bodies.len()
+        )));
+    };
+    match storage.get(key).await {
+        Ok(read) if read[..] == bodies[winner][..] => {}
+        Ok(_) => {
+            return Err(HostedWritesRefused(
+                "the key holds other bytes than the one writer that created it".into(),
+            ))
+        }
+        Err(e) => {
+            return Err(HostedWritesRefused(format!(
+                "the created key cannot be read: {}",
+                e.operator_detail()
+            )))
+        }
+    }
+    match storage.list(PROBE_PREFIX).await {
+        Ok(keys) if keys.iter().any(|k| k == key) => Ok(()),
+        Ok(_) => Err(HostedWritesRefused(
+            "a listing does not name the key just created".into(),
+        )),
+        Err(e) => Err(HostedWritesRefused(format!(
+            "the probe cannot be listed: {}",
+            e.operator_detail()
+        ))),
+    }
 }
 
 /// The largest .nuspec read from a package. NuGet itself refuses a manifest a fraction this size.
@@ -4140,7 +5418,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_http() {
-        let result = generate_service_index("http://nora:4000");
+        let result = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(json["version"], "3.0.0");
         let resources = json["resources"].as_array().unwrap();
@@ -4154,7 +5432,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_https() {
-        let result = generate_service_index("https://artifact.company.local");
+        let result = generate_service_index("https://artifact.company.local", false);
         assert!(result.contains("https://artifact.company.local/nuget/v3/flatcontainer/"));
         assert!(result.contains("https://artifact.company.local/nuget/v3/registration/"));
         assert!(!result.contains("http://artifact.company.local"));
@@ -4162,7 +5440,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_no_upstream_urls() {
-        let result = generate_service_index("http://nora:4000");
+        let result = generate_service_index("http://nora:4000", false);
         assert!(!result.contains("api.nuget.org"));
         assert!(!result.contains("azuresearch-usnc.nuget.org"));
         assert!(!result.contains("azuresearch-ussc.nuget.org"));
@@ -4172,7 +5450,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_only_implemented_resources() {
-        let result = generate_service_index("http://nora:4000");
+        let result = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         let types: Vec<&str> = json["resources"]
             .as_array()
@@ -4197,7 +5475,7 @@ mod tests {
     /// service!" while `/v3/query` answered (#1215).
     #[test]
     fn every_resource_resolves_by_a_type_the_client_knows() {
-        let result = generate_service_index("http://nora:4000");
+        let result = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         let resources: Vec<(&str, &str)> = json["resources"]
             .as_array()
@@ -4252,7 +5530,7 @@ mod tests {
     /// The whole index, type by type: what a client is told is a reviewed artifact.
     #[test]
     fn test_generated_service_index_resources_snapshot() {
-        let generated = generate_service_index("http://nora:4000");
+        let generated = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
         let resources: Vec<String> = json["resources"]
             .as_array()
@@ -4271,7 +5549,7 @@ mod tests {
 
     #[test]
     fn test_generate_service_index_trailing_slash() {
-        let result = generate_service_index("http://nora:4000/");
+        let result = generate_service_index("http://nora:4000/", false);
         // Should not produce double slashes
         assert!(!result.contains("http://nora:4000//"));
         assert!(result.contains("http://nora:4000/nuget/v3/flatcontainer/"));
@@ -5733,7 +7011,7 @@ mod spec_conformance_tests {
 
     #[test]
     fn test_generated_service_index_no_upstream_leak() {
-        let generated = generate_service_index("https://registry.airgap.local");
+        let generated = generate_service_index("https://registry.airgap.local", false);
         assert_no_upstream_urls(&generated, "generated service-index");
 
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
@@ -5743,7 +7021,7 @@ mod spec_conformance_tests {
 
     #[test]
     fn test_generated_service_index_all_ids_point_to_nora() {
-        let generated = generate_service_index("http://nora:4000");
+        let generated = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
         let resources = json["resources"].as_array().unwrap();
 
@@ -5762,7 +7040,7 @@ mod spec_conformance_tests {
 
     #[test]
     fn test_generated_service_index_snapshot() {
-        let generated = generate_service_index("http://nora:4000");
+        let generated = generate_service_index("http://nora:4000", false);
         let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
 
         let ids: Vec<&str> = json["resources"]
@@ -7800,6 +9078,20 @@ mod review_1233_second_pass {
 
     #[async_trait::async_trait]
     impl StorageBackend for HostedListingFails {
+        fn conditional_create(&self) -> crate::storage::ConditionalCreate {
+            self.inner.conditional_create()
+        }
+        async fn put_if_absent(
+            &self,
+            key: &str,
+            data: &[u8],
+            _sha256: &str,
+        ) -> crate::storage::Result<crate::storage::Created> {
+            self.inner.put_if_absent(key, data).await
+        }
+        async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
+            self.inner.sync_key(key).await
+        }
         async fn put(&self, key: &str, data: &[u8], _sha256: &str) -> crate::storage::Result<()> {
             self.inner.put(key, data).await
         }
@@ -8298,5 +9590,1733 @@ mod review_1233_third_pass {
             upstream.received_requests().await.unwrap_or_default().len(),
             0
         );
+    }
+}
+
+/// `dotnet nuget push` (#1210): `PUT /nuget/api/v2/package/` with the package as the one
+/// `package` field of a multipart form, as the NuGet client sends it. A version is pushed only
+/// into an id NORA already hosts, by a caller whose role writes and whose namespace scope holds
+/// the id; the first bytes of a version are its bytes for good.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod push {
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_auth_and_config, send_with_headers, TestContext,
+    };
+    use crate::tokens::Role;
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    pub(super) const PUSH: &str = "/nuget/api/v2/package/";
+    const BOUNDARY: &str = "nuget-push-boundary";
+    const FILE: &str = "/nuget/v3/flatcontainer/acme.tools/1.0.0/acme.tools.1.0.0.nupkg";
+
+    /// A zip archive of `entries`, stored (not deflated).
+    pub(super) fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            let offset = out.len() as u32;
+            let mut common = Vec::new();
+            common.extend_from_slice(&20u16.to_le_bytes());
+            common.extend_from_slice(&0u16.to_le_bytes());
+            common.extend_from_slice(&0u16.to_le_bytes());
+            common.extend_from_slice(&[0; 4]);
+            common.extend_from_slice(&crc.sum().to_le_bytes());
+            common.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            common.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            common.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            common.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&common);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&common);
+            central.extend_from_slice(&[0; 10]);
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let (cd_offset, cd_size) = (out.len() as u32, central.len() as u32);
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// A .nupkg whose .nuspec names `id` at `version`, with `content` as its one library file.
+    pub(super) fn nupkg(id: &str, version: &str, content: &[u8]) -> Vec<u8> {
+        let nuspec = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+  <metadata>
+    <id>{id}</id>
+    <version>{version}</version>
+    <authors>Acme</authors>
+    <description>Acme tools</description>
+  </metadata>
+</package>"#
+        );
+        zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            (&format!("{id}.nuspec"), nuspec.as_bytes()),
+            ("lib/net8.0/x.txt", content),
+        ])
+    }
+
+    /// The multipart form the NuGet client sends: one `package` field, named `package.nupkg`
+    /// whatever the package is.
+    pub(super) fn form(filename: &str, package: &[u8]) -> Vec<u8> {
+        let mut body = format!(
+            "--{BOUNDARY}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: form-data; name=package; filename={filename}; filename*=utf-8''{filename}\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(package);
+        body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+        body
+    }
+
+    pub(super) fn content_type() -> String {
+        format!("multipart/form-data; boundary=\"{BOUNDARY}\"")
+    }
+
+    /// An upstream that answers everything 404, to count what is asked of it.
+    pub(super) async fn upstream() -> MockServer {
+        let upstream = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
+    /// NuGet with push on, authentication on (user `alice`, password `secret`), `acme.tools`
+    /// and `acme.other` hosted, and `upstream` as every upstream.
+    pub(super) fn configure(cfg: &mut crate::config::Config, upstream: &str) {
+        cfg.nuget.enabled = true;
+        cfg.nuget.push = true;
+        cfg.nuget.proxy = Some(upstream.to_string());
+        cfg.nuget.search_service = format!("{upstream}/query");
+        cfg.nuget.autocomplete = format!("{upstream}/autocomplete");
+        cfg.nuget.hosted_ids = vec!["acme.tools".to_string(), "acme.other".to_string()];
+    }
+
+    fn context(upstream: &MockServer) -> TestContext {
+        let uri = upstream.uri();
+        create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri)
+        })
+    }
+
+    pub(super) fn token(ctx: &TestContext, role: Role) -> String {
+        ctx.state
+            .tokens
+            .as_ref()
+            .unwrap()
+            .create_token("ci", 30, None, role)
+            .unwrap()
+    }
+
+    /// `PUT` of `package` as `filename` with `headers`.
+    pub(super) async fn push_as(
+        app: &axum::Router,
+        headers: Vec<(&str, &str)>,
+        filename: &str,
+        package: &[u8],
+    ) -> axum::http::Response<axum::body::Body> {
+        let ct = content_type();
+        let mut all = vec![("content-type", ct.as_str())];
+        all.extend(headers);
+        send_with_headers(app, Method::PUT, PUSH, all, form(filename, package)).await
+    }
+
+    /// `PUT` of `package` with `key` as `X-NuGet-ApiKey`.
+    pub(super) async fn push(app: &axum::Router, key: &str, package: &[u8]) -> StatusCode {
+        push_as(app, vec![("x-nuget-apikey", key)], "package.nupkg", package)
+            .await
+            .status()
+    }
+
+    async fn nuget_keys(ctx: &TestContext) -> Vec<String> {
+        let mut keys = ctx.state.storage.list("nuget/").await.unwrap();
+        keys.sort();
+        keys
+    }
+
+    async fn get(ctx: &TestContext, path: &str) -> (StatusCode, Vec<u8>) {
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            path,
+            vec![("authorization", "Basic YWxpY2U6c2VjcmV0")],
+            "",
+        )
+        .await;
+        (resp.status(), body_bytes(resp).await.to_vec())
+    }
+
+    /// Readiness 1: a write token pushes a version of a hosted id, 201; the version is then
+    /// served as the bytes pushed, listed in the version list, and the service index names the
+    /// publish resource. No upstream is asked anything.
+    #[tokio::test]
+    async fn a_pushed_version_is_served_as_the_bytes_pushed() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
+
+        let (status, body) = get(&ctx, FILE).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, package);
+        let (status, body) = get(&ctx, "/nuget/v3/flatcontainer/acme.tools/index.json").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("\"1.0.0\""));
+        let (_, index) = get(&ctx, "/nuget/v3/index.json").await;
+        let index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+        let publish: Vec<&serde_json::Value> = index["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["@type"] == "PackagePublish/2.0.0")
+            .collect();
+        assert_eq!(publish.len(), 1, "{index}");
+        assert!(publish[0]["@id"]
+            .as_str()
+            .unwrap()
+            .ends_with("/nuget/api/v2/package"));
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Readiness 2: the same bytes again are answered 200 and change nothing; other bytes of the
+    /// same version are answered 409 and the version keeps its first bytes.
+    #[tokio::test]
+    async fn a_version_keeps_the_bytes_first_pushed() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let first = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        assert_eq!(push(&ctx.app, &key, &first).await, StatusCode::CREATED);
+        let stored = nuget_keys(&ctx).await;
+        assert_eq!(push(&ctx.app, &key, &first).await, StatusCode::OK);
+        assert_eq!(nuget_keys(&ctx).await, stored);
+
+        let other = nupkg("Acme.Tools", "1.0.0", b"two");
+        assert_eq!(push(&ctx.app, &key, &other).await, StatusCode::CONFLICT);
+        assert_eq!(nuget_keys(&ctx).await, stored);
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, first));
+    }
+
+    /// Readiness 3: a push does not make an id hosted. A version of an id NORA does not host is
+    /// refused 403; nothing is stored and no upstream is asked.
+    #[tokio::test]
+    async fn a_push_of_an_id_not_hosted_is_refused_and_stores_nothing() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let before = nuget_keys(&ctx).await;
+
+        let package = nupkg("Newtonsoft.Json", "99.0.0", b"mine now");
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::FORBIDDEN);
+
+        assert_eq!(nuget_keys(&ctx).await, before);
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Readiness 4: the id and version are the .nuspec's, never the file name's. A form named
+    /// as another package is stored as what its .nuspec says; a package whose .nuspec names an
+    /// id NORA does not host is refused whatever the form calls it.
+    #[tokio::test]
+    async fn the_nuspec_names_what_is_pushed() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let header = vec![("x-nuget-apikey", key.as_str())];
+
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let resp = push_as(&ctx.app, header.clone(), "public.lib.9.9.9.nupkg", &package).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+
+        let foreign = nupkg("Public.Lib", "9.9.9", b"x");
+        let resp = push_as(&ctx.app, header, "acme.tools.2.0.0.nupkg", &foreign).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let keys = nuget_keys(&ctx).await;
+        assert!(
+            keys.iter()
+                .all(|k| !k.contains("public.lib") && !k.contains("2.0.0")),
+            "{keys:?}"
+        );
+    }
+
+    /// Readiness 5: credentials as the NuGet client sends them. `X-NuGet-ApiKey` carries a token;
+    /// a read token is refused 403 and an unknown one 401. Without credentials the answer is 401
+    /// with a Basic challenge, and Basic credentials then push. `DELETE` and `POST` of the
+    /// publish resource are 405: a version is never removed or replaced through it.
+    #[tokio::test]
+    async fn a_push_takes_the_credentials_nuget_sends() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        let read = token(&ctx, Role::Read);
+        assert_eq!(push(&ctx.app, &read, &package).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            push(&ctx.app, "nra_00000000000000000000000000000000", &package).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let resp = push_as(&ctx.app, vec![], "package.nupkg", &package).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let challenge = resp.headers()["www-authenticate"].to_str().unwrap();
+        assert!(challenge.starts_with("Basic"), "{challenge}");
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+
+        let basic = vec![("authorization", "Basic YWxpY2U6c2VjcmV0")];
+        let resp = push_as(&ctx.app, basic.clone(), "package.nupkg", &package).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        for (method, path) in [
+            (Method::DELETE, "/nuget/api/v2/package/acme.tools/1.0.0"),
+            (Method::DELETE, "/nuget/api/v2/package/Acme.Tools/1.0.0/"),
+            (Method::DELETE, PUSH),
+            (Method::DELETE, "/nuget/api/v2/package"),
+            (Method::POST, PUSH),
+            (Method::POST, "/nuget/api/v2/package"),
+            (Method::POST, "/nuget/api/v2/package/acme.tools/1.0.0"),
+            (Method::PUT, "/nuget/api/v2/package/acme.tools/1.0.0"),
+        ] {
+            let resp = send_with_headers(&ctx.app, method.clone(), path, basic.clone(), "").await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+    }
+
+    /// Readiness 6: a request that reaches the push without a role that writes — as with
+    /// authentication off, which NORA does not start with push on — is refused 403 and stores
+    /// nothing.
+    #[tokio::test]
+    async fn a_push_without_a_role_is_refused() {
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx =
+            crate::test_helpers::create_test_context_with_config(move |cfg| configure(cfg, &uri));
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let resp = push_as(&ctx.app, vec![], "package.nupkg", &package).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+    }
+
+    /// Readiness 9 (server): push is on only over a store whose conditional create is known to
+    /// hold and passes the probe. Over any other store NORA serves as without push: the index
+    /// names no publish resource and the publish path is not there.
+    #[tokio::test]
+    async fn push_is_off_over_a_store_whose_conditional_create_is_not_known() {
+        let upstream = upstream().await;
+        for (verdict, on) in [
+            (
+                crate::storage::ConditionalCreate::Unknown("not on the list".to_string()),
+                false,
+            ),
+            (crate::storage::ConditionalCreate::Known, true),
+        ] {
+            let (storage, _, _) =
+                crate::test_helpers::list_counting_storage_with("s3", verdict.clone());
+            let uri = upstream.uri();
+            let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+                &[("alice", "secret")],
+                storage,
+                move |cfg| configure(cfg, &uri),
+            );
+            let basic = vec![("authorization", "Basic YWxpY2U6c2VjcmV0")];
+            let package = nupkg("Acme.Tools", "1.0.0", b"one");
+            let status = push_as(&ctx.app, basic, "package.nupkg", &package)
+                .await
+                .status();
+            let (_, index) = get(&ctx, "/nuget/v3/index.json").await;
+            let named = String::from_utf8_lossy(&index).contains("PackagePublish");
+            if on {
+                assert_eq!(status, StatusCode::CREATED, "{verdict:?}");
+                assert!(named, "{verdict:?}");
+            } else {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{verdict:?}");
+                assert!(!named, "{verdict:?}");
+                assert_eq!(
+                    ctx.state.storage.list("nuget/").await.unwrap(),
+                    Vec::<String>::new()
+                );
+            }
+        }
+    }
+
+    /// Readiness 12: a push whose client is gone before the answer is still recorded whole, and
+    /// the repeat the client makes is answered 200; search then finds the version.
+    #[tokio::test]
+    async fn a_push_whose_answer_is_lost_is_recorded_and_its_repeat_is_200() {
+        let upstream = upstream().await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let uri = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+            &[("alice", "secret")],
+            storage,
+            move |cfg| configure(cfg, &uri),
+        );
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        let hold = outage.hold_write_of("/version.json", b"sha256");
+        let (app, owned_key, owned_package) = (ctx.app.clone(), key.clone(), package.clone());
+        let first = tokio::spawn(async move { push(&app, &owned_key, &owned_package).await });
+        // CANCEL-SAFETY: `reached` only waits on a notification; dropping it on the deadline
+        // fails the test and leaves nothing behind.
+        tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+            .await
+            .expect("the push never reached its record");
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        hold.release();
+        ctx.state.cache_writes.settled().await;
+
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::OK);
+        let (status, body) = get(&ctx, "/nuget/v3/query?q=acme.tools").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("1.0.0"), "{body:?}");
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Readiness 12: a version another writer recorded — `nora import` in a process of its own —
+    /// is unknown to the server's search until the server rebuilds its index; a push of the same
+    /// bytes is answered 200 and makes search find it.
+    #[tokio::test]
+    async fn a_repeat_of_a_version_another_writer_recorded_makes_search_find_it() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let search = || get(&ctx, "/nuget/v3/query?q=acme.tools");
+        let (_, before) = search().await;
+        assert!(!String::from_utf8_lossy(&before).contains("1.0.0"));
+
+        let staged = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(staged.path(), &package).unwrap();
+        let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&package));
+        let imported = super::pushed_package(std::io::Cursor::new(package.clone())).unwrap();
+        super::commit_imported_package(&ctx.state.storage, &imported, staged.path(), &sha256)
+            .await
+            .unwrap();
+        let (_, stale) = search().await;
+        assert!(!String::from_utf8_lossy(&stale).contains("1.0.0"));
+
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::OK);
+        let (_, after) = search().await;
+        assert!(
+            String::from_utf8_lossy(&after).contains("1.0.0"),
+            "{after:?}"
+        );
+    }
+
+    /// Readiness 13: with push off the service index is the one NORA served before push existed,
+    /// byte for byte; with push on it names the publish resource besides.
+    #[tokio::test]
+    async fn the_service_index_names_the_publish_resource_only_with_push_on() {
+        let upstream = upstream().await;
+        for push in [false, true] {
+            let uri = upstream.uri();
+            let ctx =
+                create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+                    configure(cfg, &uri);
+                    cfg.nuget.push = push;
+                });
+            let (status, index) = get(&ctx, "/nuget/v3/index.json").await;
+            assert_eq!(status, StatusCode::OK);
+            let index = String::from_utf8(index).unwrap();
+            if push {
+                insta::assert_snapshot!("nuget_service_index_push_on", index);
+            } else {
+                insta::assert_snapshot!("nuget_service_index_push_off", index);
+            }
+        }
+    }
+
+    /// Readiness 13: the flags, one by one. Push off — whatever the role or id — answers a push
+    /// as NORA did before push and stores nothing: `X-NuGet-ApiKey` is not read (401), and with
+    /// Basic credentials the publish path is not there (404). Push on answers as the caller and
+    /// the id decide.
+    #[tokio::test]
+    async fn push_answers_as_its_flags_decide() {
+        let upstream = upstream().await;
+        for push_on in [false, true] {
+            for (role, id, expected_on) in [
+                (Role::Write, "Acme.Tools", StatusCode::CREATED),
+                (Role::Admin, "Acme.Other", StatusCode::CREATED),
+                (Role::Read, "Acme.Tools", StatusCode::FORBIDDEN),
+                (Role::Write, "Not.Hosted", StatusCode::FORBIDDEN),
+            ] {
+                let uri = upstream.uri();
+                let ctx =
+                    create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+                        configure(cfg, &uri);
+                        cfg.nuget.push = push_on;
+                    });
+                let key = token(&ctx, role.clone());
+                let status = push(&ctx.app, &key, &nupkg(id, "1.0.0", b"one")).await;
+                // With push off `X-NuGet-ApiKey` is not read, as before push: no credentials.
+                let expected = if push_on {
+                    expected_on
+                } else {
+                    StatusCode::UNAUTHORIZED
+                };
+                assert_eq!(status, expected, "push={push_on} {role:?} {id}");
+                if !push_on {
+                    let basic = vec![("authorization", "Basic YWxpY2U6c2VjcmV0")];
+                    let package = nupkg(id, "1.0.0", b"one");
+                    let resp = push_as(&ctx.app, basic, "package.nupkg", &package).await;
+                    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{id}");
+                }
+                if expected != StatusCode::CREATED {
+                    assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+                }
+            }
+        }
+    }
+
+    /// Readiness 15: every answer to a push leaves one audit entry naming who pushed, the id and
+    /// version the .nuspec gives, the answer, and the digest of what was sent.
+    #[tokio::test]
+    async fn every_push_answer_is_audited() {
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.audit.mode = crate::audit::AuditMode::File;
+            cfg.nuget.push_limits.max_size = 4096;
+            cfg.nuget.push_limits.idle_timeout = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let first = nupkg("Acme.Tools", "1.0.0", b"one");
+        let other = nupkg("Acme.Tools", "1.0.0", b"two");
+        let foreign = nupkg("Public.Lib", "1.0.0", b"one");
+        let large = nupkg("Acme.Tools", "2.0.0", &[7u8; 8192]);
+        assert_eq!(push(&ctx.app, &key, &first).await, StatusCode::CREATED);
+        assert_eq!(push(&ctx.app, &key, &first).await, StatusCode::OK);
+        assert_eq!(push(&ctx.app, &key, &other).await, StatusCode::CONFLICT);
+        assert_eq!(push(&ctx.app, &key, &foreign).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            push(&ctx.app, &key, &large).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let stalled = stalled_push(&ctx.app, &key).await;
+        assert_eq!(stalled, StatusCode::REQUEST_TIMEOUT);
+        ctx.state.cache_writes.settled().await;
+
+        let path = ctx.state.audit.path().clone();
+        ctx.state.audit.shutdown().await;
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|e: &serde_json::Value| e["registry"] == "nuget")
+            .collect();
+        let sha = |b: &[u8]| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b));
+        for (status, artifact, digest) in [
+            ("201", "acme.tools@1.0.0", Some(sha(&first))),
+            ("200", "acme.tools@1.0.0", Some(sha(&first))),
+            ("409", "acme.tools@1.0.0", Some(sha(&other))),
+            ("403", "public.lib@1.0.0", Some(sha(&foreign))),
+            ("413", "", None),
+            ("408", "", None),
+        ] {
+            let found = entries.iter().filter(|e| {
+                let detail = e["detail"].as_str().unwrap_or_default();
+                detail.contains(&format!("status={status}"))
+                    && e["artifact"] == artifact
+                    && e["actor"] == "ci"
+                    && digest
+                        .as_ref()
+                        .is_none_or(|d| detail.contains(&format!("sha256={d}")))
+            });
+            assert_eq!(found.count(), 1, "{status} {artifact}: {entries:#?}");
+        }
+    }
+
+    /// The server's request body limit (`server.body_limit_mb`) holds for a push as for any other
+    /// request: a form over it is refused and stores nothing, though its package is within
+    /// `nuget.push_limits.max_size`; a form within it pushes.
+    #[tokio::test]
+    async fn a_push_over_the_server_body_limit_is_refused_and_stores_nothing() {
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.server.body_limit_mb = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let large = nupkg("Acme.Tools", "1.0.0", &vec![7u8; 1536 * 1024]);
+        assert!(large.len() as u64 <= ctx.state.config.nuget.push_limits.max_size);
+        assert_eq!(push(&ctx.app, &key, &large).await, StatusCode::BAD_REQUEST);
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            records(&ctx).await.is_empty(),
+            "{:?}",
+            nuget_keys(&ctx).await
+        );
+
+        let small = nupkg("Acme.Tools", "1.0.0", b"small");
+        assert_eq!(push(&ctx.app, &key, &small).await, StatusCode::CREATED);
+    }
+
+    /// A push whose form starts and then sends nothing more.
+    async fn stalled_push(app: &axum::Router, key: &str) -> StatusCode {
+        let head = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\n\r\nPK"
+        );
+        use futures::StreamExt;
+        let stream =
+            futures::stream::once(
+                async move { Ok::<_, std::io::Error>(axum::body::Bytes::from(head)) },
+            )
+            .chain(futures::stream::pending());
+        let ct = content_type();
+        send_with_headers(
+            app,
+            Method::PUT,
+            PUSH,
+            vec![("content-type", ct.as_str()), ("x-nuget-apikey", key)],
+            axum::body::Body::from_stream(stream),
+        )
+        .await
+        .status()
+    }
+
+    /// Readiness 16: pushes that send nothing hold their slots only until the idle timeout, are
+    /// answered 408, and the next push takes a freed slot. While every slot is held, one more is
+    /// answered 503 with `Retry-After`.
+    #[tokio::test]
+    async fn pushes_that_send_nothing_free_their_slots() {
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_limits.slots = 2;
+            cfg.nuget.push_limits.idle_timeout = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let mut stalled = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let (app, key) = (ctx.app.clone(), key.clone());
+            stalled.spawn(async move { stalled_push(&app, &key).await });
+        }
+        // Both slots are held once each stalled push has started its form.
+        let mut waited = 0;
+        while ctx.state.nuget_push_slots.available_permits() > 0 {
+            assert!(waited < 500, "the stalled pushes never took their slots");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let busy = push_as(
+            &ctx.app,
+            vec![("x-nuget-apikey", key.as_str())],
+            "package.nupkg",
+            &package,
+        )
+        .await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(busy.headers().contains_key("retry-after"));
+        while let Some(stalled) = stalled.join_next().await {
+            assert_eq!(stalled.unwrap(), StatusCode::REQUEST_TIMEOUT);
+        }
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
+    }
+
+    /// The authorization of a push, one rule at a time: a role that writes, an id already
+    /// hosted, and the caller's namespace scope holding the id — enforced even where the
+    /// provider only audits its scope.
+    #[test]
+    fn a_push_is_authorized_by_role_hosting_and_scope() {
+        use crate::auth::NamespaceAuthority;
+        use crate::config::ScopeEnforcement;
+        let package = || {
+            super::pushed_package(std::io::Cursor::new(nupkg("Acme.Tools", "1.0.0", b"one")))
+                .unwrap()
+        };
+        let scoped = |scope: &str, mode| {
+            NamespaceAuthority::from_oidc_scopes("ci", [&[scope.to_string()][..]], mode)
+        };
+        let free = NamespaceAuthority::Unrestricted;
+        let refused = |r: Result<super::AuthorizedPush, super::PushRefused>| r.err();
+        use super::PushRefused::*;
+        for (role, authority, hosted, expected) in [
+            (Some(Role::Write), free.clone(), true, None),
+            (Some(Role::Admin), free.clone(), true, None),
+            (Some(Role::Read), free.clone(), true, Some(NoWriteRole)),
+            (None, free.clone(), true, Some(NoWriteRole)),
+            (Some(Role::Write), free.clone(), false, Some(NotHosted)),
+            (
+                Some(Role::Write),
+                scoped("acme.*", ScopeEnforcement::Enforce),
+                true,
+                None,
+            ),
+            (
+                Some(Role::Write),
+                scoped("other.*", ScopeEnforcement::Enforce),
+                true,
+                Some(OutOfScope),
+            ),
+            (
+                Some(Role::Write),
+                scoped("other.*", ScopeEnforcement::Audit),
+                true,
+                Some(OutOfScope),
+            ),
+            (
+                Some(Role::Write),
+                scoped("acme.*", ScopeEnforcement::Audit),
+                true,
+                None,
+            ),
+        ] {
+            let got = refused(super::authorize_push(
+                role.as_ref(),
+                &authority,
+                hosted,
+                package(),
+            ));
+            assert_eq!(got, expected, "{role:?} {authority:?} hosted={hosted}");
+        }
+    }
+
+    /// The SHA-256 of `bytes`, as a record names it.
+    fn sha(bytes: &[u8]) -> String {
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
+    }
+
+    /// `PUT` of `body` as it is, with `key` as `X-NuGet-ApiKey`.
+    async fn push_body(app: &axum::Router, key: &str, body: axum::body::Body) -> StatusCode {
+        let ct = content_type();
+        send_with_headers(
+            app,
+            Method::PUT,
+            PUSH,
+            vec![("content-type", ct.as_str()), ("x-nuget-apikey", key)],
+            body,
+        )
+        .await
+        .status()
+    }
+
+    /// A body of `head`, then — after a pause — `middle`, and then `times` chunks of 64 KiB of
+    /// `filler`, counting the bytes the server has taken of it.
+    fn counted_body(
+        head: Vec<u8>,
+        middle: Vec<u8>,
+        filler: u8,
+        times: usize,
+    ) -> (
+        axum::body::Body,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use futures::StreamExt;
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&taken);
+        let chunk = axum::body::Bytes::from(vec![filler; 64 * 1024]);
+        let middle = futures::stream::once(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            axum::body::Bytes::from(middle)
+        });
+        let stream = futures::stream::once(async move { axum::body::Bytes::from(head) })
+            .chain(middle)
+            .chain(futures::stream::iter(0..times).map(move |_| chunk.clone()))
+            .map(move |bytes| {
+                counter.fetch_add(bytes.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, std::io::Error>(bytes)
+            });
+        (axum::body::Body::from_stream(stream), taken)
+    }
+
+    /// The form around the package, outside it: a preamble with no boundary, or the headers of
+    /// the part that never end, is refused once it is larger than any client sends — before the
+    /// server has taken in more than a little of it, not at the limit of a request body. Nothing
+    /// is stored.
+    #[tokio::test]
+    async fn a_form_head_larger_than_a_client_sends_is_refused_early() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let part = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\n"
+        );
+        // The package's part whole, and the headers of another after it, sent once the package
+        // is being read.
+        let mut after = nupkg("Acme.Tools", "1.0.0", b"one");
+        after.extend_from_slice(format!("\r\n--{BOUNDARY}\r\nX-Padding: ").as_bytes());
+        for (case, head, middle) in [
+            ("preamble", b"x".to_vec(), b"x".to_vec()),
+            (
+                "part headers",
+                part.clone().into_bytes(),
+                b"X-Padding: ".to_vec(),
+            ),
+            (
+                "headers of a part after the package",
+                format!("{part}\r\n").into_bytes(),
+                after,
+            ),
+        ] {
+            // Then 32 MiB that never holds a boundary or the end of the headers.
+            let (body, taken) = counted_body(head, middle, b'a', 512);
+            assert_eq!(
+                push_body(&ctx.app, &key, body).await,
+                StatusCode::BAD_REQUEST,
+                "{case}"
+            );
+            let taken = taken.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(taken <= 1024 * 1024, "{case}: {taken} bytes taken in");
+        }
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+
+        // The bound is on what comes outside the package: a whole form of a package larger than
+        // it, sent in one chunk, pushes.
+        let large = nupkg("Acme.Tools", "1.0.0", &[7u8; 1024 * 1024]);
+        assert_eq!(push(&ctx.app, &key, &large).await, StatusCode::CREATED);
+    }
+
+    /// `PUT` of `chunks`, one chunk of the body each, with `key` as `X-NuGet-ApiKey`: the status
+    /// and the body of the answer.
+    async fn push_chunks(
+        app: &axum::Router,
+        key: &str,
+        chunks: Vec<Vec<u8>>,
+    ) -> (StatusCode, String) {
+        use futures::StreamExt;
+        let stream = futures::stream::iter(chunks)
+            .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)));
+        let ct = content_type();
+        let resp = send_with_headers(
+            app,
+            Method::PUT,
+            PUSH,
+            vec![("content-type", ct.as_str()), ("x-nuget-apikey", key)],
+            axum::body::Body::from_stream(stream),
+        )
+        .await;
+        let status = resp.status();
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        (status, body)
+    }
+
+    /// The files left in the push spool.
+    fn spooled(ctx: &TestContext) -> Vec<std::path::PathBuf> {
+        let spool =
+            std::path::Path::new(&ctx.state.config.storage.path).join(super::PUSH_TEMP_SUBDIR);
+        std::fs::read_dir(&spool)
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The head of a push's form — up to the end of the headers of its first part — is judged by
+    /// its bytes, not by how the body is cut: the first boundary cut in two with the headers and
+    /// a MiB of the package in the next chunk, and a form sent a byte at a time, push as the same
+    /// form in one chunk does, and the package is served as its bytes.
+    #[tokio::test]
+    async fn a_form_head_pushes_however_the_body_is_cut() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+
+        let package = nupkg("Acme.Tools", "1.0.0", &[7u8; 1024 * 1024]);
+        let body = form("package.nupkg", &package);
+        let head_end = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let half = BOUNDARY.len() / 2;
+        let cut = vec![
+            body[..half].to_vec(),
+            body[half..head_end + 1024 * 1024].to_vec(),
+            body[head_end + 1024 * 1024..].to_vec(),
+        ];
+        let (status, why) = push_chunks(&ctx.app, &key, cut).await;
+        assert_eq!(status, StatusCode::CREATED, "{why}");
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+
+        let small = nupkg("Acme.Tools", "2.0.0", b"two");
+        let bytes = form("package.nupkg", &small)
+            .into_iter()
+            .map(|b| vec![b])
+            .collect();
+        let pushed = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            push_chunks(&ctx.app, &key, bytes),
+        )
+        .await
+        .expect("a form a byte at a time pushes within 30 s");
+        assert_eq!(pushed.0, StatusCode::CREATED, "{}", pushed.1);
+        assert_eq!(
+            get(
+                &ctx,
+                "/nuget/v3/flatcontainer/acme.tools/2.0.0/acme.tools.2.0.0.nupkg"
+            )
+            .await,
+            (StatusCode::OK, small)
+        );
+    }
+
+    /// The head of a form, judged by its bytes alone: the same verdict whatever chunks it comes
+    /// in, the bound counted to the end of the first part's headers from the start of the body,
+    /// and the head read as the parser reads it — blank lines before the first boundary, and a
+    /// blank line right after it, do not end the headers.
+    #[test]
+    fn a_form_head_is_the_same_however_it_is_cut() {
+        const MAX: usize = super::PUSH_FORM_HEAD_MAX as usize;
+        // The verdict on `body` sent in chunks of `size`, and whether the head was passed.
+        let judge = |body: &[u8], size: usize| {
+            let mut head = super::FirstHead::new(Some(BOUNDARY));
+            let within = body.chunks(size).all(|chunk| head.take(chunk));
+            (within, head.stage == super::HeadStage::Passed)
+        };
+        let part = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=package\r\n\r\n");
+        let headers_end = |filler: usize| {
+            // A preamble of `filler` bytes of blank lines, then the part's head.
+            let mut body = b"\r\n".repeat(filler / 2);
+            body.extend_from_slice(&b"x".repeat(filler % 2));
+            body.extend_from_slice(part.as_bytes());
+            body
+        };
+        let exact = headers_end(MAX - part.len());
+        assert_eq!(exact.len(), MAX);
+        let past = headers_end(MAX - part.len() + 1);
+        assert_eq!(past.len(), MAX + 1);
+        let over = headers_end(MAX - part.len() + 2);
+        let mut with_package = exact.clone();
+        with_package.extend_from_slice(&[7u8; 200 * 1024]);
+        let mut padded = format!("--{BOUNDARY} \t \r\nX: y\r\n\r\n").into_bytes();
+        padded.extend_from_slice(&[7u8; 100]);
+        // A blank line right after the boundary is the parser's empty first header line only
+        // if another follows: it does not end the headers.
+        let mut blank_then = format!("--{BOUNDARY}\r\n\r\n").into_bytes();
+        blank_then.extend_from_slice(&[b'a'; MAX]);
+        for (case, body, expected) in [
+            ("a client's head", part.clone().into_bytes(), (true, true)),
+            ("a head ending at the bound", exact, (true, true)),
+            ("a head ending a byte past the bound", past, (false, false)),
+            ("a head ending past the bound", over, (false, false)),
+            (
+                "a head and a package past the bound",
+                with_package,
+                (true, true),
+            ),
+            ("padding after the boundary", padded, (true, true)),
+            (
+                "a blank line right after the boundary",
+                blank_then,
+                (false, false),
+            ),
+            (
+                "a boundary the parser refuses",
+                format!("--{BOUNDARY}x\r\n").into_bytes(),
+                (true, true),
+            ),
+            ("no boundary", vec![b'x'; MAX + 1], (false, false)),
+        ] {
+            for size in [1, 2, 3, 7, BOUNDARY.len(), 4096, 64 * 1024, body.len()] {
+                assert_eq!(judge(&body, size), expected, "{case}, chunks of {size}");
+            }
+        }
+        // With no boundary the parser refuses the form; the head is not looked at.
+        assert!(super::FirstHead::new(None).take(&vec![b'x'; 2 * MAX]));
+    }
+
+    /// The end of a form, judged by its bytes alone: the same verdict whatever chunks it comes in.
+    /// The package ends at the first `\r\n--<boundary>`, however much of one comes before it; after
+    /// the closing boundary only line breaks, spaces and tabs come, at most the bound of them;
+    /// another part or a broken boundary line is left to the parser.
+    #[test]
+    fn the_end_of_a_form_is_the_same_however_it_is_cut() {
+        use super::EndRefused::{GoesOn, Over};
+        const MAX: usize = super::PUSH_FORM_HEAD_MAX as usize;
+        let judge = |body: &[u8], size: usize| {
+            let mut end = super::FormEnd::new(BOUNDARY);
+            end.start();
+            let verdict = body
+                .chunks(size)
+                .map(|chunk| end.take(chunk))
+                .find(Result::is_err)
+                .unwrap_or(Ok(()));
+            (verdict, end.ended())
+        };
+        let closed = |package: &str, tail: &[u8]| {
+            let mut body = format!("{package}\r\n--{BOUNDARY}--").into_bytes();
+            body.extend_from_slice(tail);
+            body
+        };
+        let half = &BOUNDARY[..BOUNDARY.len() / 2];
+        let near = format!("PK\r\n--{half}\r\n-\r\r\n-\r\n--x--{BOUNDARY}--");
+        for (case, body, expected) in [
+            (
+                "the closing boundary alone",
+                closed("PK", b""),
+                (Ok(()), true),
+            ),
+            (
+                "the client's line break",
+                closed("PK", b"\r\n"),
+                (Ok(()), true),
+            ),
+            (
+                "line breaks, spaces and tabs",
+                closed("PK", b"\r\n\r\n  \t\r\n"),
+                (Ok(()), true),
+            ),
+            (
+                "the bound of line breaks",
+                closed("PK", &b"\r\n".repeat(MAX / 2)),
+                (Ok(()), true),
+            ),
+            (
+                "a byte past the bound",
+                closed("PK", &b" ".repeat(MAX + 1)),
+                (Err(Over), false),
+            ),
+            ("an empty package", closed("", b"\r\n"), (Ok(()), true)),
+            // Near misses of the delimiter in the package do not end it.
+            (
+                "near misses in the package",
+                closed(&near, b"\r\n"),
+                (Ok(()), true),
+            ),
+            // The first delimiter decides: a closing boundary after another part's is not the end.
+            (
+                "a closing boundary after the first delimiter",
+                format!("PK\r\n--{BOUNDARY}x\r\n--{BOUNDARY}--\r\n").into_bytes(),
+                (Ok(()), false),
+            ),
+            ("a byte after it", closed("PK", b"x"), (Err(GoesOn), false)),
+            (
+                "a byte after its line break",
+                closed("PK", b"\r\nx"),
+                (Err(GoesOn), false),
+            ),
+            (
+                "a line feed alone",
+                closed("PK", b"\n"),
+                (Err(GoesOn), false),
+            ),
+            (
+                "a carriage return then a byte",
+                closed("PK", b"\r "),
+                (Err(GoesOn), false),
+            ),
+            (
+                "a carriage return the body ends on",
+                closed("PK", b"\r\n\r"),
+                (Ok(()), false),
+            ),
+            (
+                "another part",
+                format!("PK\r\n--{BOUNDARY}\r\nX: y\r\n\r\nmore").into_bytes(),
+                (Ok(()), false),
+            ),
+            (
+                "a boundary line the parser refuses",
+                format!("PK\r\n--{BOUNDARY}-x").into_bytes(),
+                (Ok(()), false),
+            ),
+            ("no closing boundary", b"PK".to_vec(), (Ok(()), false)),
+        ] {
+            for size in [
+                1,
+                2,
+                3,
+                7,
+                BOUNDARY.len(),
+                BOUNDARY.len() + 4,
+                4096,
+                body.len(),
+            ] {
+                assert_eq!(judge(&body, size), expected, "{case}, chunks of {size}");
+            }
+        }
+        // Before the headers of the first part end, nothing is judged.
+        assert_eq!(super::FormEnd::new(BOUNDARY).take(b"x"), Ok(()));
+    }
+
+    /// More than the bound outside the package is refused wherever it is: a preamble of empty
+    /// lines before the first boundary, a header line of the package's part, and the headers of
+    /// a part after the package — each in one chunk with the rest of the form, and the preamble
+    /// cut too. Nothing is stored or left in the spool.
+    #[tokio::test]
+    async fn a_form_head_over_the_bound_is_refused_in_any_chunk() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let whole = form("package.nupkg", &package);
+        let padding = "a".repeat(100 * 1024);
+
+        let mut preamble = b"\r\n\r\n".repeat(25 * 1024);
+        preamble.extend_from_slice(&whole);
+
+        let mut header = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\nX-Padding: {padding}\r\n\r\n"
+        )
+        .into_bytes();
+        header.extend_from_slice(&package);
+        header.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+
+        // The package's part up to the next boundary, then the headers of a part after it: the
+        // parser takes the chunk after the package as it ends the package's part, so the headers
+        // come in a chunk after that one, counted, and the chunk that takes them over the bound
+        // is refused itself.
+        let mut after = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\n\r\n"
+        )
+        .into_bytes();
+        after.extend_from_slice(&package);
+        after.extend_from_slice(format!("\r\n--{BOUNDARY}").as_bytes());
+        let tail =
+            format!("\r\nX-Padding: {padding}\r\n\r\nmore\r\n--{BOUNDARY}--\r\n").into_bytes();
+
+        let preamble_cut = preamble.chunks(48 * 1024).map(<[u8]>::to_vec).collect();
+        for (case, chunks) in [
+            ("a preamble of empty lines", vec![preamble]),
+            ("a preamble of empty lines, cut", preamble_cut),
+            ("a header line of the package's part", vec![header]),
+            (
+                "the headers of a part after the package",
+                vec![after, tail[..4].to_vec(), tail[4..].to_vec()],
+            ),
+        ] {
+            let (status, why) = push_chunks(&ctx.app, &key, chunks).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {why}");
+            assert!(why.contains("outside the package"), "{case}: {why}");
+            assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new(), "{case}");
+            assert_eq!(spooled(&ctx), Vec::<std::path::PathBuf>::new(), "{case}");
+        }
+    }
+
+    /// A push is a form of one part, `package`, that ends. A part under another name, a form
+    /// whose closing boundary never comes — the body ending or stalling after the package — and
+    /// a form with a part after the package are refused, 400 or 408, and store nothing. The
+    /// whole form then pushes.
+    #[tokio::test]
+    async fn a_push_is_a_whole_form_of_one_package_part() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_limits.idle_timeout = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let part = |name: &str, tail: &str| {
+            let mut body = format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name={name}; filename=package.nupkg\r\n\r\n"
+            )
+            .into_bytes();
+            body.extend_from_slice(&package);
+            body.extend_from_slice(tail.replace("{B}", BOUNDARY).as_bytes());
+            body
+        };
+        let open = part("package", "\r\n--{B}");
+        let stalled =
+            futures::stream::once(
+                async move { Ok::<_, std::io::Error>(axum::body::Bytes::from(open)) },
+            )
+            .chain(futures::stream::pending());
+        for (case, body, expected) in [
+            (
+                "a part not named package",
+                axum::body::Body::from(part("file", "\r\n--{B}--\r\n")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that ends inside the package",
+                axum::body::Body::from(part("package", "")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that ends before the closing boundary",
+                axum::body::Body::from(part("package", "\r\n--{B}")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a part after the package",
+                axum::body::Body::from(part(
+                    "package",
+                    "\r\n--{B}\r\nContent-Disposition: form-data; name=extra\r\n\r\nmore\r\n--{B}--\r\n",
+                )),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that stalls before the closing boundary",
+                axum::body::Body::from_stream(stalled),
+                StatusCode::REQUEST_TIMEOUT,
+            ),
+        ] {
+            assert_eq!(push_body(&ctx.app, &key, body).await, expected, "{case}");
+            assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new(), "{case}");
+        }
+        // The name as RFC 7578 writes it, quoted, is the same part.
+        let quoted = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"package\"; filename=\"package.nupkg\"\r\n\r\n"
+        );
+        let mut body = quoted.into_bytes();
+        body.extend_from_slice(&package);
+        body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+        assert_eq!(
+            push_body(&ctx.app, &key, axum::body::Body::from(body)).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+    }
+
+    /// The package's part up to its closing boundary, `--` and all, as the NuGet client sends it.
+    fn closed_form(package: &[u8]) -> Vec<u8> {
+        let mut body = form("package.nupkg", package);
+        body.truncate(body.len() - 2);
+        assert!(body.ends_with(format!("--{BOUNDARY}--").as_bytes()));
+        body
+    }
+
+    /// A push is taken as received only once its body has ended, and after the closing boundary
+    /// only line breaks, spaces and tabs come: bytes after it in the chunk that ends the package
+    /// or in a chunk of their own — sent at once or once the parser has had the whole form —
+    /// the closing boundary cut between chunks before them, line breaks past the bound, and a
+    /// body that fails after the closing boundary are refused, 400, and store nothing; the
+    /// version is not served, the spool is empty, and the push of the form alone is then 201.
+    #[tokio::test]
+    async fn a_push_whose_body_goes_on_after_its_closing_boundary_is_refused() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let closed = closed_form(&package);
+        let with = |tail: &[u8]| {
+            let mut body = closed.clone();
+            body.extend_from_slice(tail);
+            body
+        };
+        let cut = closed.len() - 1;
+        let mut padded = with(&b"\r\n".repeat(33 * 1024));
+        padded.extend_from_slice(b"\r\n");
+        for (case, chunks, why) in [
+            (
+                "bytes after it in the chunk that ends the package",
+                vec![with(b"\r\njunk")],
+                "after its closing boundary",
+            ),
+            (
+                "bytes right after it",
+                vec![with(b"x")],
+                "after its closing boundary",
+            ),
+            (
+                "bytes in a chunk of their own",
+                vec![with(b"\r\n"), b"junk".to_vec()],
+                "after its closing boundary",
+            ),
+            (
+                "the closing boundary cut, then bytes",
+                vec![closed[..cut].to_vec(), with(b"junk")[cut..].to_vec()],
+                "after its closing boundary",
+            ),
+            (
+                "a line feed alone",
+                vec![with(b"\n")],
+                "after its closing boundary",
+            ),
+            (
+                "a carriage return the body ends on",
+                vec![with(b"\r\n\r")],
+                "after its closing boundary",
+            ),
+            (
+                "line breaks past the bound",
+                vec![padded],
+                "outside the package",
+            ),
+        ] {
+            let (status, answer) = push_chunks(&ctx.app, &key, chunks).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {answer}");
+            assert!(answer.contains(why), "{case}: {answer}");
+            ctx.state.cache_writes.settled().await;
+            assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new(), "{case}");
+            assert_eq!(spooled(&ctx), Vec::<std::path::PathBuf>::new(), "{case}");
+            assert_eq!(get(&ctx, FILE).await.0, StatusCode::NOT_FOUND, "{case}");
+        }
+
+        // The form whole at once, then — once the parser has had all of it — bytes, or the body
+        // failing: a request cut short is not a push.
+        let reset = || Err(std::io::Error::other("the connection was reset"));
+        for (case, then, why) in [
+            (
+                "bytes sent later",
+                Ok(axum::body::Bytes::from_static(b"junk")),
+                "after its closing boundary",
+            ),
+            (
+                "line breaks past the bound sent later",
+                Ok(axum::body::Bytes::from(b"\r\n".repeat(33 * 1024))),
+                "outside the package",
+            ),
+            // Refused while the package or after it is read, as the body fails.
+            ("the body failing", reset(), ""),
+        ] {
+            for later in [false, true] {
+                let first = futures::stream::once({
+                    let form = with(b"\r\n");
+                    async move { Ok(axum::body::Bytes::from(form)) }
+                });
+                let then = futures::stream::once({
+                    let then = match &then {
+                        Ok(bytes) => Ok(bytes.clone()),
+                        Err(_) => reset(),
+                    };
+                    async move {
+                        if later {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        then
+                    }
+                });
+                let body = axum::body::Body::from_stream(first.chain(then));
+                let resp = send_with_headers(
+                    &ctx.app,
+                    Method::PUT,
+                    PUSH,
+                    vec![
+                        ("content-type", content_type().as_str()),
+                        ("x-nuget-apikey", &key),
+                    ],
+                    body,
+                )
+                .await;
+                let status = resp.status();
+                let answer = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{case}, later {later}: {answer}"
+                );
+                assert!(answer.contains(why), "{case}, later {later}: {answer}");
+                ctx.state.cache_writes.settled().await;
+                assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new(), "{case}");
+                assert_eq!(spooled(&ctx), Vec::<std::path::PathBuf>::new(), "{case}");
+            }
+        }
+
+        let (status, answer) = push_chunks(&ctx.app, &key, vec![with(b"\r\n")]).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+    }
+
+    /// After the closing boundary a form may end at once, with the line break the NuGet client
+    /// sends, or with more line breaks, spaces and tabs, in one chunk or many, and before the
+    /// first boundary may come a preamble of line breaks: each pushes, and the package is served
+    /// as its bytes.
+    #[tokio::test]
+    async fn a_closing_boundary_followed_by_line_breaks_pushes() {
+        let upstream = upstream().await;
+        let ctx = context(&upstream);
+        let key = token(&ctx, Role::Write);
+        let padding = b"\r\n\r\n  \t\r\n".to_vec();
+        for (n, (case, tail, bytewise)) in [
+            ("nothing", Vec::new(), false),
+            ("the client's line break", b"\r\n".to_vec(), false),
+            ("line breaks, spaces and tabs", padding.clone(), false),
+            ("the same a byte at a time", padding.clone(), true),
+            (
+                "the bound of line breaks",
+                b"\r\n".repeat(32 * 1024 - 1),
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let version = format!("1.0.{n}");
+            let package = nupkg("Acme.Tools", &version, case.as_bytes());
+            let closed = closed_form(&package);
+            let chunks = if bytewise {
+                let mut chunks = vec![closed];
+                chunks.extend(tail.iter().map(|b| vec![*b]));
+                chunks
+            } else {
+                let mut body = closed;
+                body.extend_from_slice(&tail);
+                vec![body]
+            };
+            let (status, answer) = push_chunks(&ctx.app, &key, chunks).await;
+            assert_eq!(status, StatusCode::CREATED, "{case}: {answer}");
+            let file =
+                format!("/nuget/v3/flatcontainer/acme.tools/{version}/acme.tools.{version}.nupkg");
+            assert_eq!(get(&ctx, &file).await, (StatusCode::OK, package), "{case}");
+        }
+        // A preamble of line breaks before the first boundary is not the end of the package.
+        let package = nupkg("Acme.Tools", "2.0.0", b"preamble");
+        let mut body = b"\r\n\r\n".to_vec();
+        body.extend_from_slice(&form("package.nupkg", &package));
+        let (status, answer) = push_chunks(&ctx.app, &key, vec![body]).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(
+            get(
+                &ctx,
+                "/nuget/v3/flatcontainer/acme.tools/2.0.0/acme.tools.2.0.0.nupkg"
+            )
+            .await,
+            (StatusCode::OK, package)
+        );
+    }
+
+    /// A body that stalls after its closing boundary is answered 408 once the idle timeout has
+    /// passed: nothing is stored, the spool is empty and the slot is free.
+    #[tokio::test]
+    async fn a_body_that_stalls_after_its_closing_boundary_is_408() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_limits.slots = 1;
+            cfg.nuget.push_limits.idle_timeout = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let mut body = closed_form(&package);
+        body.extend_from_slice(b"\r\n");
+        let stalled =
+            futures::stream::once(
+                async move { Ok::<_, std::io::Error>(axum::body::Bytes::from(body)) },
+            )
+            .chain(futures::stream::pending());
+        let started = std::time::Instant::now();
+        let status = push_body(&ctx.app, &key, axum::body::Body::from_stream(stalled)).await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+        assert_eq!(spooled(&ctx), Vec::<std::path::PathBuf>::new());
+        assert_eq!(ctx.state.nuget_push_slots.available_permits(), 1);
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
+    }
+
+    /// Readiness 10: the store failing to write the record of a version answers 503, and the
+    /// version is not served; once the store is back, the push again is 201 and the version is
+    /// served as its bytes.
+    #[tokio::test]
+    async fn a_record_the_store_cannot_write_is_503_and_the_push_again_201() {
+        let upstream = upstream().await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let uri = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+            &[("alice", "secret")],
+            storage,
+            move |cfg| configure(cfg, &uri),
+        );
+        let key = token(&ctx, Role::Write);
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+
+        outage.fail_writes_of("/version.json");
+        assert_eq!(
+            push(&ctx.app, &key, &package).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(get(&ctx, FILE).await.0, StatusCode::NOT_FOUND);
+        let (_, listed) = get(&ctx, "/nuget/v3/flatcontainer/acme.tools/index.json").await;
+        assert!(!String::from_utf8_lossy(&listed).contains("1.0.0"));
+
+        outage.end();
+        assert_eq!(push(&ctx.app, &key, &package).await, StatusCode::CREATED);
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, package));
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The records of versions stored, one per version.
+    async fn records(ctx: &TestContext) -> Vec<String> {
+        let mut keys = nuget_keys(ctx).await;
+        keys.retain(|k| k.ends_with("/version.json"));
+        keys
+    }
+
+    /// Readiness 11: two pushes of one version as other bytes at once — the first held at its
+    /// record while the second has passed its checks. One is recorded (201), the other refused
+    /// 409, and the version is served as the bytes of the one recorded.
+    #[tokio::test]
+    async fn concurrent_pushes_of_one_version_record_one_of_them() {
+        let upstream = upstream().await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let uri = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+            &[("alice", "secret")],
+            storage,
+            move |cfg| configure(cfg, &uri),
+        );
+        let key = token(&ctx, Role::Write);
+        let first = nupkg("Acme.Tools", "1.0.0", b"one");
+        let second = nupkg("Acme.Tools", "1.0.0", b"two");
+        let hold = outage.hold_write_of("/version.json", sha(&first).as_bytes());
+        let one = push(&ctx.app, &key, &first);
+        let rest = async {
+            // CANCEL-SAFETY: `reached` only waits on a notification; dropping it on the deadline
+            // fails the test and leaves nothing behind.
+            tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+                .await
+                .expect("the first push never reached its record");
+            let two = push(&ctx.app, &key, &second);
+            tokio::pin!(two);
+            // The second has passed its checks once it holds the version's lock as well (the
+            // lock's table, the first push, the second and this test), or has ended: a commit not
+            // under the lock is still judged by what is recorded.
+            let lock = ctx.state.publish_lock("nuget/hosted/acme.tools@1.0.0");
+            let mut ended = None;
+            let mut waited = 0;
+            while std::sync::Arc::strong_count(&lock) < 4 {
+                assert!(waited < 2000, "the second push never reached the version");
+                // CANCEL-SAFETY: the sleep is dropped when the second push ends first; the push is
+                // polled through `&mut`, so it is not dropped, and once ended it is not polled again.
+                tokio::select! {
+                    answer = &mut two => {
+                        ended = Some(answer);
+                        break;
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                }
+                waited += 1;
+            }
+            hold.release();
+            match ended {
+                Some(answer) => answer,
+                None => two.await,
+            }
+        };
+        let (one, two) = futures::future::join(one, rest).await;
+        let answers = [one, two];
+
+        let winner = match answers {
+            [StatusCode::CREATED, StatusCode::CONFLICT] => first,
+            [StatusCode::CONFLICT, StatusCode::CREATED] => second,
+            other => panic!("one push recorded and one refused, not {other:?}"),
+        };
+        assert_eq!(get(&ctx, FILE).await, (StatusCode::OK, winner));
+        assert_eq!(records(&ctx).await.len(), 1);
+    }
+
+    /// Readiness 11: a push and an import of other bytes of one version at once — the import a
+    /// process of its own, outside the server's lock. Whichever records first decides the
+    /// version's bytes; the other is refused, and the version is served as the first one's.
+    #[tokio::test]
+    async fn a_push_and_an_import_of_one_version_at_once_record_one() {
+        for import_first in [true, false] {
+            let upstream = upstream().await;
+            let (storage, outage) = crate::test_helpers::outage_storage();
+            let uri = upstream.uri();
+            let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+                &[("alice", "secret")],
+                storage,
+                move |cfg| configure(cfg, &uri),
+            );
+            let key = token(&ctx, Role::Write);
+            let pushed = nupkg("Acme.Tools", "1.0.0", b"pushed");
+            let imported = nupkg("Acme.Tools", "1.0.0", b"imported");
+            let import = |package: Vec<u8>| {
+                let storage = ctx.state.storage.clone();
+                async move {
+                    let staged = tempfile::NamedTempFile::new().unwrap();
+                    std::fs::write(staged.path(), &package).unwrap();
+                    let read =
+                        super::pushed_package(std::io::Cursor::new(package.clone())).unwrap();
+                    super::commit_imported_package(&storage, &read, staged.path(), &sha(&package))
+                        .await
+                }
+            };
+            let winner = if import_first {
+                // The push holds at its record; the import records meanwhile.
+                let hold = outage.hold_write_of("/version.json", sha(&pushed).as_bytes());
+                let (app, owned_key, owned) = (ctx.app.clone(), key.clone(), pushed.clone());
+                let push_task = tokio::spawn(async move { push(&app, &owned_key, &owned).await });
+                // CANCEL-SAFETY: as above, a notification only.
+                tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+                    .await
+                    .expect("the push never reached its record");
+                assert_eq!(
+                    import(imported.clone()).await.unwrap(),
+                    super::Committed::Recorded
+                );
+                hold.release();
+                assert_eq!(push_task.await.unwrap(), StatusCode::CONFLICT);
+                imported
+            } else {
+                // The import holds at its record; the push records meanwhile.
+                let hold = outage.hold_write_of("/version.json", sha(&imported).as_bytes());
+                let import_task = tokio::spawn(import(imported.clone()));
+                // CANCEL-SAFETY: as above, a notification only.
+                tokio::time::timeout(std::time::Duration::from_secs(20), hold.reached())
+                    .await
+                    .expect("the import never reached its record");
+                assert_eq!(push(&ctx.app, &key, &pushed).await, StatusCode::CREATED);
+                hold.release();
+                let refused = import_task.await.unwrap();
+                assert!(
+                    matches!(refused, Err(super::CommitError::OtherBytes { .. })),
+                    "{refused:?}"
+                );
+                pushed
+            };
+            assert_eq!(
+                get(&ctx, FILE).await,
+                (StatusCode::OK, winner),
+                "import first: {import_first}"
+            );
+            assert_eq!(records(&ctx).await.len(), 1, "import first: {import_first}");
+        }
+    }
+
+    /// Readiness 4, through the server's own layers: a JWT whose provider only audits its
+    /// namespace scope, sent as `dotnet nuget push -k` sends a key, pushes no id outside the
+    /// scope of its rule — 403 and no key stored — and pushes the one inside it.
+    #[tokio::test]
+    async fn an_oidc_push_outside_its_scope_is_refused_by_the_server() {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        let upstream = upstream().await;
+        let issuer = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                crate::auth::oidc_integration_tests::TEST_JWKS_JSON,
+                "application/json",
+            ))
+            .mount(&issuer)
+            .await;
+        let (uri, iss) = (upstream.uri(), issuer.uri());
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.auth.oidc = crate::config::OidcConfig {
+                enabled: true,
+                leeway_secs: 60,
+                jwks_cache_secs: 300,
+                providers: vec![crate::config::OidcProvider {
+                    name: "ci".to_string(),
+                    issuer: iss.clone(),
+                    jwks_uri: Some(format!("{iss}/jwks")),
+                    audience: "nora".to_string(),
+                    any_audience: false,
+                    algorithms: vec!["RS256".to_string()],
+                    max_token_lifetime_secs: 900,
+                    namespace_scope: vec!["*".to_string()],
+                    namespace_scope_enforcement: crate::config::ScopeEnforcement::Audit,
+                    enabled: true,
+                    role_rules: vec![crate::config::OidcRoleRule {
+                        pattern: "repo:acme/*".to_string(),
+                        role: "write".to_string(),
+                        namespace_scope: Some(vec!["acme.other".to_string()]),
+                    }],
+                }],
+            };
+        });
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("test-key-1".to_string());
+        let claims = serde_json::json!({
+            "iss": issuer.uri(), "sub": "repo:acme/tools", "aud": "nora", "iat": now, "exp": now + 600,
+        });
+        let pem = crate::auth::oidc_integration_tests::TEST_RSA_PRIVATE_KEY;
+        let jwt = encode(
+            &header,
+            &claims,
+            &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+        )
+        .unwrap();
+
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        assert_eq!(push(&ctx.app, &jwt, &package).await, StatusCode::FORBIDDEN);
+        assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
+        let inside = nupkg("Acme.Other", "1.0.0", b"one");
+        assert_eq!(push(&ctx.app, &jwt, &inside).await, StatusCode::CREATED);
+        assert!(nuget_keys(&ctx)
+            .await
+            .iter()
+            .all(|k| !k.contains("acme.tools")));
+    }
+
+    /// Readiness 9 (server): a store whose conditional create is known but that fails the probe
+    /// leaves push off, as one not known does — even once the store is healthy again.
+    #[tokio::test]
+    async fn push_is_off_over_a_known_store_that_fails_the_probe() {
+        let upstream = upstream().await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        outage.fail_writes_of("");
+        let uri = upstream.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_storage_and_config(
+            &[("alice", "secret")],
+            storage,
+            move |cfg| configure(cfg, &uri),
+        );
+        outage.end();
+        let basic = vec![("authorization", "Basic YWxpY2U6c2VjcmV0")];
+        let package = nupkg("Acme.Tools", "1.0.0", b"one");
+        let status = push_as(&ctx.app, basic, "package.nupkg", &package)
+            .await
+            .status();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, index) = get(&ctx, "/nuget/v3/index.json").await;
+        assert!(!String::from_utf8_lossy(&index).contains("PackagePublish"));
+        assert_eq!(records(&ctx).await, Vec::<String>::new());
+    }
+
+    /// Readiness 16: a push that keeps sending, each part sooner than the idle timeout, but has
+    /// not ended by its deadline is answered 408; its slot is free again and its spooled file
+    /// gone.
+    #[tokio::test]
+    async fn a_push_that_outlasts_its_deadline_is_408_and_leaves_nothing() {
+        use futures::StreamExt;
+        let upstream = upstream().await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_auth_and_config(&[("alice", "secret")], move |cfg| {
+            configure(cfg, &uri);
+            cfg.nuget.push_limits.slots = 2;
+            cfg.nuget.push_limits.idle_timeout = 2;
+            cfg.nuget.push_limits.deadline = 1;
+        });
+        let key = token(&ctx, Role::Write);
+        let head = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=package; filename=package.nupkg\r\n\r\nPK"
+        );
+        // A byte every 300 ms for 6 s, then the body ends without its closing boundary.
+        let trickle = futures::stream::iter(0..20).then(|_| async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            axum::body::Bytes::from_static(b"x")
+        });
+        let stream = futures::stream::once(async move { axum::body::Bytes::from(head) })
+            .chain(trickle)
+            .map(Ok::<_, std::io::Error>);
+        let started = std::time::Instant::now();
+        let status = push_body(&ctx.app, &key, axum::body::Body::from_stream(stream)).await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+        assert_eq!(ctx.state.nuget_push_slots.available_permits(), 2);
+        let spool =
+            std::path::Path::new(&ctx.state.config.storage.path).join(super::PUSH_TEMP_SUBDIR);
+        let left: Vec<_> = std::fs::read_dir(&spool)
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

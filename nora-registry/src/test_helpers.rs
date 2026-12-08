@@ -123,6 +123,15 @@ pub fn create_test_context_with_auth_and_config(
     build_context(true, users, false, customize)
 }
 
+/// [`create_test_context_with_auth_and_config`] over `storage`.
+pub fn create_test_context_with_auth_storage_and_config(
+    users: &[(&str, &str)],
+    storage: Storage,
+    customize: impl FnOnce(&mut Config),
+) -> TestContext {
+    build_context_with(true, users, false, customize, Some(storage))
+}
+
 pub fn create_test_context_with_anonymous_read_and_config(
     users: &[(&str, &str)],
     customize: impl FnOnce(&mut Config),
@@ -329,6 +338,22 @@ fn build_context_full(
     customize(&mut config);
 
     let storage = storage.unwrap_or_else(|| Storage::new_local(&storage_path));
+    // NuGet push as the server settles it at startup, on a runtime of its own: the probe of the
+    // store is async, and this builder is not.
+    if config.nuget.push {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("probe runtime")
+                    .block_on(crate::registry::nuget::settle_push(&mut config, &storage))
+            })
+            .join()
+            .expect("push settled")
+        });
+    }
+    let nuget_push_slots = config.nuget.push_limits.slots;
 
     let auth = if auth_enabled && !users.is_empty() {
         let htpasswd_path = tempdir.path().join("users.htpasswd");
@@ -421,6 +446,13 @@ fn build_context_full(
         (clients.follow, clients.no_redirect, clients.same_origin);
     let docker_auth = registry::DockerAuth::new(http_client.clone(), config.docker.proxy_timeout);
     let (tasks, maintenance) = crate::supervision(&config.server);
+    // As `nora serve` builds it: a validator only when OIDC is on, over the same client.
+    let oidc = config.auth.oidc.enabled.then(|| {
+        Arc::new(crate::auth::OidcValidator::new(
+            config.auth.oidc.clone(),
+            http_client.clone(),
+        ))
+    });
     let state = AppState {
         storage,
         config: Arc::new(config),
@@ -447,7 +479,7 @@ fn build_context_full(
         publish_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         reloadable,
         auth_failures: Arc::new(crate::auth::AuthFailureTracker::new(5, 900)),
-        oidc: None,
+        oidc,
         circuit_breaker: Arc::new(crate::circuit_breaker::CircuitBreakerRegistry::new(
             cb_config,
         )),
@@ -464,12 +496,13 @@ fn build_context_full(
         tasks,
         maintenance,
         cache_writes: crate::cache_writes::CacheWrites::default(),
+        nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
     };
 
     // Build router identical to run_server() but without TcpListener / rate-limiting
     // Dynamic route merging based on enabled registries
     // The server's own assembly of the registry routes (main.rs `registry_routes`).
-    let registry_routes = crate::registry_routes(&enabled_registries);
+    let registry_routes = crate::registry_routes(&enabled_registries, state.config.nuget.push);
 
     let public_routes = Router::new()
         .merge(crate::health::routes())
@@ -650,8 +683,10 @@ pub struct OpCountingBackend {
 /// number of round-trips whether it lists 1 item or 100.
 pub fn op_counting_storage() -> (Storage, Arc<OpCounts>) {
     let counts = Arc::new(OpCounts::default());
+    // As a store whose conditional create holds, as the in-memory one's does.
     let backend = OpCountingBackend {
-        inner: crate::storage::ObjectStorage::in_memory(),
+        inner: crate::storage::ObjectStorage::in_memory()
+            .with_conditional_create(crate::storage::ConditionalCreate::Known),
         counts: Arc::clone(&counts),
     };
     (Storage::from_backend(Arc::new(backend)), counts)
@@ -659,6 +694,21 @@ pub fn op_counting_storage() -> (Storage, Arc<OpCounts>) {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for OpCountingBackend {
+    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
+        self.inner.conditional_create()
+    }
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+    ) -> crate::storage::Result<crate::storage::Created> {
+        self.counts.hit("put");
+        self.inner.put_if_absent(key, data, sha256).await
+    }
+    async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
+        self.inner.sync_key(key).await
+    }
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
         self.counts.hit("put");
         self.inner.put(key, data, sha256).await
@@ -1100,8 +1150,12 @@ pub struct OutageBackend {
 /// An in-memory [`Storage`] to seed while it is up, and its outage switch.
 pub fn outage_storage() -> (Storage, StorageOutage) {
     let outage = StorageOutage(Arc::default(), Arc::default());
+    // As a store whose conditional create holds, as the in-memory one's does.
     let backend = OutageBackend {
-        inner: Arc::new(crate::storage::ObjectStorage::in_memory()),
+        inner: Arc::new(
+            crate::storage::ObjectStorage::in_memory()
+                .with_conditional_create(crate::storage::ConditionalCreate::Known),
+        ),
         outage: outage.clone(),
     };
     (Storage::from_backend(Arc::new(backend)), outage)
@@ -1145,6 +1199,30 @@ impl OutageBackend {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for OutageBackend {
+    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
+        self.inner.conditional_create()
+    }
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+    ) -> crate::storage::Result<crate::storage::Created> {
+        self.outage.wait_answer().await;
+        self.check()?;
+        if let Some(hold) = self.outage.take_hold(key, data) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+        if self.outage.write_fails(key) {
+            return Err(network_error());
+        }
+        self.inner.put_if_absent(key, data, sha256).await
+    }
+    async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
+        self.check()?;
+        self.inner.sync_key(key).await
+    }
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
@@ -1620,13 +1698,31 @@ impl Listings {
 pub fn list_counting_storage(
     backend: &'static str,
 ) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
+    list_counting(backend, None)
+}
+
+/// [`list_counting_storage`] whose conditional create is taken to be `verdict`.
+pub fn list_counting_storage_with(
+    backend: &'static str,
+    verdict: crate::storage::ConditionalCreate,
+) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
+    list_counting(backend, Some(verdict))
+}
+
+fn list_counting(
+    backend: &'static str,
+    verdict: Option<crate::storage::ConditionalCreate>,
+) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
     let inner = Arc::new(object_store::memory::InMemory::new());
     let listings = Arc::new(Listings::default());
     let store = ListCounting {
         inner: Arc::clone(&inner),
         listings: Arc::clone(&listings),
     };
-    let backend = crate::storage::ObjectStorage::over_named(Box::new(store), backend);
+    let mut backend = crate::storage::ObjectStorage::over_named(Box::new(store), backend);
+    if let Some(verdict) = verdict {
+        backend = backend.with_conditional_create(verdict);
+    }
     (Storage::from_backend(Arc::new(backend)), inner, listings)
 }
 
@@ -2417,6 +2513,20 @@ pub fn mutation_probe(path: &str) -> (Storage, ProbeHandle) {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for MutationProbe {
+    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
+        self.inner.conditional_create()
+    }
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+    ) -> crate::storage::Result<crate::storage::Created> {
+        self.inner.put_if_absent(key, data, sha256).await
+    }
+    async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
+        self.inner.sync_key(key).await
+    }
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
         self.probe.mutated("put", key).await;
         self.inner.put(key, data, sha256).await

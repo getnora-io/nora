@@ -263,6 +263,52 @@ async fn spool_range_and_hash(
     Ok((file, length, hex::encode(hasher.finalize())))
 }
 
+/// A 206 or 416 for the `Range` of `headers`, cut from `bytes` — a whole object the caller has
+/// already read and checked — with no further read of the store; `None` when the request has no
+/// usable `Range`, so the caller serves the full response.
+pub(crate) fn range_of_bytes(
+    headers: &HeaderMap,
+    bytes: &axum::body::Bytes,
+    content_type: &str,
+    extra: &[(HeaderName, String)],
+) -> Option<Response> {
+    let size = bytes.len() as u64;
+    let (start, end) = match parse_byte_range(headers.get(header::RANGE)?.to_str().ok()?, size) {
+        ParsedRange::Satisfiable(start, end) => (start, end),
+        ParsedRange::Unsatisfiable => {
+            return Some(
+                Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", size))
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            )
+        }
+        ParsedRange::None => return None,
+    };
+    let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+        return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    };
+    let mut response = Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, end - start + 1)
+        .header(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", start, end, size),
+        )
+        .header(header::ACCEPT_RANGES, "bytes");
+    for (name, value) in extra {
+        response = response.header(name, value.as_str());
+    }
+    Some(
+        response
+            .body(Body::from(bytes.slice(start..=end)))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    )
+}
+
 /// [`range_response`] for a caller that announces the object's pin as its ETag: the range
 /// is served only from that version, so a 206 never pairs the ETag of one version with the
 /// bytes of another (#1153). On a mismatch the caller serves the full 200 from the reader it

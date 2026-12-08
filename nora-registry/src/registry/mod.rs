@@ -57,6 +57,7 @@ pub(crate) use maven::reconcile_version_metadata_after_retention as maven_reconc
 pub(crate) use maven::storage_key as maven_storage_key;
 pub(crate) use maven::MavenVersionFile;
 pub use nuget::alias_routes as nuget_alias_routes;
+pub use nuget::push_routes as nuget_push_routes;
 pub use nuget::routes as nuget_routes;
 pub(crate) use nuget::{
     imported_package as nuget_imported_package, package_key as nuget_package_key,
