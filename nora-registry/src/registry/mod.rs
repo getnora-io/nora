@@ -1102,7 +1102,8 @@ fn repo_held(
 /// The quarantine decision on a package served from the cache of a proxied rpm/deb repository:
 /// GET takes it before serving, HEAD before describing (#1368). With the quarantine off the copy
 /// passes as it is; else the gate is asked on the pin the store returned, or, with no pin, on the
-/// SHA-256 of the stored bytes, read through and the copy then opened again. `Err` is the answer.
+/// SHA-256 of the stored bytes, read through and the copy then opened again under that SHA-256 as
+/// its pin. `Err` is the answer.
 async fn repo_stored_gate(
     state: &AppState,
     registry: &'static str,
@@ -1128,15 +1129,24 @@ async fn repo_stored_gate(
     if let Some(held) = repo_held(state, registry, &sha256, policy, upstream) {
         return Err(held);
     }
-    state.storage.get_reader(key).await.map_err(|e| failed(&e))
+    // The decision holds for the bytes it read: the copy opened again carries their SHA-256 as its
+    // pin, so GET's stream cuts the body and HEAD answers 404 when the next read gives other bytes
+    // or breaks off, as for a copy that fails its pin.
+    let (len, _, reader) = state
+        .storage
+        .get_reader(key)
+        .await
+        .map_err(|e| failed(&e))?;
+    Ok((len, Some(sha256), reader))
 }
 
 /// HEAD of an immutable package of a proxied rpm/deb repository while its quarantine is active:
 /// the cache-hit open GET does, then the same quarantine decision (#1368). A copy GET would not
 /// serve from the cache as it is — absent, or not the bytes of its pin, which GET finds as it
 /// streams and cuts the body — is 404: GET would ask the upstream, a HEAD does not. A copy without
-/// a pin that cannot be read through is 500 for both, from the shared gate. The copy is read
-/// through to check it; nothing of it is held in memory.
+/// a pin that cannot be read through is 500 for both, from the shared gate; one that can is read
+/// again against the SHA-256 the gate took, as GET streams it. The copy is read through to check
+/// it; nothing of it is held in memory.
 pub(crate) async fn repo_proxy_head(
     state: &AppState,
     registry: &'static str,
@@ -1152,8 +1162,8 @@ pub(crate) async fn repo_proxy_head(
             Ok(stored) => stored,
             Err(response) => return response,
         };
-    // Without a pin the gate hashed the copy itself; with one, the bytes are checked against it
-    // here, as GET's stream checks them.
+    // The bytes are checked against the pin here, as GET's stream checks them: the stored pin, or
+    // the SHA-256 the gate took of a copy without one.
     if let Some(pin) = pin {
         match sha256_of_reader(reader).await {
             Ok(sha256) if sha256 == pin => {}
