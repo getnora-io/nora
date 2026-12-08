@@ -1313,3 +1313,50 @@ fn head_decides_as_get_on_gcs() {
         );
     });
 }
+
+/// A proxied deb or rpm package cached without a pin, served under an active quarantine: the
+/// decision is taken on the SHA-256 of one read, and the bytes come from the next. When the store
+/// gives other bytes on that next read (the object replaced in between) or drops it half-way, GET
+/// must not deliver them as the package it decided on, and HEAD must not describe a copy GET
+/// cannot serve: 404, as for a copy that fails its pin.
+#[tokio::test]
+async fn repo_head_and_get_serve_the_bytes_they_decided_on() {
+    for fault in [ReadFault::ChangedOnReopen, ReadFault::BreaksOnReopen] {
+        for quarantine in [QuarantineMode::Enforce, QuarantineMode::Observe] {
+            for (registry, url, key) in packages() {
+                let case = format!("{registry} {fault:?} quarantine {quarantine:?}");
+                let bytes =
+                    format!("{registry} package cached before pins, read twice").into_bytes();
+                // A fresh store per request: each counts its own first open of the key.
+                let context = || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().to_str().unwrap().to_string();
+                    let (storage, outage) = crate::test_helpers::local_outage_storage(&path);
+                    let ctx = repo_context(Some(storage), quarantine.clone());
+                    let file = dir.path().join(&key);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, &bytes).unwrap();
+                    ctx.state
+                        .digest_store
+                        .record(registry, &sha256(&bytes), NO_UPSTREAM, Some(0));
+                    let suffix = key.rsplit('/').next().unwrap().to_string();
+                    outage.fault_reads_of(&suffix, fault);
+                    (ctx, dir)
+                };
+                let (ctx, _dir) = context();
+                assert!(ctx.state.storage.pin(&key).await.is_none(), "{case}");
+                let head = send(&ctx.app, Method::HEAD, &url, "").await;
+                assert_eq!(head.status(), StatusCode::NOT_FOUND, "{case}: HEAD");
+
+                let (ctx, _dir) = context();
+                let get = send(&ctx.app, Method::GET, &url, "").await;
+                let body = axum::body::to_bytes(get.into_body(), usize::MAX).await;
+                assert!(
+                    body.is_err(),
+                    "{case}: GET delivered {:?} bytes it did not decide on",
+                    body.map(|b| b.len())
+                );
+            }
+        }
+    }
+}

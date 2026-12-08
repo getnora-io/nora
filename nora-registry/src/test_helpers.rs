@@ -808,6 +808,9 @@ struct Faults {
     held: Vec<WriteHold>,
     /// Reads watched until they have been answered, each once.
     watched_reads: Vec<ReadWatch>,
+    /// Keys opened for streaming once already ([`ReadFault::ChangedOnReopen`],
+    /// [`ReadFault::BreaksOnReopen`]).
+    opened: std::collections::HashSet<String>,
 }
 
 /// Reads of a key [`StorageOutage::watch_reads_of`] reports once the store has answered so many
@@ -866,6 +869,28 @@ pub enum ReadFault {
     /// pin of the bytes written, so the read fails its integrity check as a tampered copy does.
     /// Applies to the buffered read the integrity gate checks; streamed reads are left alone.
     Tampered,
+    /// The first streamed open of the key reads the bytes written; every later one streams other
+    /// bytes of the same length, with no pin, as an object replaced between two reads does.
+    ChangedOnReopen,
+    /// The first streamed open of the key reads the bytes written; every later one breaks off
+    /// half-way with a network error, as a read the store drops does.
+    BreaksOnReopen,
+}
+
+/// A stream that fails on its first read: the tail of a read the store drops.
+struct BrokenRead;
+
+impl tokio::io::AsyncRead for BrokenRead {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        )))
+    }
 }
 
 const STORE_UP: u8 = 0;
@@ -1004,6 +1029,11 @@ impl StorageOutage {
         self.1.lock().unwrap()
     }
 
+    /// Whether this is the first streamed open of `key`; records it.
+    fn first_open(&self, key: &str) -> bool {
+        self.faults().opened.insert(key.to_string())
+    }
+
     fn mode(&self) -> u8 {
         self.0.load(Ordering::SeqCst)
     }
@@ -1107,7 +1137,8 @@ impl OutageBackend {
     fn check_read(&self, key: &str) -> crate::storage::Result<()> {
         match self.outage.read_fault(key) {
             Some(ReadFault::Network) => Err(network_error()),
-            Some(ReadFault::Tampered) | None => Ok(()),
+            Some(ReadFault::Tampered | ReadFault::ChangedOnReopen | ReadFault::BreaksOnReopen)
+            | None => Ok(()),
         }
     }
 }
@@ -1273,7 +1304,32 @@ impl crate::storage::StorageBackend for OutageBackend {
     )> {
         self.outage.wait_answer().await;
         self.check_read(key)?;
-        if self.outage.read_fault(key) != Some(ReadFault::Tampered) {
+        let fault = self.outage.read_fault(key);
+        if matches!(
+            fault,
+            Some(ReadFault::ChangedOnReopen | ReadFault::BreaksOnReopen)
+        ) {
+            let opened = self.inner.get_reader(key).await?;
+            if self.outage.first_open(key) {
+                return Ok(opened);
+            }
+            let (data, _) = self.inner.get(key).await?;
+            let len = data.len() as u64;
+            let mut data = data.to_vec();
+            let reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>> =
+                if fault == Some(ReadFault::ChangedOnReopen) {
+                    data.iter_mut().for_each(|b| *b ^= 0x5a);
+                    Box::pin(std::io::Cursor::new(data))
+                } else {
+                    data.truncate(data.len() / 2);
+                    Box::pin(tokio::io::AsyncReadExt::chain(
+                        std::io::Cursor::new(data),
+                        BrokenRead,
+                    ))
+                };
+            return Ok((len, None, reader));
+        }
+        if fault != Some(ReadFault::Tampered) {
             return self.inner.get_reader(key).await;
         }
         // A tampered copy streams other bytes under the pin of the bytes written, as `get` does.
