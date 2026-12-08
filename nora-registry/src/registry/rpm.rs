@@ -843,6 +843,7 @@ async fn download(
             auth: entry.auth().map(UpstreamAuth::Basic),
             timeout_secs: state.config.rpm.proxy_timeout,
             content_type: content_type(&path),
+            rate_limited_upstream: state.config.rpm.upstream_429_retryable.then(|| entry.url()),
         };
         return if lower.ends_with(".rpm") || lower.ends_with(".drpm") {
             file.package(state.config.rpm.max_file_size).await

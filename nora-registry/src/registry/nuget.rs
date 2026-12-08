@@ -18,8 +18,8 @@ use crate::audit::AuditEntry;
 use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    circuit_open_response, nora_base_url, proxy_fetch, proxy_fetch_conditional, proxy_fetch_text,
-    read_validators, write_validators, ProxyError, Revalidation, Validators,
+    circuit_open_response, nora_base_url, proxy_fetch_conditional, proxy_fetch_on_429,
+    proxy_fetch_text, read_validators, write_validators, ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
 use crate::secrets::expose_opt;
@@ -1602,13 +1602,14 @@ async fn flatcontainer_download(
         filename.to_lowercase()
     );
 
-    match proxy_fetch(
+    match proxy_fetch_on_429(
         &state.http_client,
         &url,
         Duration::from_secs(state.config.nuget.proxy_timeout),
         expose_opt(&state.config.nuget.proxy_auth).map(UpstreamAuth::Basic),
         &state.circuit_breaker,
         RegistryType::Nuget,
+        on_429(&state),
     )
     .await
     {
@@ -1723,6 +1724,11 @@ async fn flatcontainer_download(
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        // The upstream rate-limited NORA: a 429 with what is left of its window, which dotnet
+        // retries; a 404 it would not (#1325).
+        Err(e @ ProxyError::RateLimited { .. }) => {
+            crate::registry::UpstreamMiss::of(&e).response("nuget", path)
+        }
         Err(e) => {
             tracing::debug!(error = ?e, "NuGet download error");
             // Binary was not cached and upstream is unreachable — package not available here.
@@ -2086,6 +2092,16 @@ fn registration_url(upstream: &str, id: &str, doc: RegistrationDoc) -> Option<St
     }
 }
 
+/// What an upstream `429` is to a NuGet download and the date read before it (#1325): a rate
+/// limit, or with `nuget.upstream_429_retryable` off a "not found", as 1.4.14 answered it.
+fn on_429(state: &AppState) -> crate::registry::On429 {
+    if state.config.nuget.upstream_429_retryable {
+        crate::registry::On429::RateLimited
+    } else {
+        crate::registry::On429::NotFound
+    }
+}
+
 /// `doc` of `id` from the configured upstream, read for a date only: it is not cached, so the
 /// registration endpoints' TTL and validators stay theirs. Nothing is asked when the upstream
 /// is switched off.
@@ -2095,13 +2111,16 @@ async fn nuget_registration_fetch(
     doc: RegistrationDoc<'_>,
 ) -> Option<Vec<u8>> {
     let url = registration_url(&upstream_url(state)?, id, doc)?;
-    proxy_fetch(
+    // Inside a rate limit's window the upstream is not asked for the date either: the date is
+    // unknown, as for any failed read, and the download that follows answers the 429 (#1325).
+    proxy_fetch_on_429(
         &state.http_client,
         &url,
         Duration::from_secs(state.config.nuget.metadata_proxy_timeout),
         expose_opt(&state.config.nuget.proxy_auth).map(UpstreamAuth::Basic),
         &state.circuit_breaker,
         RegistryType::Nuget,
+        on_429(state),
     )
     .await
     .map_err(|e| tracing::debug!(url = %url, error = ?e, "nuget: registration for a date not read"))

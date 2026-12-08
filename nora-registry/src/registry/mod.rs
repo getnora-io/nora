@@ -965,17 +965,19 @@ pub(crate) async fn proxy_fetch_on_429(
     .await
 }
 
+/// The upstream's response to a GET of `url`, unread, with what an upstream `429` is chosen by the
+/// caller (#1325).
 pub(crate) async fn proxy_fetch_response(
     client: &crate::upstream_client::UpstreamClient,
     url: &str,
-    timeout: Duration,
+    (timeout, on_429): (Duration, On429),
     auth: Option<UpstreamAuth<'_>>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
 ) -> Result<reqwest::Response, ProxyError> {
     proxy_fetch_core_with(
         client,
         url,
-        (timeout, Retry::Once, On429::NotFound),
+        (timeout, Retry::Once, on_429),
         auth,
         None,
         (
@@ -1198,6 +1200,11 @@ pub(crate) struct RepoProxyFile<'a> {
     pub(crate) auth: Option<UpstreamAuth<'a>>,
     pub(crate) timeout_secs: u64,
     pub(crate) content_type: &'static str,
+    /// The configured upstream of the repo when an upstream `429` is a rate limit (#1325): the
+    /// breaker and the rate limit's window are that upstream's, so a 429 from one mirror is no
+    /// answer for a repo on another. `None` answers a 429 `404`, with one breaker for the
+    /// format, as 1.4.14 did.
+    pub(crate) rate_limited_upstream: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -1242,6 +1249,18 @@ type StoredReader = (
 );
 
 impl RepoProxyFile<'_> {
+    /// The breaker (and, for a rate limit, the window) the repo's upstream requests go through,
+    /// and what an upstream `429` is to them.
+    fn scope(&self) -> (BreakerScope<'_>, On429) {
+        match self.rate_limited_upstream {
+            Some(upstream) => (
+                BreakerScope::upstream(self.rt, upstream),
+                On429::RateLimited,
+            ),
+            None => (self.rt.into(), On429::NotFound),
+        }
+    }
+
     pub(crate) async fn metadata(self, ttl: i64) -> Response {
         let state = self.state;
         let cached = state.storage.get(&self.key).await.ok();
@@ -1252,13 +1271,15 @@ impl RepoProxyFile<'_> {
                 return metadata_response(self.content_type, data.clone());
             }
         }
-        match proxy_fetch(
+        let (scope, on_429) = self.scope();
+        match proxy_fetch_on_429(
             &state.http_client,
             &self.url,
             Duration::from_secs(self.timeout_secs),
             self.auth,
             &state.circuit_breaker,
-            self.rt,
+            scope,
+            on_429,
         )
         .await
         {
@@ -1349,6 +1370,10 @@ impl RepoProxyFile<'_> {
     fn unfetched(&self, e: ProxyError) -> Response {
         match e {
             ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
+            // A 429 with what is left of the upstream's window, never a 404 (#1325).
+            e @ ProxyError::RateLimited { .. } => {
+                UpstreamMiss::of(&e).response(self.registry, &self.display)
+            }
             e => {
                 tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed with no cached copy");
                 StatusCode::NOT_FOUND.into_response()
@@ -1464,12 +1489,13 @@ impl RepoProxyFile<'_> {
     }
 
     async fn ask(&self, limit: u64) -> Result<(PackageFill, Download), Response> {
+        let (scope, on_429) = self.scope();
         let response = proxy_fetch_response(
             &self.state.http_client,
             &self.url,
-            Duration::from_secs(self.timeout_secs),
+            (Duration::from_secs(self.timeout_secs), on_429),
             self.auth,
-            (&self.state.circuit_breaker, self.rt.into()),
+            (&self.state.circuit_breaker, scope),
         )
         .await
         .map_err(|e| self.unfetched(e))?;
