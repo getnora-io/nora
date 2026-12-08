@@ -234,9 +234,8 @@ pub async fn transfer_artifact(
         None
     };
 
-    // 4c. A .nupkg is stored with its .nuspec and its record, read from the staged file before
-    // anything is committed: a package that is no zip with one .nuspec naming the id and version
-    // of its key leaves nothing behind.
+    // 4c. A .nupkg's record is read from the staged file before anything is committed: a package
+    // that is no zip with one .nuspec naming the id and version of its key leaves nothing behind.
     let nuget_package = if rt == RegistryType::Nuget {
         match staged_nuget_package(key, &temp_path).await {
             Ok(package) => Some(package),
@@ -282,12 +281,21 @@ pub async fn transfer_artifact(
             };
         }
     }
+    // A .nupkg is committed by the one writer of hosted versions: the id made hosted, the package
+    // stored under its digest, the version recorded only where no record is (#1210).
     if let Some(package) = &nuget_package {
-        if let Err(e) = storage.put(&package.marker_key, b"").await {
-            return Outcome::Failed {
-                reason: format!("{}: making the package hosted: {e}", artifact.path),
-            };
-        }
+        let committed =
+            crate::registry::nuget::commit_imported_package(storage, package, &temp_path, &sha256)
+                .await;
+        // The package moves into the store only on the path that writes it; whatever is left
+        // behind is removed when the guard drops.
+        drop(guard);
+        return match committed {
+            Ok(_) => Outcome::Imported { bytes, sha256 },
+            Err(e) => Outcome::Failed {
+                reason: format!("{}: {e}", artifact.path),
+            },
+        };
     }
     if let Err(e) = storage.put_from_path(key, &temp_path, Some(&sha256)).await {
         return Outcome::Failed {
@@ -326,24 +334,10 @@ pub async fn transfer_artifact(
             };
         }
     }
-    // The .nuspec, then the record: the record is what makes the version served, so it always
-    // names a package and a .nuspec that are there. A failed write is retried by the next run.
-    if let Some(package) = nuget_package {
-        for (stored_key, data) in [
-            (&package.nuspec_key, &package.nuspec),
-            (&package.record_key, &package.record),
-        ] {
-            if let Err(e) = storage.put(stored_key, data).await {
-                return Outcome::Failed {
-                    reason: format!("commit {stored_key}: {e}"),
-                };
-            }
-        }
-    }
     Outcome::Imported { bytes, sha256 }
 }
 
-/// Why a .nupkg's .nuspec and record could not be read.
+/// Why a .nupkg's id, version and record could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum NugetPackageError {
     #[error(transparent)]
@@ -352,7 +346,7 @@ pub enum NugetPackageError {
     Join(#[from] tokio::task::JoinError),
 }
 
-/// The .nuspec and record of the .nupkg staged at `temp_path`, read off the runtime.
+/// The id, version and record of the .nupkg staged at `temp_path`, read off the runtime.
 async fn staged_nuget_package(
     key: &str,
     temp_path: &Path,

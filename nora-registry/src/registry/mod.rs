@@ -27,6 +27,8 @@ pub(crate) mod terraform;
 
 // Cross-registry regression suite for namespace isolation on metadata paths (#732).
 #[cfg(test)]
+mod head_decision_tests;
+#[cfg(test)]
 mod ns_isolation_metadata_tests;
 
 pub use ansible::routes as ansible_routes;
@@ -55,6 +57,7 @@ pub(crate) use maven::reconcile_version_metadata_after_retention as maven_reconc
 pub(crate) use maven::storage_key as maven_storage_key;
 pub(crate) use maven::MavenVersionFile;
 pub use nuget::alias_routes as nuget_alias_routes;
+pub use nuget::push_routes as nuget_push_routes;
 pub use nuget::routes as nuget_routes;
 pub(crate) use nuget::{
     imported_package as nuget_imported_package, package_key as nuget_package_key,
@@ -771,9 +774,10 @@ where
     let auth_header = upstream_auth_header(auth)?;
     let registry_str = scope.registry().as_str();
     let cb_key = scope.key();
+    let window_key = scope.window_key();
     let limited = on_429 == On429::RateLimited;
     if limited {
-        cb.rate_limits().check(&cb_key)?;
+        cb.rate_limits().check(&window_key)?;
     }
     let probe = cb.check(&cb_key)?;
     let attempts = retry.attempts();
@@ -783,7 +787,7 @@ where
         // A second attempt follows a 5xx or a network error a second later; a 429 another request
         // got from this upstream meanwhile opened its window, which this attempt respects too.
         if limited && attempt > 0 {
-            if let Err(e) = cb.rate_limits().check(&cb_key) {
+            if let Err(e) = cb.rate_limits().check(&window_key) {
                 cb.record_failure(&cb_key, probe);
                 return Err(e);
             }
@@ -868,7 +872,7 @@ where
                         let retry_after = response.headers().get(header::RETRY_AFTER);
                         let e = cb
                             .rate_limits()
-                            .limited(&cb_key, retry_after.map(|v| v.as_bytes()));
+                            .limited(&window_key, retry_after.map(|v| v.as_bytes()));
                         cb.record_alive(&cb_key, probe);
                         return Err(e);
                     }
@@ -962,17 +966,19 @@ pub(crate) async fn proxy_fetch_on_429(
     .await
 }
 
+/// The upstream's response to a GET of `url`, unread, with what an upstream `429` is chosen by the
+/// caller (#1325).
 pub(crate) async fn proxy_fetch_response(
     client: &crate::upstream_client::UpstreamClient,
     url: &str,
-    timeout: Duration,
+    (timeout, on_429): (Duration, On429),
     auth: Option<UpstreamAuth<'_>>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
 ) -> Result<reqwest::Response, ProxyError> {
     proxy_fetch_core_with(
         client,
         url,
-        (timeout, Retry::Once, On429::NotFound),
+        (timeout, Retry::Once, on_429),
         auth,
         None,
         (
@@ -1058,6 +1064,133 @@ pub(crate) fn rpm_upstream_path_ok(path: &str) -> bool {
     path_bytes_within(path, b"-_+~:^")
 }
 
+/// The digest quarantine of a proxied rpm/deb repository: its own override, else the global one.
+pub(crate) fn repo_quarantine_policy(
+    state: &AppState,
+    registry: &'static str,
+) -> (crate::digest_quarantine::QuarantineMode, i64) {
+    let scoped = match registry {
+        "rpm" => &state.config.curation.rpm,
+        _ => &state.config.curation.deb,
+    };
+    let global = &state.config.curation;
+    crate::digest_quarantine::resolve_global(
+        scoped.quarantine.as_ref().or(global.quarantine.as_ref()),
+        scoped
+            .quarantine_ttl
+            .as_deref()
+            .or(global.quarantine_ttl.as_deref()),
+    )
+}
+
+/// The quarantine gate on a package of a proxied rpm/deb repository with the SHA-256 `sha256`.
+/// Records the first-seen of a package new to this mirror, as the gate always does.
+fn repo_held(
+    state: &AppState,
+    registry: &'static str,
+    sha256: &str,
+    policy: &(crate::digest_quarantine::QuarantineMode, i64),
+    upstream: &str,
+) -> Option<Response> {
+    crate::digest_quarantine::proxy_gate_sha256(
+        &state.digest_store,
+        registry,
+        sha256,
+        &policy.0,
+        policy.1,
+        upstream,
+        None,
+    )
+}
+
+/// The quarantine decision on a package served from the cache of a proxied rpm/deb repository:
+/// GET takes it before serving, HEAD before describing (#1368). With the quarantine off the copy
+/// passes as it is; else the gate is asked on the pin the store returned, or, with no pin, on the
+/// SHA-256 of the stored bytes, read through and the copy then opened again under that SHA-256 as
+/// its pin. `Err` is the answer.
+async fn repo_stored_gate(
+    state: &AppState,
+    registry: &'static str,
+    key: &str,
+    (len, pin, reader): StoredReader,
+    policy: &(crate::digest_quarantine::QuarantineMode, i64),
+    upstream: &str,
+) -> Result<StoredReader, Response> {
+    if matches!(policy.0, crate::digest_quarantine::QuarantineMode::Off) {
+        return Ok((len, pin, reader));
+    }
+    if let Some(pin) = pin {
+        return match repo_held(state, registry, &pin, policy, upstream) {
+            Some(held) => Err(held),
+            None => Ok((len, Some(pin), reader)),
+        };
+    }
+    let failed = |e: &dyn std::fmt::Display| {
+        tracing::error!(registry, key = %key, error = %e, "Failed to read stored upstream package");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    };
+    let sha256 = sha256_of_reader(reader).await.map_err(|e| failed(&e))?;
+    if let Some(held) = repo_held(state, registry, &sha256, policy, upstream) {
+        return Err(held);
+    }
+    // The decision holds for the bytes it read: the copy opened again carries their SHA-256 as its
+    // pin, so GET's stream cuts the body and HEAD answers 404 when the next read gives other bytes
+    // or breaks off, as for a copy that fails its pin.
+    let (len, _, reader) = state
+        .storage
+        .get_reader(key)
+        .await
+        .map_err(|e| failed(&e))?;
+    Ok((len, Some(sha256), reader))
+}
+
+/// HEAD of an immutable package of a proxied rpm/deb repository while its quarantine is active:
+/// the cache-hit open GET does, then the same quarantine decision (#1368). A copy GET would not
+/// serve from the cache as it is — absent, or not the bytes of its pin, which GET finds as it
+/// streams and cuts the body — is 404: GET would ask the upstream, a HEAD does not. A copy without
+/// a pin that cannot be read through is 500 for both, from the shared gate; one that can is read
+/// again against the SHA-256 the gate took, as GET streams it. The copy is read through to check
+/// it; nothing of it is held in memory.
+pub(crate) async fn repo_proxy_head(
+    state: &AppState,
+    registry: &'static str,
+    key: &str,
+    policy: &(crate::digest_quarantine::QuarantineMode, i64),
+    content_type: &'static str,
+) -> Response {
+    let Ok(stored) = state.storage.get_reader(key).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (len, pin, reader) =
+        match repo_stored_gate(state, registry, key, stored, policy, "cache").await {
+            Ok(stored) => stored,
+            Err(response) => return response,
+        };
+    // The bytes are checked against the pin here, as GET's stream checks them: the stored pin, or
+    // the SHA-256 the gate took of a copy without one.
+    if let Some(pin) = pin {
+        match sha256_of_reader(reader).await {
+            Ok(sha256) if sha256 == pin => {}
+            Ok(_) => {
+                tracing::warn!(registry, key = %key, "Cached upstream package does not match its pin");
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            Err(e) => {
+                tracing::error!(registry, key = %key, error = %e, "Failed to read stored upstream package");
+                return StatusCode::NOT_FOUND.into_response();
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CONTENT_TYPE, content_type.to_string()),
+        ],
+    )
+        .into_response()
+}
+
 pub(crate) struct RepoProxyFile<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) registry: &'static str,
@@ -1068,6 +1201,11 @@ pub(crate) struct RepoProxyFile<'a> {
     pub(crate) auth: Option<UpstreamAuth<'a>>,
     pub(crate) timeout_secs: u64,
     pub(crate) content_type: &'static str,
+    /// The configured upstream of the repo when an upstream `429` is a rate limit (#1325): the
+    /// rate limit's window is that upstream's, so a 429 from one mirror is no answer for a
+    /// repo on another. The breaker stays the format's either way: its key is a metric label
+    /// on `/metrics`, which names no mirror. `None` answers a 429 `404`, as 1.4.14 did.
+    pub(crate) rate_limited_upstream: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -1112,6 +1250,18 @@ type StoredReader = (
 );
 
 impl RepoProxyFile<'_> {
+    /// The breaker and the rate-limit window the repo's upstream requests go through, and what
+    /// an upstream `429` is to them.
+    fn scope(&self) -> (BreakerScope<'_>, On429) {
+        match self.rate_limited_upstream {
+            Some(upstream) => (
+                BreakerScope::format_with_upstream_window(self.rt, upstream),
+                On429::RateLimited,
+            ),
+            None => (self.rt.into(), On429::NotFound),
+        }
+    }
+
     pub(crate) async fn metadata(self, ttl: i64) -> Response {
         let state = self.state;
         let cached = state.storage.get(&self.key).await.ok();
@@ -1122,13 +1272,15 @@ impl RepoProxyFile<'_> {
                 return metadata_response(self.content_type, data.clone());
             }
         }
-        match proxy_fetch(
+        let (scope, on_429) = self.scope();
+        match proxy_fetch_on_429(
             &state.http_client,
             &self.url,
             Duration::from_secs(self.timeout_secs),
             self.auth,
             &state.circuit_breaker,
-            self.rt,
+            scope,
+            on_429,
         )
         .await
         {
@@ -1219,6 +1371,10 @@ impl RepoProxyFile<'_> {
     fn unfetched(&self, e: ProxyError) -> Response {
         match e {
             ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
+            // A 429 with what is left of the upstream's window, never a 404 (#1325).
+            e @ ProxyError::RateLimited { .. } => {
+                UpstreamMiss::of(&e).response(self.registry, &self.display)
+            }
             e => {
                 tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed with no cached copy");
                 StatusCode::NOT_FOUND.into_response()
@@ -1227,70 +1383,34 @@ impl RepoProxyFile<'_> {
     }
 
     fn quarantine(&self) -> (crate::digest_quarantine::QuarantineMode, i64) {
-        let scoped = match self.registry {
-            "rpm" => &self.state.config.curation.rpm,
-            _ => &self.state.config.curation.deb,
-        };
-        let global = &self.state.config.curation;
-        crate::digest_quarantine::resolve_global(
-            scoped.quarantine.as_ref().or(global.quarantine.as_ref()),
-            scoped
-                .quarantine_ttl
-                .as_deref()
-                .or(global.quarantine_ttl.as_deref()),
-        )
+        repo_quarantine_policy(self.state, self.registry)
     }
 
     fn held(&self, sha256: &str, upstream: &str) -> Option<Response> {
-        let (mode, secs) = self.quarantine();
-        crate::digest_quarantine::proxy_gate_sha256(
-            &self.state.digest_store,
+        repo_held(
+            self.state,
             self.registry,
             sha256,
-            &mode,
-            secs,
+            &self.quarantine(),
             upstream,
-            None,
         )
     }
 
-    async fn serve_stored(&self, (len, pin, reader): StoredReader, upstream: &str) -> Response {
-        let off = matches!(
-            self.quarantine().0,
-            crate::digest_quarantine::QuarantineMode::Off
-        );
-        let stored = match pin {
-            pin if off => (len, pin, reader),
-            Some(pin) => match self.held(&pin, upstream) {
-                Some(held) => return held,
-                None => (len, Some(pin), reader),
-            },
-            None => match self.hash_then_reopen(reader, upstream).await {
-                Ok(stored) => stored,
-                Err(response) => return response,
-            },
-        };
-        self.package_response(stored)
-    }
-
-    async fn hash_then_reopen(
-        &self,
-        reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
-        upstream: &str,
-    ) -> Result<StoredReader, Response> {
-        let failed = |e: &dyn std::fmt::Display| {
-            tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to read stored upstream package");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        };
-        let sha256 = sha256_of_reader(reader).await.map_err(|e| failed(&e))?;
-        if let Some(held) = self.held(&sha256, upstream) {
-            return Err(held);
+    async fn serve_stored(&self, stored: StoredReader, upstream: &str) -> Response {
+        let policy = self.quarantine();
+        match repo_stored_gate(
+            self.state,
+            self.registry,
+            &self.key,
+            stored,
+            &policy,
+            upstream,
+        )
+        .await
+        {
+            Ok(stored) => self.package_response(stored),
+            Err(response) => response,
         }
-        self.state
-            .storage
-            .get_reader(&self.key)
-            .await
-            .map_err(|e| failed(&e))
     }
 
     async fn serve_spooled(&self, spooled: &Spooled) -> Response {
@@ -1370,12 +1490,13 @@ impl RepoProxyFile<'_> {
     }
 
     async fn ask(&self, limit: u64) -> Result<(PackageFill, Download), Response> {
+        let (scope, on_429) = self.scope();
         let response = proxy_fetch_response(
             &self.state.http_client,
             &self.url,
-            Duration::from_secs(self.timeout_secs),
+            (Duration::from_secs(self.timeout_secs), on_429),
             self.auth,
-            (&self.state.circuit_breaker, self.rt.into()),
+            (&self.state.circuit_breaker, scope),
         )
         .await
         .map_err(|e| self.unfetched(e))?;
@@ -1410,14 +1531,17 @@ impl RepoProxyFile<'_> {
         self.record(RepoPull::ProxyFetch);
         let length = response.content_length();
         let mut sent: u64 = 0;
-        let body = Body::from_stream(response.bytes_stream().map(move |chunk| {
-            let chunk = chunk.map_err(std::io::Error::other)?;
-            sent = sent.saturating_add(chunk.len() as u64);
-            if sent > limit {
-                return Err(std::io::Error::other("upstream body passes max_file_size"));
-            }
-            Ok(chunk)
-        }));
+        // Not stored, so there is no pin to check the bytes against: the open-world sink.
+        let body = nora_registry::verified::open_world_stream_body(response.bytes_stream().map(
+            move |chunk| {
+                let chunk = chunk.map_err(std::io::Error::other)?;
+                sent = sent.saturating_add(chunk.len() as u64);
+                if sent > limit {
+                    return Err(std::io::Error::other("upstream body passes max_file_size"));
+                }
+                Ok(chunk)
+            },
+        ));
         let mut response = (
             [(
                 header::CONTENT_TYPE,
@@ -4974,5 +5098,332 @@ mod retry_choice {
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(asked(&server, "lib-1.0.jar").await, 2);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod repo_proxy_upstream_429 {
+    //! #1325: an upstream `429` on a DEB or RPM file of a pull-through repo NORA holds no copy
+    //! for is a rate limit, not a missing file; the window is the configured upstream's.
+    use crate::config::{RepoProxy, RepoProxyEntry};
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{header, Method, StatusCode};
+    use std::sync::{Arc, Mutex};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A format's package and metadata paths in repo `repo`, and the key of its metadata copy.
+    struct Format {
+        name: &'static str,
+        package: &'static str,
+        metadata: &'static str,
+    }
+
+    const FORMATS: [Format; 2] = [
+        Format {
+            name: "deb",
+            package: "pool/main/p/probe/probe_1.0_all.deb",
+            metadata: "dists/stable/Release",
+        },
+        Format {
+            name: "rpm",
+            package: "Packages/probe-1.0-1.noarch.rpm",
+            metadata: "repodata/repomd.xml",
+        },
+    ];
+
+    impl Format {
+        fn url(&self, repo: &str, path: &str) -> String {
+            format!("/{}/{repo}/{path}", self.name)
+        }
+    }
+
+    async fn upstream(code: u16, retry_after: &str, delay_ms: u64) -> MockServer {
+        let up = MockServer::start().await;
+        let mut answer = ResponseTemplate::new(code)
+            .set_body_string("You have been rate limited by mirror.internal.example")
+            .set_delay(std::time::Duration::from_millis(delay_ms));
+        if code == 429 {
+            answer = answer.insert_header("Retry-After", retry_after);
+        }
+        Mock::given(method("GET"))
+            .respond_with(answer)
+            .mount(&up)
+            .await;
+        up
+    }
+
+    async fn serving() -> MockServer {
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream-bytes".to_vec()))
+            .mount(&up)
+            .await;
+        up
+    }
+
+    /// Repo `a` on `a_up` (with Basic credentials) and repo `b` on `b_up`, of format `f`.
+    fn context(f: &Format, a_up: &MockServer, b_up: &MockServer, on: bool) -> TestContext {
+        let (a, b, name) = (a_up.uri(), b_up.uri(), f.name);
+        create_test_context_with_config(move |cfg| {
+            let proxies = [
+                (
+                    "a".to_string(),
+                    RepoProxyEntry::Full(RepoProxy {
+                        url: a,
+                        auth: Some("probe:Probe-secret-9".into()),
+                    }),
+                ),
+                ("b".to_string(), RepoProxyEntry::Simple(b)),
+            ];
+            if name == "deb" {
+                cfg.deb.enabled = true;
+                cfg.deb.metadata_ttl = 0;
+                cfg.deb.upstream_429_retryable = on;
+                cfg.deb.proxies.extend(proxies);
+            } else {
+                cfg.rpm.enabled = true;
+                cfg.rpm.metadata_ttl = 0;
+                cfg.rpm.upstream_429_retryable = on;
+                cfg.rpm.proxies.extend(proxies);
+            }
+        })
+    }
+
+    async fn asked(up: &MockServer) -> usize {
+        up.received_requests().await.map_or(0, |r| r.len())
+    }
+
+    async fn get(
+        ctx: &TestContext,
+        path: &str,
+    ) -> (StatusCode, Option<u64>, Option<String>, String) {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        let status = resp.status();
+        let header_of = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let retry_after = header_of(header::RETRY_AFTER.as_str()).and_then(|v| v.parse().ok());
+        let stale = header_of("x-nora-stale");
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        (status, retry_after, stale, body)
+    }
+
+    /// Switch on, per format: a package then the metadata of repo `a` (and the other way round)
+    /// are `429` with the window's `Retry-After` and a body naming no upstream, the upstream
+    /// asked once; a stale metadata copy of `a` is served; repo `b`, on another upstream, is
+    /// asked and served. Switch off: `404` on every request, every one asked, as 1.4.14 did.
+    #[tokio::test]
+    async fn an_upstream_429_on_a_cold_file_is_that_upstreams_rate_limit() {
+        let mut wrong = Vec::new();
+        for f in &FORMATS {
+            for (first, second) in [(f.package, f.metadata), (f.metadata, f.package)] {
+                for on in [true, false] {
+                    let row = format!("{} {first} then {second} on={on}", f.name);
+                    let (a_up, b_up) = (upstream(429, "17", 0).await, serving().await);
+                    let ctx = context(f, &a_up, &b_up, on);
+                    let answers = [
+                        get(&ctx, &f.url("a", first)).await,
+                        get(&ctx, &f.url("a", second)).await,
+                    ];
+                    for (status, secs, _, body) in &answers {
+                        if on {
+                            match secs {
+                                Some(s @ 1..=17) if *status == StatusCode::TOO_MANY_REQUESTS => {
+                                    if *body != crate::registry::rate_limited_body(*s) {
+                                        wrong.push(format!("{row}: body {body:?}"));
+                                    }
+                                }
+                                _ => wrong.push(format!("{row}: {status} Retry-After {secs:?}")),
+                            }
+                        } else if *status != StatusCode::NOT_FOUND {
+                            wrong.push(format!("{row}: {status}, want 404"));
+                        }
+                    }
+                    let sent = asked(&a_up).await;
+                    if on && sent != 1 {
+                        wrong.push(format!("{row}: upstream a asked {sent} times, want 1"));
+                    }
+                    if !on && sent < 2 {
+                        wrong.push(format!(
+                            "{row}: upstream a asked {sent} times, want every request"
+                        ));
+                    }
+                    let (status, _, _, body) = get(&ctx, &f.url("b", f.package)).await;
+                    if (status, body.as_str()) != (StatusCode::OK, "upstream-bytes") {
+                        wrong.push(format!(
+                            "{row}: repo b on another upstream: {status} {body:?}"
+                        ));
+                    }
+                }
+            }
+
+            // A stale metadata copy is served while the window is open.
+            let (a_up, b_up) = (upstream(429, "17", 0).await, serving().await);
+            let ctx = context(f, &a_up, &b_up, true);
+            ctx.state
+                .storage
+                .put(&format!("{}/a/{}", f.name, f.metadata), b"stale-metadata")
+                .await
+                .unwrap();
+            get(&ctx, &f.url("a", f.package)).await;
+            let (status, _, stale, body) = get(&ctx, &f.url("a", f.metadata)).await;
+            if (status, stale.as_deref(), body.as_str())
+                != (StatusCode::OK, Some("true"), "stale-metadata")
+            {
+                wrong.push(format!(
+                    "{}: stale metadata: {status} {stale:?} {body:?}",
+                    f.name
+                ));
+            }
+            if asked(&a_up).await != 1 {
+                wrong.push(format!(
+                    "{}: stale metadata asked the upstream inside its window",
+                    f.name
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The breaker stays the format's with the switch on or off, as 1.4.14 had it: an open one
+    /// answers 503 for every repo of the format, and `/metrics` — open to anonymous clients by
+    /// default — names no mirror, after a served request and after a rate limit alike.
+    #[tokio::test]
+    async fn the_breaker_stays_the_formats_and_metrics_name_no_mirror() {
+        for f in &FORMATS {
+            for on in [false, true] {
+                let (a_up, b_up) = (upstream(429, "17", 0).await, serving().await);
+                let (a, b, name) = (a_up.uri(), b_up.uri(), f.name);
+                let ctx = create_test_context_with_config(move |cfg| {
+                    cfg.circuit_breaker.enabled = true;
+                    let proxies = [
+                        ("a".to_string(), RepoProxyEntry::Simple(a)),
+                        ("b".to_string(), RepoProxyEntry::Simple(b)),
+                    ];
+                    if name == "deb" {
+                        cfg.deb.upstream_429_retryable = on;
+                        cfg.deb.proxies.extend(proxies);
+                    } else {
+                        cfg.rpm.upstream_429_retryable = on;
+                        cfg.rpm.proxies.extend(proxies);
+                    }
+                });
+                // A served request and a rate-limited one, for a package and for metadata, then
+                // the metrics an anonymous client reads.
+                assert_eq!(get(&ctx, &f.url("b", f.package)).await.0, StatusCode::OK);
+                assert_eq!(get(&ctx, &f.url("b", f.metadata)).await.0, StatusCode::OK);
+                get(&ctx, &f.url("a", f.package)).await;
+                get(&ctx, &f.url("a", f.metadata)).await;
+                let (status, _, _, metrics) = get(&ctx, "/metrics").await;
+                assert_eq!(status, StatusCode::OK, "{} on={on}", f.name);
+                // The registry of metrics is the process's, shared with other tests whose mock
+                // upstreams may reuse these ports: what this format may not have is a breaker
+                // label of its own that carries an address.
+                let named = format!("registry=\"{}:", f.name);
+                assert!(
+                    !metrics.contains(&named),
+                    "{} on={on}: /metrics names a mirror: {}",
+                    f.name,
+                    metrics
+                        .lines()
+                        .filter(|l| l.contains(&named))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                ctx.state.circuit_breaker.open_for_test(f.name);
+                // A package of `b` not asked before: its upstream is behind the format's breaker.
+                let fresh = f.package.replace("probe", "other");
+                let asked_fresh = get(&ctx, &f.url("b", &fresh)).await.0;
+                assert_eq!(
+                    asked_fresh,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{} on={on}: the format's breaker is open for every repo",
+                    f.name
+                );
+            }
+        }
+    }
+
+    /// Two cold requests for one package at once: the one that waits on the other's download
+    /// gets the same `429`, and the upstream is asked once.
+    #[tokio::test]
+    async fn a_request_waiting_on_a_rate_limited_download_gets_the_rate_limit() {
+        for f in &FORMATS {
+            let (a_up, b_up) = (upstream(429, "17", 300).await, serving().await);
+            let ctx = context(f, &a_up, &b_up, true);
+            let url = f.url("a", f.package);
+            let leader = get(&ctx, &url);
+            let follower = async {
+                // Starts while the first request's download is outstanding.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                get(&ctx, &url).await
+            };
+            let (first, second) = tokio::join!(leader, follower);
+            assert_eq!(
+                (first.0, second.0),
+                (StatusCode::TOO_MANY_REQUESTS, StatusCode::TOO_MANY_REQUESTS),
+                "{}",
+                f.name
+            );
+            assert_eq!(asked(&a_up).await, 1, "{}", f.name);
+        }
+    }
+
+    /// The upstream's body and its credentials are in neither the answer nor the log.
+    #[tokio::test]
+    async fn the_rate_limit_names_no_upstream_body_or_credentials() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+            type Writer = Lines;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        // Another test's thread may cache a callsite as uninteresting while this one captures:
+        // the capture is taken again until it holds the rate limit's line, and every capture
+        // is checked for the secrets — an empty one cannot pass for a clean one.
+        let mut logged = false;
+        for _ in 0..5 {
+            let lines = Lines::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(lines.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            tracing::callsite::rebuild_interest_cache();
+            for f in &FORMATS {
+                let (a_up, b_up) = (upstream(429, "17", 0).await, serving().await);
+                let ctx = context(f, &a_up, &b_up, true);
+                let (status, _, _, body) = get(&ctx, &f.url("a", f.package)).await;
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{}", f.name);
+                assert!(!body.contains("mirror.internal.example"), "{body}");
+            }
+            drop(guard);
+            let log = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+            for secret in ["Probe-secret-9", "mirror.internal.example"] {
+                assert!(!log.contains(secret), "{secret} in the log: {log}");
+            }
+            if log.contains("returning 429") {
+                logged = true;
+                break;
+            }
+        }
+        assert!(logged, "the rate limit is logged");
     }
 }

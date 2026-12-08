@@ -24,7 +24,7 @@ use crate::AppState;
 #[openapi(
     info(
         title = "Nora",
-        version = "1.4.13",
+        version = "1.4.14",
         description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, CPAN, and Composer",
         license(name = "MIT"),
         contact(name = "The NORA Authors", url = "https://getnora.dev")
@@ -113,6 +113,7 @@ use crate::AppState;
         // NuGet
         crate::openapi::nuget_service_index,
         crate::openapi::nuget_download,
+        crate::openapi::nuget_push,
         // Pub (Dart/Flutter)
         crate::openapi::pub_package_list,
         crate::openapi::pub_archive_download,
@@ -979,6 +980,31 @@ pub async fn nuget_service_index() {}
     )
 )]
 pub async fn nuget_download() {}
+
+/// Push a NuGet package
+///
+/// `dotnet nuget push`: a multipart form whose one field is the `.nupkg`. Served only with
+/// `nuget.push = true`; the key of `-k` is read from `X-NuGet-ApiKey`, and without one the answer
+/// is 401 with a Basic challenge. The id and version are the package's `.nuspec`'s, and the id
+/// must be one NORA already hosts. `DELETE` and `POST` answer 405.
+#[utoipa::path(
+    put,
+    path = "/nuget/api/v2/package/",
+    tag = "nuget",
+    responses(
+        (status = 201, description = "Version recorded as these bytes"),
+        (status = 200, description = "Version already recorded as these same bytes"),
+        (status = 400, description = "Not a NuGet package, or not a multipart form"),
+        (status = 401, description = "No credentials, or a key NORA does not know"),
+        (status = 403, description = "No role that writes, an id NORA does not host, or one outside the caller's namespace scope"),
+        (status = 405, description = "DELETE or POST: a pushed version is never removed or replaced"),
+        (status = 408, description = "The package was not sent within `nuget.push_limits`"),
+        (status = 409, description = "Version already recorded as other bytes, which stay"),
+        (status = 413, description = "Package larger than `nuget.push_limits.max_size`"),
+        (status = 503, description = "Every push slot is taken (Retry-After), or the store failed")
+    )
+)]
+pub async fn nuget_push() {}
 
 // -------------------- Pub (Dart/Flutter) --------------------
 
