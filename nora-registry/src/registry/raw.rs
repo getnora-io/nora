@@ -346,6 +346,8 @@ async fn fill(
     rest: &str,
 ) -> Result<(), Refusal> {
     let url = upstream_url(entry.url(), rest).ok_or(Refusal::BadUrl)?;
+    // The breaker is the prefix's own, named by the prefix: its key is a `/metrics` label.
+    let prefix = path.split_once('/').map_or(path, |(prefix, _)| prefix);
     let limit = state.config.raw.max_file_size;
     let response = proxy_fetch_response(
         &state.http_client,
@@ -357,7 +359,7 @@ async fn fill(
         entry.auth().map(UpstreamAuth::Basic),
         (
             &state.circuit_breaker,
-            BreakerScope::upstream(crate::registry_type::RegistryType::Raw, entry.url()),
+            BreakerScope::named(crate::registry_type::RegistryType::Raw, prefix),
         ),
     )
     .await
@@ -3259,6 +3261,72 @@ mod proxy_tests {
             );
         }
         assert_eq!(temp_files(&ctx), 0);
+    }
+
+    /// The breaker of a proxied prefix is keyed by the prefix, the name already in request paths:
+    /// its key is a label on `/metrics`, and the upstream's URL is never one.
+    #[tokio::test]
+    async fn a_raw_upstream_breaker_is_named_by_its_prefix_not_its_url() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |cfg| cfg.circuit_breaker.enabled = true);
+
+        let resp = send(&ctx.app, Method::GET, "/raw/up/down.bin", "").await;
+        assert!(resp.status().is_server_error(), "{}", resp.status());
+
+        let keys = ctx.state.circuit_breaker.keys();
+        assert!(keys.contains(&"raw:up".to_string()), "{keys:?}");
+        let address = upstream.address().to_string();
+        assert!(
+            !keys.iter().any(|k| k.contains(&address)),
+            "no breaker key names the upstream's address: {keys:?}"
+        );
+    }
+
+    /// Each proxied prefix has its own breaker: one upstream that keeps failing opens its
+    /// prefix's breaker, and a file under another prefix is still fetched.
+    #[tokio::test]
+    async fn an_open_breaker_of_one_prefix_leaves_another_prefix_served() {
+        let down = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&down)
+            .await;
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/f.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"other".to_vec()))
+            .expect(1)
+            .mount(&up)
+            .await;
+        let other = up.uri();
+        let ctx = proxied(&down.uri(), move |cfg| {
+            cfg.circuit_breaker.enabled = true;
+            cfg.circuit_breaker.failure_threshold = 2;
+            cfg.circuit_breaker.reset_timeout = 3600;
+            cfg.raw
+                .proxies
+                .insert("ok".into(), crate::config::RepoProxyEntry::Simple(other));
+        });
+
+        for n in 0..3 {
+            let resp = send(&ctx.app, Method::GET, &format!("/raw/up/{n}.bin"), "").await;
+            assert!(resp.status().is_server_error(), "{}", resp.status());
+        }
+        let resp = send(&ctx.app, Method::GET, "/raw/up/next.bin", "").await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the failing prefix's breaker is open"
+        );
+
+        let resp = send(&ctx.app, Method::GET, "/raw/ok/f.bin", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"other");
+        up.verify().await;
     }
 
     #[tokio::test]
