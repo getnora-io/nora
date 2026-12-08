@@ -5313,9 +5313,12 @@ mod repo_proxy_upstream_429 {
                         cfg.rpm.proxies.extend(proxies);
                     }
                 });
-                // A served request and a rate-limited one, then the metrics an anonymous client reads.
+                // A served request and a rate-limited one, for a package and for metadata, then
+                // the metrics an anonymous client reads.
                 assert_eq!(get(&ctx, &f.url("b", f.package)).await.0, StatusCode::OK);
+                assert_eq!(get(&ctx, &f.url("b", f.metadata)).await.0, StatusCode::OK);
                 get(&ctx, &f.url("a", f.package)).await;
+                get(&ctx, &f.url("a", f.metadata)).await;
                 let (status, _, _, metrics) = get(&ctx, "/metrics").await;
                 assert_eq!(status, StatusCode::OK, "{} on={on}", f.name);
                 // The registry of metrics is the process's, shared with other tests whose mock
