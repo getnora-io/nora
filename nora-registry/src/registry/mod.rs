@@ -5318,14 +5318,20 @@ mod repo_proxy_upstream_429 {
                 get(&ctx, &f.url("a", f.package)).await;
                 let (status, _, _, metrics) = get(&ctx, "/metrics").await;
                 assert_eq!(status, StatusCode::OK, "{} on={on}", f.name);
-                for mirror in [a_up.uri(), b_up.uri()] {
-                    let host = mirror.trim_start_matches("http://");
-                    assert!(
-                        !metrics.contains(host),
-                        "{} on={on}: /metrics names {host}",
-                        f.name
-                    );
-                }
+                // The registry of metrics is the process's, shared with other tests whose mock
+                // upstreams may reuse these ports: what this format may not have is a breaker
+                // label of its own that carries an address.
+                let named = format!("registry=\"{}:", f.name);
+                assert!(
+                    !metrics.contains(&named),
+                    "{} on={on}: /metrics names a mirror: {}",
+                    f.name,
+                    metrics
+                        .lines()
+                        .filter(|l| l.contains(&named))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
                 ctx.state.circuit_breaker.open_for_test(f.name);
                 // A package of `b` not asked before: its upstream is behind the format's breaker.
                 let fresh = f.package.replace("probe", "other");
