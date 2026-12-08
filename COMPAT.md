@@ -265,7 +265,7 @@ Caching proxy for api.nuget.org. Service index URLs are rewritten to point throu
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Service index (`/v3/index.json`) | Full | `@id` URLs rewritten to NORA |
-| Registration index | Full | TTL-cached |
+| Registration index | Full | TTL-cached. Advertised as `RegistrationsBaseUrl/3.6.0`, the gzip-compressed registration resource, so every answer is gzip-encoded (`Content-Encoding: gzip`), also to `Accept-Encoding: identity` — as api.nuget.org answers its `registration5-gz-semver2` (#1390). NuGet clients read it; a plain HTTP client needs `curl --compressed` or another gzip-aware reader |
 | Version list (flat container) | Full | TTL-cached |
 | `.nupkg` download | Full | Immutable cache |
 | `.nuspec` download | Full | Immutable cache |
