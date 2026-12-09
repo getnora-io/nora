@@ -494,17 +494,25 @@ async fn handle_request(
         // so the date is readable on this same request) — gated on trust,
         // namespace-safe, best-effort. Mirrors Cargo's `ensure_cargo_metadata_cached`
         // and PyPI's `ensure_pypi_dates_cached`.
-        if state.config.server.trust_upstream_dates {
-            ensure_npm_metadata_cached(&state, &package_name).await;
-        }
+        let primed = match state.config.server.trust_upstream_dates {
+            true => ensure_npm_metadata_cached(&state, &package_name).await,
+            false => None,
+        };
         let meta_key = packument_key_for_reading(&state.storage, &package_name).await;
-        extract_npm_publish_date(
-            &state.storage,
-            &meta_key,
-            ver,
-            state.config.server.trust_upstream_dates,
-        )
-        .await
+        match primed {
+            // The self-prime already read and verified this copy, so parse its bytes instead of
+            // reading storage again.
+            Some((key, data)) if key == meta_key => publish_date_in(&data, ver),
+            _ => {
+                extract_npm_publish_date(
+                    &state.storage,
+                    &meta_key,
+                    ver,
+                    state.config.server.trust_upstream_dates,
+                )
+                .await
+            }
+        }
     } else {
         None
     };
@@ -3522,25 +3530,34 @@ async fn migrate_embedded_packument(
 /// Namespace-safe: an internal-namespace package is never fetched upstream
 /// (#68). Mirrors Cargo's `ensure_cargo_metadata_cached` and PyPI's
 /// `ensure_pypi_dates_cached`.
-async fn ensure_npm_metadata_cached(state: &AppState, package_name: &str) {
+///
+/// Returns the key and verified bytes of the trusted cached copy it found, so the caller reads
+/// the date from them instead of reading the copy again. Returns `None` when it fetched a new
+/// copy or found nothing to read.
+async fn ensure_npm_metadata_cached(
+    state: &AppState,
+    package_name: &str,
+) -> Option<(String, Bytes)> {
     // A published package's dates are in its own packument; nothing upstream is cached for it.
     if !matches!(
         published_state(&state.storage, package_name).await,
         Published::No
     ) {
-        return;
+        return None;
     }
     let key = upstream_packument_key(package_name);
     for cached in [key.as_str(), legacy_cache_key(package_name).as_str()] {
-        if state.storage.get(cached).await.is_ok() {
+        // `get` checks the copy against its pin and `stat` doesn't, so a copy that fails its pin
+        // is fetched again below.
+        if let Ok(data) = state.storage.get(cached).await {
             match cached_copy_trusted(state, package_name, cached, package_name, None).await {
-                Ok(true) => return,
+                Ok(true) => return Some((cached.to_string(), data)),
                 Ok(false) => {}
                 // Whether the copy is trusted cannot be told: nothing is fetched or written, and
                 // the date stays unknown (the package is held as new).
                 Err(e) => {
                     tracing::warn!(registry = "npm", package = %package_name, prefix = %format!("npm/{package_name}/versions/"), error = %e.operator_detail(), "npm: published versions not listed; release dates not fetched");
-                    return;
+                    return None;
                 }
             }
         }
@@ -3551,11 +3568,9 @@ async fn ensure_npm_metadata_cached(state: &AppState, package_name: &str) {
         crate::curation::RegistryType::Npm,
         package_name,
     ) {
-        return;
+        return None;
     }
-    let Some(upstream) = state.config.npm.route(package_name) else {
-        return;
-    };
+    let upstream = state.config.npm.route(package_name)?;
     let proxy_url = upstream.url;
     let url = format!("{}/{}", proxy_url.trim_end_matches('/'), package_name);
     if let Ok(data) = proxy_fetch(
@@ -3591,6 +3606,7 @@ async fn ensure_npm_metadata_cached(state: &AppState, package_name: &str) {
             let _ = written.await;
         }
     }
+    None
 }
 
 /// Extract publish date for a specific version from cached npm metadata.
@@ -3612,9 +3628,36 @@ async fn extract_npm_publish_date(
         return copy_time(storage, metadata_key).await;
     }
     let data = storage.get(metadata_key).await.ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&data).ok()?;
-    let date_str = json.get("time")?.get(version)?.as_str()?;
-    crate::curation::parse_iso8601_to_unix(date_str)
+    publish_date_in(&data, version)
+}
+
+/// Returns the release date of `version` from a packument's `time` object, in Unix seconds.
+/// Deserialization skips every other field instead of building a JSON tree. NORA looks up a
+/// date for every tarball download, and the tree for a large packument takes far more memory
+/// than the one date string.
+fn publish_date_in(packument: &[u8], version: &str) -> Option<i64> {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
+    /// One value in the `time` object. `Date` holds a version's date string, and `Other` matches
+    /// anything else, such as the object npm writes under `unpublished`.
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Entry<'a> {
+        Date(#[serde(borrow)] Cow<'a, str>),
+        Other(serde::de::IgnoredAny),
+    }
+    #[derive(serde::Deserialize)]
+    struct Times<'a> {
+        #[serde(borrow, default)]
+        time: HashMap<Cow<'a, str>, Entry<'a>>,
+    }
+
+    let times: Times = serde_json::from_slice(packument).ok()?;
+    match times.time.get(version)? {
+        Entry::Date(date) => crate::curation::parse_iso8601_to_unix(date),
+        Entry::Other(_) => None,
+    }
 }
 
 /// npm's abbreviated packument — `application/vnd.npm.install-v1+json`, the
@@ -5154,6 +5197,27 @@ mod integration_tests {
             Some(1579084200),
             "ISO 8601 → Unix for 2020-01-15T10:30:00Z"
         );
+    }
+
+    /// `publish_date_in` reads a version's release date from the packument's `time` object and
+    /// skips every other field. It parses an escaped date string, and returns `None` for a missing
+    /// version, a missing `time` object, or a malformed packument.
+    #[test]
+    fn a_release_date_is_read_from_the_time_object() {
+        let packument = br#"{
+            "name": "testpkg",
+            "versions": { "1.0.0": { "description": "skipped \"unread\"" } },
+            "time": {
+                "1.0.0": "2020-01-15T10:30:00.000Z",
+                "2.0.0": "2020\u002d01\u002d15T10:30:00.000\u005a",
+                "unpublished": { "time": "2021-01-01T00:00:00.000Z", "versions": ["0.9.0"] }
+            }
+        }"#;
+        assert_eq!(super::publish_date_in(packument, "1.0.0"), Some(1579084200));
+        assert_eq!(super::publish_date_in(packument, "2.0.0"), Some(1579084200));
+        assert_eq!(super::publish_date_in(packument, "3.0.0"), None);
+        assert_eq!(super::publish_date_in(br#"{"name":"x"}"#, "1.0.0"), None);
+        assert_eq!(super::publish_date_in(b"{", "1.0.0"), None);
     }
 
     /// Cached metadata short-circuits ensure_npm_metadata_cached — no upstream
@@ -16087,10 +16151,11 @@ mod revalidation_1064_round3 {
         serde_json::to_vec(&serde_json::json!({"name": "testpkg", "versions": entries})).unwrap()
     }
 
-    /// Lead 4: a tarball of a version the cached packument does not list costs the packument one
-    /// read (the trusted copy's), as on main: the refetch does not read the object again.
+    /// Lead 4: a tarball download for a version that the cached packument doesn't list reads the
+    /// packument twice. The self-prime reads it once, then fetches a new copy from upstream. The
+    /// release-date lookup reads that new copy from storage. Writing the new copy adds no read.
     #[tokio::test]
-    async fn tarball_of_an_unlisted_version_reads_the_packument_as_main_does() {
+    async fn tarball_of_an_unlisted_version_reads_the_packument_twice() {
         let upstream = MockServer::start().await;
         mount_listing_for(&upstream, &[("1.0.0", "testpkg/-/testpkg-1.0.0.tgz")]).await;
         Mock::given(method("GET"))
@@ -16134,11 +16199,100 @@ mod revalidation_1064_round3 {
         assert_eq!(&body_bytes(resp).await[..], b"TGZ");
         ctx.state.cache_writes.settled().await;
 
-        // Measured on github/main (c5350aa) with this test: 3 reads of the packument object.
         assert_eq!(
             obs.reads() - before,
-            3,
-            "the packument is read as often as on main (3, measured on github/main c5350aa)"
+            2,
+            "the self-prime and the release-date lookup each read the packument once"
+        );
+    }
+
+    /// A tarball download for a version that the trusted cached packument lists reads the
+    /// packument once, because the release-date lookup parses the bytes that the self-prime read.
+    #[tokio::test]
+    async fn tarball_of_a_listed_version_reads_the_packument_once() {
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |_| {});
+        let cached = serde_json::json!({"name": "testpkg",
+            "versions": {"1.0.0": {"name": "testpkg", "version": "1.0.0",
+                "dist": {"tarball": "http://nora.test/npm/testpkg/-/testpkg-1.0.0.tgz"}}},
+            "time": {"1.0.0": "2020-01-01T00:00:00.000Z"}});
+        ctx.state
+            .storage
+            .put(PACKUMENT, &serde_json::to_vec(&cached).unwrap())
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("npm/testpkg/tarballs/testpkg-1.0.0.tgz", b"TGZ")
+            .await
+            .unwrap();
+        ctx.state.cache_writes.settled().await;
+        let before = obs.reads();
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg/-/testpkg-1.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"TGZ");
+        ctx.state.cache_writes.settled().await;
+
+        assert_eq!(
+            obs.reads() - before,
+            1,
+            "the release-date lookup should reuse the self-prime's read (main reads the packument twice)"
+        );
+    }
+
+    /// The date the release-date lookup parses from the self-prime's bytes decides the age gate:
+    /// a version the trusted cached packument lists as published an hour ago is held by a
+    /// seven-day `min_release_age`, and the packument is still read once.
+    #[tokio::test]
+    async fn tarball_of_a_young_listed_version_is_held_by_the_date_in_the_self_primes_bytes() {
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+            cfg.curation.mode = crate::config::CurationMode::Enforce;
+            cfg.curation.min_release_age = Some("7d".to_string());
+        });
+        let an_hour_ago =
+            crate::datetime::UtcTime::from_unix(crate::datetime::UtcTime::now().unix() - 3600, 0)
+                .unwrap();
+        let cached = serde_json::json!({"name": "testpkg",
+            "versions": {"1.0.0": {"name": "testpkg", "version": "1.0.0",
+                "dist": {"tarball": "http://nora.test/npm/testpkg/-/testpkg-1.0.0.tgz"}}},
+            "time": {"1.0.0": an_hour_ago.rfc3339()}});
+        ctx.state
+            .storage
+            .put(PACKUMENT, &serde_json::to_vec(&cached).unwrap())
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("npm/testpkg/tarballs/testpkg-1.0.0.tgz", b"TGZ")
+            .await
+            .unwrap();
+        ctx.state.cache_writes.settled().await;
+        let before = obs.reads();
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg/-/testpkg-1.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("min-release-age"), "{body}");
+        ctx.state.cache_writes.settled().await;
+
+        assert_eq!(
+            obs.reads() - before,
+            1,
+            "the age gate reads the date from the self-prime's bytes"
         );
     }
 
