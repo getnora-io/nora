@@ -60,6 +60,7 @@ mod metrics;
 mod migrate;
 mod mirror;
 mod openapi;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod process_limits;
 mod proxy_coalesce;
 mod rate_limit;
