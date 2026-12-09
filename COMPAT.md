@@ -201,8 +201,10 @@ release path to a second host name), `raw.max_file_size` 1 MiB. With both client
   one upstream `GET` without `Range` for the whole file, then 206 to the client.
 - A 2 MiB file: one upstream `GET`, 413 to the client, nothing stored.
 - A file the upstream answers 404: one upstream `GET`, 404 to the client, nothing stored.
-- A release path that redirects: one `GET` to the first host, one to the second host name; the
-  client gets 200 and the file, no `Location`.
+- A release path that redirects to a second host name (`localhost` here, named in
+  `server.upstream_inside_hosts`): one `GET` to the first host, one to the second; the client gets
+  200 and the file, no `Location`. Without that entry the redirect is refused: 502, one upstream
+  `GET`, nothing stored, a warning naming the refused host.
 
 With curl 7.88.1 and `github = "https://github.com"`, a GitHub release asset
 (`/raw/github/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz.sha256`,
@@ -214,7 +216,8 @@ second `GET` is the same file from storage.
 - A stored file is immutable: it is never fetched again unless it is deleted, and never
   revalidated.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
-  file, never the `Location`.
+  file, never the `Location`. As for every upstream, a hop to an inside address that the
+  operator did not name is refused with 502 (#1379).
 - `raw.max_file_size` applies: a larger upstream file is answered 413 and not stored.
   `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds one download.
 - An upstream 404 is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
