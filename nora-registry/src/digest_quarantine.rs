@@ -13,12 +13,14 @@
 
 use crate::datetime::now_unix;
 use crate::log_redact::RecordedUrl;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tracing::{error, info, warn};
 
 use axum::http::{header, HeaderName, StatusCode};
@@ -124,76 +126,113 @@ impl QuarantineStatus {
 /// writes (record) take an exclusive lock with double-check pattern.
 pub struct DigestStore {
     entries: RwLock<HashMap<String, DigestEntry>>,
+    ledger: Arc<Ledger>,
+}
+
+/// The append side of `quarantine.jsonl`: the one place entries are appended.
+///
+/// Appends take `state` for the whole write, so lines of different entries never
+/// interleave whatever the filesystem does with concurrent `O_APPEND` writes; each
+/// append is one `write_all` of whole lines. An entry whose append failed stays in
+/// `unwritten` and is written ahead of the next append.
+struct Ledger {
     path: PathBuf,
+    state: Mutex<LedgerState>,
+    /// Set while `state.unwritten` holds lines; read without the lock on every
+    /// `record` and `check`, which then retry the append.
+    has_unwritten: AtomicBool,
+    /// A retry is already queued: one at a time, however many requests see `has_unwritten`.
+    retry_queued: AtomicBool,
+}
+
+#[derive(Default)]
+struct LedgerState {
+    /// Lines (without the newline) not yet on disk because their append failed.
+    unwritten: Vec<String>,
+    /// The last append failed and may have left a torn line without its newline.
+    torn: bool,
 }
 
 impl DigestStore {
     /// Load existing entries from JSONL, prune stale (>90d), compact file.
     ///
-    /// Fail-open: corrupt lines are skipped, missing file → empty store.
+    /// Fail-open: corrupt lines are skipped, missing file → empty store. A line holding
+    /// several entries (appends that met in versions before the ledger lock) yields each
+    /// of them. The file is compacted only after it was read to the end: a read error
+    /// leaves it as it is, so an I/O failure cannot erase entries it did not read.
     pub fn load(storage_path: &str) -> Self {
         let path = PathBuf::from(storage_path).join("quarantine.jsonl");
         let mut entries = HashMap::new();
+        // Whether the file is known to end with a whole line: not after a failed read or
+        // compaction, which may leave a torn last entry for the first append to end.
+        let mut whole_lines = true;
 
-        if path.exists() {
-            match File::open(&path) {
-                Ok(file) => {
-                    let reader = BufReader::new(file);
-                    let now = now_unix();
-                    let cutoff = now - PRUNE_TTL_SECS;
-                    let mut skipped = 0u32;
+        match File::open(&path) {
+            Ok(file) => {
+                let now = now_unix();
+                let cutoff = now - PRUNE_TTL_SECS;
+                let mut skipped = 0u32;
+                let mut read_to_end = true;
 
-                    for line in reader.lines() {
-                        let line = match line {
-                            Ok(l) => l,
-                            Err(e) => {
-                                warn!(error = %e, "Skipping unreadable quarantine line");
-                                skipped += 1;
-                                continue;
-                            }
-                        };
-                        if line.trim().is_empty() {
-                            continue;
+                for raw in BufReader::new(file).split(b'\n') {
+                    let raw = match raw {
+                        Ok(raw) => raw,
+                        Err(e) => {
+                            error!(
+                                path = %path.display(),
+                                error = %e,
+                                "Failed to read quarantine file, keeping it as it is (fail-open)"
+                            );
+                            read_to_end = false;
+                            break;
                         }
-                        match serde_json::from_str::<DigestEntry>(&line) {
-                            // A line written before the credential was masked is read masked,
-                            // and loses it in the rewrite below.
-                            Ok(entry) => {
-                                if entry.first_seen >= cutoff {
-                                    let key = format!("{}:{}", entry.registry, entry.digest);
-                                    entries.entry(key).or_insert(entry);
-                                }
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "Skipping unparsable quarantine entry");
-                                skipped += 1;
-                            }
+                    };
+                    if raw.trim_ascii().is_empty() {
+                        continue;
+                    }
+                    let (found, damaged) = parse_ledger_line(&raw);
+                    if damaged {
+                        warn!(
+                            recovered = found.len(),
+                            "Skipping unparsable quarantine entry"
+                        );
+                        skipped += 1;
+                    }
+                    // A line written before the credential was masked is read masked,
+                    // and loses it in the rewrite below.
+                    for entry in found {
+                        if entry.first_seen >= cutoff {
+                            let key = format!("{}:{}", entry.registry, entry.digest);
+                            entries.entry(key).or_insert(entry);
                         }
                     }
+                }
 
-                    info!(
-                        path = %path.display(),
-                        entries = entries.len(),
-                        skipped = skipped,
-                        "Quarantine store loaded"
-                    );
-                }
-                Err(e) => {
-                    error!(
-                        path = %path.display(),
-                        error = %e,
-                        "Failed to open quarantine file, starting empty (fail-open)"
-                    );
-                }
+                info!(
+                    path = %path.display(),
+                    entries = entries.len(),
+                    skipped = skipped,
+                    "Quarantine store loaded"
+                );
+
+                // Compact: atomic rewrite removes duplicates and pruned entries, and
+                // puts every entry of a glued line on its own line.
+                whole_lines = read_to_end && atomic_rewrite(&path, &entries);
             }
-
-            // Compact: atomic rewrite removes duplicates and pruned entries
-            atomic_rewrite(&path, &entries);
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                whole_lines = false;
+                error!(
+                    path = %path.display(),
+                    error = %e,
+                    "Failed to open quarantine file, starting empty and keeping it as it is (fail-open)"
+                );
+            }
         }
 
         Self {
             entries: RwLock::new(entries),
-            path,
+            ledger: Arc::new(Ledger::new(path, !whole_lines)),
         }
     }
 
@@ -202,7 +241,7 @@ impl DigestStore {
         let path = PathBuf::from(storage_path).join("quarantine.jsonl");
         Self {
             entries: RwLock::new(HashMap::new()),
-            path,
+            ledger: Arc::new(Ledger::new(path, false)),
         }
     }
 
@@ -224,6 +263,7 @@ impl DigestStore {
     ) -> DigestEntry {
         let key = format!("{}:{}", registry, digest);
 
+        self.ledger.retry_unwritten();
         // Fast path: read lock
         {
             let entries = self.entries.read();
@@ -247,7 +287,7 @@ impl DigestStore {
         };
 
         entries.insert(key, entry.clone());
-        append_jsonl(&self.path, &entry);
+        append_jsonl(&self.ledger, &entry);
         entry
     }
 
@@ -261,6 +301,7 @@ impl DigestStore {
     /// Check quarantine status for a digest.
     #[must_use = "ignoring quarantine status may serve blocked artifacts"]
     pub fn check(&self, registry: &str, digest: &str, quarantine_secs: i64) -> QuarantineStatus {
+        self.ledger.retry_unwritten();
         let key = format!("{}:{}", registry, digest);
         let entries = self.entries.read();
 
@@ -484,58 +525,170 @@ fn quarantine_forbidden(
 // ============================================================================
 
 /// Append a single entry to the JSONL file (async via spawn_blocking).
-fn append_jsonl(path: &Path, entry: &DigestEntry) {
-    let path = path.to_path_buf();
+fn append_jsonl(ledger: &Arc<Ledger>, entry: &DigestEntry) {
     let json = match serde_json::to_string(entry) {
         Ok(j) => j,
         Err(_) => return,
     };
+    let ledger = Arc::clone(ledger);
+    tokio::task::spawn_blocking(move || ledger.append(Some(json)));
+}
 
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+impl Ledger {
+    /// `torn`: the file may end in a torn entry, so the first append starts a new line.
+    fn new(path: PathBuf, torn: bool) -> Self {
+        Self {
+            path,
+            state: Mutex::new(LedgerState {
+                unwritten: Vec::new(),
+                torn,
+            }),
+            has_unwritten: AtomicBool::new(false),
+            retry_queued: AtomicBool::new(false),
+        }
     }
 
-    tokio::task::spawn_blocking(move || {
-        match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", json);
-                let _ = file.flush();
+    /// Retry the lines a failed append left unwritten, without waiting for the next new
+    /// entry: a digest already in memory is not appended again, so its own retry must not
+    /// depend on another digest arriving before the next restart.
+    fn retry_unwritten(self: &Arc<Self>) {
+        if !self.has_unwritten.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .retry_queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let ledger = Arc::clone(self);
+        runtime.spawn_blocking(move || ledger.append(None));
+    }
+
+    /// Append `json` as one line, after any lines a failed append left unwritten. `None`
+    /// is a queued retry of those lines alone.
+    fn append(&self, json: Option<String>) {
+        let mut state = self.state.lock();
+        if json.is_none() {
+            // Cleared under the lock and before the attempt: a request that comes while it
+            // runs, or after it fails, queues the next one, and at most one waits for the lock.
+            self.retry_queued.store(false, Ordering::Release);
+        }
+        state.unwritten.extend(json);
+        if state.unwritten.is_empty() {
+            return;
+        }
+        let mut buf = String::new();
+        if state.torn {
+            // End a torn line, so the entries written now start on their own line.
+            buf.push('\n');
+        }
+        for line in &state.unwritten {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+        let written = self
+            .path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+            })
+            .and_then(|mut file| file.write_all(buf.as_bytes()));
+        match written {
+            Ok(()) => {
+                state.unwritten.clear();
+                state.torn = false;
+                self.has_unwritten.store(false, Ordering::Release);
             }
             Err(e) => {
+                state.torn = true;
+                self.has_unwritten.store(true, Ordering::Release);
                 error!(
-                    path = %path.display(),
+                    path = %self.path.display(),
                     error = %e,
-                    "Failed to append quarantine entry (fail-open)"
+                    unwritten = state.unwritten.len(),
+                    "Failed to append quarantine entry, keeping it for the next append (fail-open)"
                 );
             }
         }
-    });
+    }
+}
+
+/// Every entry in one ledger line, and whether the line held anything else.
+///
+/// A line normally holds one entry. Versions before the ledger lock could write two
+/// appends into one line, and a failed append can leave a torn entry with the next
+/// one stuck to it; each whole entry in such a line is read from the `{` it starts
+/// at. Inside a JSON string a quote is escaped, so no entry is read out of a value.
+/// The line is read as bytes: bytes of a torn append that are not UTF-8 cost only the
+/// entry they are in, and an entry with such bytes in a field is not read at all.
+fn parse_ledger_line(line: &[u8]) -> (Vec<DigestEntry>, bool) {
+    if let Ok(entry) = serde_json::from_slice::<DigestEntry>(line) {
+        return (vec![entry], false);
+    }
+    let mut found = Vec::new();
+    let mut damaged = false;
+    let mut pos = 0;
+    while let Some(offset) = line[pos..].iter().position(|b| *b == b'{') {
+        let start = pos + offset;
+        damaged |= !line[pos..start].trim_ascii().is_empty();
+        let mut stream = serde_json::Deserializer::from_slice(&line[start..]).into_iter();
+        match stream.next() {
+            Some(Ok(entry)) => {
+                found.push(entry);
+                pos = start + stream.byte_offset();
+            }
+            _ => {
+                damaged = true;
+                pos = start + 1;
+            }
+        }
+    }
+    damaged |= !line[pos..].trim_ascii().is_empty();
+    (found, damaged)
 }
 
 /// Rewrite JSONL atomically: write temp file → fsync → rename.
 ///
-/// Crash-safe: partial write leaves the old file intact.
-fn atomic_rewrite(path: &Path, entries: &HashMap<String, DigestEntry>) {
+/// Crash-safe: a failed write leaves the old file intact. Returns whether the file now
+/// holds only whole lines (rewritten or removed).
+fn atomic_rewrite(path: &Path, entries: &HashMap<String, DigestEntry>) -> bool {
     if entries.is_empty() {
-        let _ = fs::remove_file(path);
-        return;
+        return match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == ErrorKind::NotFound,
+        };
     }
 
     let tmp_path = path.with_extension("jsonl.tmp");
 
     match File::create(&tmp_path) {
         Ok(mut file) => {
+            let mut buf = String::new();
             for entry in entries.values() {
                 if let Ok(json) = serde_json::to_string(entry) {
-                    let _ = writeln!(file, "{}", json);
+                    buf.push_str(&json);
+                    buf.push('\n');
                 }
             }
-            if file.flush().is_ok() && file.sync_all().is_ok() {
-                if let Err(e) = fs::rename(&tmp_path, path) {
-                    error!(error = %e, "Failed to rename quarantine temp file");
-                    let _ = fs::remove_file(&tmp_path);
+            if file.write_all(buf.as_bytes()).is_ok() && file.sync_all().is_ok() {
+                match fs::rename(&tmp_path, path) {
+                    Ok(()) => return true,
+                    Err(e) => {
+                        error!(error = %e, "Failed to rename quarantine temp file");
+                        let _ = fs::remove_file(&tmp_path);
+                    }
                 }
             } else {
+                error!("Failed to write quarantine temp file, keeping the ledger as it is");
                 let _ = fs::remove_file(&tmp_path);
             }
         }
@@ -543,6 +696,7 @@ fn atomic_rewrite(path: &Path, entries: &HashMap<String, DigestEntry>) {
             error!(error = %e, "Failed to create quarantine temp file");
         }
     }
+    false
 }
 
 // ============================================================================
@@ -553,6 +707,7 @@ fn atomic_rewrite(path: &Path, entries: &HashMap<String, DigestEntry>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use tempfile::TempDir;
 
     #[test]
@@ -1037,5 +1192,346 @@ mod tests {
                 }
             }
         }
+    }
+    /// Entries recorded at the same time from different requests all survive a restart:
+    /// each is still held after the ledger is loaded again, with the first-seen it was
+    /// recorded with, and every ledger line holds exactly one entry (what earlier versions
+    /// read after a rollback).
+    #[test]
+    fn concurrent_records_all_survive_a_restart() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_str().unwrap().to_string();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .build()
+            .unwrap();
+        let store = Arc::new(DigestStore::empty(&root));
+        let (threads, per_thread) = (16usize, 200usize);
+        let digest = |t: usize, i: usize| format!("sha256:{:04}{i:060}", t % 8);
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                let store = store.clone();
+                let handle = rt.handle().clone();
+                std::thread::spawn(move || {
+                    let _guard = handle.enter();
+                    // Two threads per digest set: the same key is recorded concurrently.
+                    (0..per_thread)
+                        .map(|i| {
+                            let d = digest(t, i);
+                            let e = store.record("npm", &d, "up", Some(now_unix() - i as i64));
+                            (d, e.first_seen)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let recorded: HashMap<String, i64> = workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect();
+        let ledger = tmp.path().join("quarantine.jsonl");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let appended =
+            |t: &str| t.matches("sha256:").count() >= recorded.len() && t.ends_with('\n');
+        while !std::fs::read_to_string(&ledger).is_ok_and(|t| appended(&t)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "appends never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(rt);
+        let written = std::fs::read_to_string(&ledger).unwrap();
+        let reloaded = DigestStore::load(&root);
+        let entries = reloaded.entries.read();
+        let lost: Vec<&String> = recorded
+            .iter()
+            .filter(|(d, first_seen)| {
+                entries.get(&format!("npm:{d}")).map(|e| e.first_seen) != Some(**first_seen)
+            })
+            .map(|(d, _)| d)
+            .collect();
+        let lines: Vec<&str> = written.lines().collect();
+        let not_one = lines
+            .iter()
+            .filter(|l| serde_json::from_str::<DigestEntry>(l).is_err())
+            .count();
+        assert!(
+            lost.is_empty() && not_one == 0 && lines.len() == recorded.len(),
+            "{} of {} entries lost or changed on reload, {} of {} lines not one entry; first lost: {:?}",
+            lost.len(),
+            recorded.len(),
+            not_one,
+            lines.len(),
+            lost.first()
+        );
+    }
+
+    /// A ledger line as the store writes it (fields in declaration order).
+    fn ledger_line(digest: &str, first_seen: i64, upstream: &str) -> String {
+        serde_json::to_string(&DigestEntry {
+            registry: "docker".to_string(),
+            digest: digest.to_string(),
+            first_seen,
+            upstream: RecordedUrl::new(upstream),
+        })
+        .unwrap()
+    }
+
+    /// A ledger line holding several entries — written by an earlier version when two appends
+    /// met — yields all of them; a torn or damaged entry loses only itself.
+    #[test]
+    fn load_reads_every_entry_of_a_line_holding_several() {
+        let now = now_unix();
+        let (a, b, c) = (
+            ledger_line("sha256:a", now - 10, "https://a.example"),
+            ledger_line("sha256:b", now - 20, "https://b.example"),
+            ledger_line("sha256:c", now - 30, "https://c.example"),
+        );
+        let quoted = ledger_line(
+            "sha256:q",
+            now - 40,
+            r#"https://q.example/?x={"registry":"docker","digest":"sha256:z","first_seen":1,"upstream":"u"}"#,
+        );
+        // Keys in another order than the store writes them.
+        let sorted = serde_json::json!({
+            "upstream": "https://s.example", "first_seen": now - 50, "registry": "docker", "digest": "sha256:s",
+        })
+        .to_string();
+        let torn_utf8 = [&a.as_bytes()[..a.len() / 2], &[0xe2, 0x82][..]].concat();
+        let bad_byte_in_field = a.replacen("sha256:a", "sha256:\u{1}", 1).into_bytes();
+        let bad_byte_in_field: Vec<u8> = bad_byte_in_field
+            .into_iter()
+            .map(|x| if x == 1 { 0xff } else { x })
+            .collect();
+        let bytes = |parts: &[&[u8]]| parts.concat();
+        let n = b"\n".as_slice();
+        let cases: Vec<(&str, Vec<u8>, Vec<&str>)> = vec![
+            (
+                "two in a line",
+                bytes(&[a.as_bytes(), b.as_bytes(), n, n]),
+                vec!["sha256:a", "sha256:b"],
+            ),
+            (
+                "three in a line",
+                bytes(&[a.as_bytes(), b.as_bytes(), c.as_bytes(), n, n, n]),
+                vec!["sha256:a", "sha256:b", "sha256:c"],
+            ),
+            (
+                "glued after a whole line",
+                bytes(&[c.as_bytes(), n, a.as_bytes(), b.as_bytes(), n, n]),
+                vec!["sha256:a", "sha256:b", "sha256:c"],
+            ),
+            (
+                "torn last entry",
+                bytes(&[a.as_bytes(), n, &b.as_bytes()[..b.len() / 2]]),
+                vec!["sha256:a"],
+            ),
+            (
+                "whole entry stuck to a torn one",
+                bytes(&[
+                    &a.as_bytes()[..a.len() / 2],
+                    b.as_bytes(),
+                    n,
+                    c.as_bytes(),
+                    n,
+                ]),
+                vec!["sha256:b", "sha256:c"],
+            ),
+            (
+                "whole entry stuck to torn bytes that are not UTF-8",
+                bytes(&[&torn_utf8, b.as_bytes(), n]),
+                vec!["sha256:b"],
+            ),
+            (
+                "whole entry followed by a torn one in the same line",
+                bytes(&[b.as_bytes(), &c.as_bytes()[..c.len() / 2], n]),
+                vec!["sha256:b"],
+            ),
+            (
+                "a byte that is not UTF-8 inside a field",
+                bytes(&[&bad_byte_in_field, n, b.as_bytes(), n]),
+                vec!["sha256:b"],
+            ),
+            (
+                "a line with no entry",
+                bytes(&[b"not json", n, a.as_bytes(), n]),
+                vec!["sha256:a"],
+            ),
+            (
+                "marker inside a value",
+                bytes(&[quoted.as_bytes(), n, a.as_bytes(), n]),
+                vec!["sha256:a", "sha256:q"],
+            ),
+            (
+                "marker inside a value of a glued line",
+                bytes(&[a.as_bytes(), quoted.as_bytes(), n, n]),
+                vec!["sha256:a", "sha256:q"],
+            ),
+            (
+                "glued with keys in another order",
+                bytes(&[a.as_bytes(), sorted.as_bytes(), n, n]),
+                vec!["sha256:a", "sha256:s"],
+            ),
+        ];
+        for (name, text, expected) in cases {
+            let tmp = TempDir::new().unwrap();
+            std::fs::write(tmp.path().join("quarantine.jsonl"), &text).unwrap();
+            let store = DigestStore::load(tmp.path().to_str().unwrap());
+            let entries = store.entries.read();
+            let mut loaded: Vec<&str> = entries.values().map(|e| e.digest.as_str()).collect();
+            loaded.sort_unstable();
+            assert_eq!(
+                loaded,
+                expected,
+                "{name}: {}",
+                String::from_utf8_lossy(&text)
+            );
+            for entry in entries.values() {
+                let original: DigestEntry = [&a, &b, &c, &quoted, &sorted]
+                    .into_iter()
+                    .map(|l| serde_json::from_str::<DigestEntry>(l).unwrap())
+                    .find(|o| o.digest == entry.digest)
+                    .unwrap();
+                assert_eq!(
+                    (&entry.registry, entry.first_seen, entry.upstream.as_str()),
+                    (
+                        &original.registry,
+                        original.first_seen,
+                        original.upstream.as_str()
+                    ),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// Loading a ledger with glued lines rewrites it one entry per line, which any earlier
+    /// version reads in full after a rollback.
+    #[test]
+    fn load_rewrites_glued_lines_one_entry_per_line() {
+        let now = now_unix();
+        let tmp = TempDir::new().unwrap();
+        let ledger = tmp.path().join("quarantine.jsonl");
+        let (a, b) = (
+            ledger_line("sha256:a", now, "https://a.example"),
+            ledger_line("sha256:b", now, "https://b.example"),
+        );
+        std::fs::write(&ledger, format!("{a}{b}\n\n")).unwrap();
+        let store = DigestStore::load(tmp.path().to_str().unwrap());
+        assert_eq!(store.len(), 2);
+        let written = std::fs::read_to_string(&ledger).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        for line in lines {
+            serde_json::from_str::<DigestEntry>(line).unwrap();
+        }
+    }
+
+    /// An append that fails (the ledger cannot be opened) keeps its entry and writes it once
+    /// the ledger can be written again — on the next request for any digest, also the same one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_append_is_written_by_the_next_request() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_str().unwrap().to_string();
+        let ledger = tmp.path().join("quarantine.jsonl");
+        std::fs::create_dir(&ledger).unwrap();
+        let store = DigestStore::empty(&root);
+        let entry = store.record("docker", "sha256:a", "https://a.example", None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !store.ledger.has_unwritten.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the append never failed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::remove_dir(&ledger).unwrap();
+        while !std::fs::read_to_string(&ledger).is_ok_and(|t| t.contains("sha256:a")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the entry was never written"
+            );
+            let _ = store.check("docker", "sha256:a", 3600);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let reloaded = DigestStore::load(&root);
+        let entries = reloaded.entries.read();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries["docker:sha256:a"].first_seen, entry.first_seen);
+    }
+
+    /// A ledger that cannot be read is left as it is: the store starts without it, and the
+    /// next start that can read it has every entry.
+    #[test]
+    fn an_unreadable_ledger_is_not_rewritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let ledger = tmp.path().join("quarantine.jsonl");
+        let text = format!(
+            "{}\n",
+            ledger_line("sha256:a", now_unix(), "https://a.example")
+        );
+        std::fs::write(&ledger, &text).unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&ledger).is_ok() {
+            // Running as root: permissions do not stop the read.
+            return;
+        }
+        let store = DigestStore::load(tmp.path().to_str().unwrap());
+        assert!(store.is_empty());
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), text);
+    }
+
+    /// A compaction that cannot write its temp file leaves the ledger as it is, glued lines
+    /// included, so the next start reads them again.
+    #[test]
+    fn a_failed_compaction_keeps_the_ledger() {
+        let now = now_unix();
+        let tmp = TempDir::new().unwrap();
+        let ledger = tmp.path().join("quarantine.jsonl");
+        let text = format!(
+            "{}{}\n\n",
+            ledger_line("sha256:a", now, "https://a.example"),
+            ledger_line("sha256:b", now, "https://b.example")
+        );
+        std::fs::write(&ledger, &text).unwrap();
+        std::fs::create_dir(tmp.path().join("quarantine.jsonl.tmp")).unwrap();
+        let store = DigestStore::load(tmp.path().to_str().unwrap());
+        assert_eq!(store.len(), 2);
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), text);
+    }
+
+    /// When the start could not compact a ledger ending in a torn entry, the first append
+    /// starts on a line of its own instead of joining that entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_append_after_a_failed_compaction_starts_a_line() {
+        let now = now_unix();
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_str().unwrap().to_string();
+        let ledger = tmp.path().join("quarantine.jsonl");
+        let a = ledger_line("sha256:a", now, "https://a.example");
+        let torn = ledger_line("sha256:t", now, "https://t.example");
+        std::fs::write(&ledger, format!("{a}\n{}", &torn[..torn.len() - 3])).unwrap();
+        std::fs::create_dir(tmp.path().join("quarantine.jsonl.tmp")).unwrap();
+        let store = DigestStore::load(&root);
+        store.record("docker", "sha256:b", "https://b.example", None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let landed = |t: &str| t.contains("sha256:b") && t.ends_with('\n');
+        let written = loop {
+            let text = std::fs::read_to_string(&ledger).unwrap_or_default();
+            if landed(&text) {
+                break text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the append never landed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let last = written.lines().rfind(|l| !l.is_empty()).unwrap();
+        let entry: DigestEntry = serde_json::from_str(last).unwrap();
+        assert_eq!(entry.digest, "sha256:b", "{written}");
     }
 }
