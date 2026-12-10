@@ -16296,6 +16296,57 @@ mod revalidation_1064_round3 {
         );
     }
 
+    /// The tarball path reads the release date from the copy that [`packument_key_for_reading`]
+    /// picks, even when the self-prime trusted a different copy. Here the upstream copy exists but
+    /// can't be read, so the self-prime falls back to the legacy `metadata.json`. That copy lists
+    /// `1.0.0` as published an hour ago. `packument_key_for_reading` still picks the upstream copy,
+    /// so the date is unknown. A seven-day `min_release_age` then leaves the version to the digest
+    /// quarantine, which is off here, so the request returns 200. With the legacy copy's date, it
+    /// would return 403.
+    #[tokio::test]
+    async fn tarball_reads_the_date_from_the_upstream_copy_when_the_self_prime_falls_back_to_legacy(
+    ) {
+        let obs = observed(None);
+        let ctx = create_test_context_with_storage_and_config(store_of(&obs), |cfg| {
+            cfg.curation.mode = crate::config::CurationMode::Enforce;
+            cfg.curation.min_release_age = Some("7d".to_string());
+        });
+        let an_hour_ago =
+            crate::datetime::UtcTime::from_unix(crate::datetime::UtcTime::now().unix() - 3600, 0)
+                .unwrap();
+        let packument = serde_json::json!({"name": "testpkg",
+            "versions": {"1.0.0": {"name": "testpkg", "version": "1.0.0",
+                "dist": {"tarball": "http://nora.test/npm/testpkg/-/testpkg-1.0.0.tgz"}}},
+            "time": {"1.0.0": an_hour_ago.rfc3339()}});
+        let packument = serde_json::to_vec(&packument).unwrap();
+        for key in [PACKUMENT, "npm/testpkg/metadata.json"] {
+            ctx.state.storage.put(key, &packument).await.unwrap();
+        }
+        ctx.state
+            .storage
+            .put("npm/testpkg/tarballs/testpkg-1.0.0.tgz", b"TGZ")
+            .await
+            .unwrap();
+        ctx.state.cache_writes.settled().await;
+        *obs.fail_get.lock().unwrap() = Some(PACKUMENT.to_string());
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg/-/testpkg-1.0.0.tgz",
+            "",
+        )
+        .await;
+        *obs.fail_get.lock().unwrap() = None;
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "the tarball path used the legacy copy's date instead of the upstream copy that \
+             packument_key_for_reading picks"
+        );
+    }
+
     async fn mount_listing_for(server: &MockServer, files: &[(&str, &str)]) {
         let versions: Vec<&str> = files.iter().map(|(v, _)| *v).collect();
         let body = listing(server, &versions);
