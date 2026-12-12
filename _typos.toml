@@ -23,6 +23,8 @@ caf = "caf"
 tru = "tru"
 # NuGet search syntax field (`packageid:corp.lib`, #1330)
 packageid = "packageid"
+# in-toto attestation files: the release provenance `multiple.intoto.jsonl` (#1402)
+intoto = "intoto"
 
 [files]
 # nora-registry/src/ui/static/swagger-ui/: Swagger UI release files, minified, kept byte for byte (pinned in openapi.rs).
