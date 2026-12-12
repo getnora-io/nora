@@ -80,6 +80,10 @@ jobs:
       # back in fails here instead of quietly disabling the check (#979).
       - name: Lock audit self-test
         run: bash scripts/test-lock-audit.sh
+      # The provenance check runs only when a release tag is pushed; its self-test
+      # runs on every change, so a broken check is not found on a release day (#1402).
+      - name: Provenance check self-test
+        run: bash scripts/test-verify-provenance.sh
       # The maintainer scripts decide between an upgrade and a removal from an
       # argument each package format spells differently, and nothing in a build
       # notices when they get it wrong: #1035 stopped and disabled a running
@@ -293,7 +297,7 @@ jobs:
       # ── CVE scan of source tree and Cargo.lock ──────────────────────────────
       - name: Trivy — filesystem scan (Cargo.lock + source)
         if: always()
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
