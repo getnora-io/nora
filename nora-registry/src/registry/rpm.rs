@@ -891,7 +891,7 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
             }
             Err(response) => response,
         },
-        ProxiedFile::HashedRepodata => file.immutable_metadata().await,
+        ProxiedFile::HashedRepodata => file.immutable_metadata(None).await,
         ProxiedFile::Metadata => file.metadata(state.config.rpm.metadata_ttl).await,
     }
 }

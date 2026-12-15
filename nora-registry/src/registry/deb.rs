@@ -27,7 +27,9 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
+use crate::config::registry::RepoProxyEntry;
 use crate::config::UpstreamAuth;
+use crate::registry::repo_pin::Sha256Hex;
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -745,6 +747,90 @@ async fn upload(
     StatusCode::CREATED.into_response()
 }
 
+enum ProxiedFile {
+    Package,
+    ByHash(ByHash),
+    Metadata,
+}
+
+impl ProxiedFile {
+    fn of(path: &str) -> Self {
+        let lower = path.to_ascii_lowercase();
+        if let Some(by_hash) = ByHash::of(path) {
+            Self::ByHash(by_hash)
+        } else if lower.ends_with(".deb") || lower.ends_with(".udeb") {
+            Self::Package
+        } else {
+            Self::Metadata
+        }
+    }
+}
+
+pub(crate) enum ByHash {
+    Sha256(Sha256Hex),
+    Other,
+}
+
+impl ByHash {
+    pub(crate) fn of(path: &str) -> Option<Self> {
+        let mut segments = path.rsplit('/');
+        let (name, algo, by_hash) = (segments.next()?, segments.next()?, segments.next()?);
+        let hex = !name.is_empty() && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if by_hash != "by-hash" || algo.is_empty() || !hex {
+            return None;
+        }
+        match algo {
+            "SHA256" => Sha256Hex::parse(name).map(Self::Sha256),
+            _ => Some(Self::Other),
+        }
+    }
+
+    fn sha256(&self) -> Option<&Sha256Hex> {
+        match self {
+            Self::Sha256(digest) => Some(digest),
+            Self::Other => None,
+        }
+    }
+}
+
+async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path: &str) -> Response {
+    let Some(file) = proxy_file(state, repo, entry, path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match ProxiedFile::of(path) {
+        ProxiedFile::Package => file.package(state.config.deb.max_file_size).await,
+        ProxiedFile::ByHash(by_hash) => file.immutable_metadata(by_hash.sha256()).await,
+        ProxiedFile::Metadata => file.metadata(state.config.deb.metadata_ttl).await,
+    }
+}
+
+fn proxy_file<'a>(
+    state: &'a AppState,
+    repo: &str,
+    entry: &'a RepoProxyEntry,
+    path: &str,
+) -> Option<crate::registry::RepoProxyFile<'a>> {
+    let key = package_key(repo, path);
+    if !crate::registry::deb_upstream_path_ok(path)
+        || validate_storage_key(&key).is_err()
+        || path.starts_with(META_DIR)
+    {
+        return None;
+    }
+    Some(crate::registry::RepoProxyFile {
+        state,
+        registry: "deb",
+        rt: crate::registry_type::RegistryType::Deb,
+        display: format!("{repo}/{path}"),
+        key,
+        url: format!("{}/{}", entry.url().trim_end_matches('/'), path),
+        auth: entry.auth().map(UpstreamAuth::Basic),
+        timeout_secs: state.config.deb.proxy_timeout,
+        content_type: content_type(path),
+        rate_limited_upstream: state.config.deb.upstream_429_retryable.then(|| entry.url()),
+    })
+}
+
 async fn download(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -758,33 +844,7 @@ async fn download(
     // which are server-generated only for hosted repos) proxies to the
     // configured upstream. Packages are immutable; metadata is TTL-bounded.
     if let Some(entry) = state.config.deb.proxies.get(&repo) {
-        // A byte the upstream URL cuts at is no byte of a package path: refused before the upstream
-        // is asked.
-        if !crate::registry::deb_upstream_path_ok(&path) {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        let key = package_key(&repo, &path);
-        if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        let lower = path.to_ascii_lowercase();
-        let file = crate::registry::RepoProxyFile {
-            state: &state,
-            registry: "deb",
-            rt: crate::registry_type::RegistryType::Deb,
-            display: format!("{repo}/{path}"),
-            key,
-            url: format!("{}/{}", entry.url().trim_end_matches('/'), path),
-            auth: entry.auth().map(UpstreamAuth::Basic),
-            timeout_secs: state.config.deb.proxy_timeout,
-            content_type: content_type(&path),
-            rate_limited_upstream: state.config.deb.upstream_429_retryable.then(|| entry.url()),
-        };
-        return if lower.ends_with(".deb") || lower.ends_with(".udeb") {
-            file.package(state.config.deb.max_file_size).await
-        } else {
-            file.metadata(state.config.deb.metadata_ttl).await
-        };
+        return proxied_get(&state, &repo, entry, &path).await;
     }
     if path == "pubkey.gpg" {
         return match &state.signer {
@@ -2540,5 +2600,194 @@ mod url_fold {
             !upstream_paths(&up).await.is_empty(),
             "legitimate path never reached the upstream"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod inrelease_proxy_tests {
+    use crate::config::registry::RepoProxyEntry;
+    use crate::config::Config;
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage_and_config, op_counting_storage, send,
+        OpCounts, TestContext,
+    };
+    use axum::http::{Method, StatusCode};
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const INDEX_DIR: &str = "dists/bookworm/main/binary-amd64";
+
+    fn proxying(uri: String, customize: impl FnOnce(&mut Config)) -> impl FnOnce(&mut Config) {
+        move |cfg| {
+            cfg.deb.enabled = true;
+            cfg.deb.metadata_ttl = 0;
+            cfg.deb
+                .proxies
+                .insert("debian".to_string(), RepoProxyEntry::Simple(uri));
+            customize(cfg);
+        }
+    }
+
+    fn context(
+        up: &MockServer,
+        customize: impl FnOnce(&mut Config),
+    ) -> (TestContext, Arc<OpCounts>) {
+        let (storage, counts) = op_counting_storage();
+        let ctx =
+            create_test_context_with_storage_and_config(storage, proxying(up.uri(), customize));
+        (ctx, counts)
+    }
+
+    async fn serving(up: &MockServer, file: &str, body: &[u8], asked: u64) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .expect(asked)
+            .mount(up)
+            .await;
+    }
+
+    async fn asking_nothing() -> MockServer {
+        let up = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&up)
+            .await;
+        up
+    }
+
+    async fn get(ctx: &TestContext, file: &str) -> (StatusCode, Vec<u8>) {
+        let resp = send(&ctx.app, Method::GET, &format!("/deb/debian/{file}"), "").await;
+        (resp.status(), body_bytes(resp).await.to_vec())
+    }
+
+    async fn stored(ctx: &TestContext, file: &str) -> Option<Vec<u8>> {
+        ctx.state
+            .storage
+            .get(&format!("deb/debian/{file}"))
+            .await
+            .ok()
+            .map(|b| b.to_vec())
+    }
+
+    async fn store(ctx: &TestContext, file: &str, body: &[u8]) {
+        ctx.state
+            .storage
+            .put(&format!("deb/debian/{file}"), body)
+            .await
+            .unwrap();
+    }
+
+    async fn await_stored(ctx: &TestContext, file: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while stored(ctx, file).await.is_none() {
+            assert!(std::time::Instant::now() < deadline, "{file} never stored");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn digest(body: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(body))
+    }
+
+    fn by_hash(dir: &str, body: &[u8]) -> String {
+        format!("{dir}/by-hash/SHA256/{}", digest(body))
+    }
+
+    #[tokio::test]
+    async fn a_stored_by_hash_file_is_served_with_no_upstream_request() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let file = by_hash(INDEX_DIR, b"packages");
+        store(&ctx, &file, b"packages").await;
+
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"packages".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_by_hash_file_is_fetched_once_then_stored() {
+        let up = MockServer::start().await;
+        let file = by_hash(INDEX_DIR, b"packages");
+        serving(&up, &file, b"packages", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"packages".to_vec())
+        );
+        await_stored(&ctx, &file).await;
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"packages".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_by_hash_file_that_does_not_match_its_sha256_is_502_and_not_stored() {
+        let up = MockServer::start().await;
+        let file = by_hash(INDEX_DIR, b"packages");
+        serving(&up, &file, b"changed", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_GATEWAY);
+        ctx.state
+            .cache_writes
+            .finish(std::time::Duration::from_secs(5))
+            .await;
+        assert_eq!(stored(&ctx, &file).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_by_hash_file_of_another_algorithm_is_stored_as_fetched() {
+        let up = MockServer::start().await;
+        let file = format!("{INDEX_DIR}/by-hash/SHA512/{}", "ab".repeat(64));
+        serving(&up, &file, b"packages", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"packages".to_vec())
+        );
+        await_stored(&ctx, &file).await;
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"packages".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upstream_429_for_a_by_hash_file_is_429_and_nothing_is_stored() {
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+            .mount(&up)
+            .await;
+        let (ctx, _) = context(&up, |_| {});
+        let file = by_hash(INDEX_DIR, b"packages");
+
+        let resp = send(&ctx.app, Method::GET, &format!("/deb/debian/{file}"), "").await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().get("retry-after").is_some());
+        assert_eq!(stored(&ctx, &file).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_fixed_name_index_still_revalidates() {
+        let up = MockServer::start().await;
+        let file = format!("{INDEX_DIR}/Packages.xz");
+        serving(&up, &file, b"fresh", 2).await;
+        let (ctx, _) = context(&up, |_| {});
+        store(&ctx, &file, b"stored").await;
+
+        for _ in 0..2 {
+            assert_eq!(get(&ctx, &file).await, (StatusCode::OK, b"fresh".to_vec()));
+        }
     }
 }
