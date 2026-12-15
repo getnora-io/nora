@@ -3880,6 +3880,12 @@ mod repodata_proxy_tests {
             r#"<repomd><data><location href="repodata/a.xml.gz" href="repodata/b.xml.gz"/></data></repomd>"#,
             r#"<repomd><data><location xml:base="https://mirror.example/" href="repodata/a.xml.gz"/></data></repomd>"#,
             r#"<repomd><data><location href="repodata/&unknown;.xml.gz"/></data></repomd>"#,
+            r#"<repomd><data xml:base="https://mirror.example/"><location href="repodata/a.xml.gz"/></data></repomd>"#,
+            "",
+            "upstream error",
+            r#"<html><body><location href="repodata/a.xml.gz"/></body></html>"#,
+            r#"<repomd/><repomd><data><location href="repodata/a.xml.gz"/></data></repomd>"#,
+            r#"<repomd/>trailing"#,
         ] {
             keep(&ctx, body.as_bytes()).await;
             assert_eq!(
