@@ -29,7 +29,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::UpstreamAuth;
-use crate::registry::repo_pin::Sha256Hex;
+use crate::registry::repo_pin::{self, KeptIndex, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -747,8 +747,11 @@ async fn upload(
     StatusCode::CREATED.into_response()
 }
 
+const INRELEASE: &str = "InRelease";
+
 enum ProxiedFile {
     Package,
+    InRelease,
     ByHash(ByHash),
     Metadata,
 }
@@ -758,6 +761,8 @@ impl ProxiedFile {
         let lower = path.to_ascii_lowercase();
         if let Some(by_hash) = ByHash::of(path) {
             Self::ByHash(by_hash)
+        } else if path.rsplit('/').next() == Some(INRELEASE) {
+            Self::InRelease
         } else if lower.ends_with(".deb") || lower.ends_with(".udeb") {
             Self::Package
         } else {
@@ -793,12 +798,37 @@ impl ByHash {
     }
 }
 
+struct InReleaseAt<'a> {
+    repo: &'a str,
+    path: &'a str,
+}
+
+impl KeptIndex for InReleaseAt<'_> {
+    fn key(&self, digest: &Sha256Hex) -> String {
+        format!(
+            "deb/{}/{META_DIR}/inrelease/{digest}/{}",
+            self.repo, self.path
+        )
+    }
+
+    fn location(&self, digest: &Sha256Hex) -> String {
+        format!("/deb/{}/@sha256:{digest}/{}", self.repo, self.path)
+    }
+}
+
 async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path: &str) -> Response {
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     match ProxiedFile::of(path) {
         ProxiedFile::Package => file.package(state.config.deb.max_file_size).await,
+        ProxiedFile::InRelease => match file.served_metadata(state.config.deb.metadata_ttl).await {
+            Ok(served) => {
+                let index = InReleaseAt { repo, path };
+                repo_pin::keep(&state.storage, "deb", &index, served, content_type(path)).await
+            }
+            Err(response) => response,
+        },
         ProxiedFile::ByHash(by_hash) => file.immutable_metadata(by_hash.sha256()).await,
         ProxiedFile::Metadata => file.metadata(state.config.deb.metadata_ttl).await,
     }
@@ -2789,5 +2819,192 @@ mod inrelease_proxy_tests {
         for _ in 0..2 {
             assert_eq!(get(&ctx, &file).await, (StatusCode::OK, b"fresh".to_vec()));
         }
+    }
+
+    const IN_RELEASE: &str = "dists/bookworm/InRelease";
+
+    fn kept_key(body: &[u8], file: &str) -> String {
+        format!("deb/debian/.nora-meta/inrelease/{}/{file}", digest(body))
+    }
+
+    async fn kept(ctx: &TestContext, body: &[u8], file: &str) -> Option<Vec<u8>> {
+        ctx.state
+            .storage
+            .get(&kept_key(body, file))
+            .await
+            .ok()
+            .map(|b| b.to_vec())
+    }
+
+    fn location(resp: &axum::http::Response<axum::body::Body>) -> Option<String> {
+        resp.headers()
+            .get("content-location")
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn a_live_inrelease_is_kept_and_names_its_pin_on_a_hit_a_fetch_and_a_stale_serve() {
+        let hit = asking_nothing().await;
+        let (hit_ctx, _) = context(&hit, |cfg| cfg.deb.metadata_ttl = 3600);
+        store(&hit_ctx, IN_RELEASE, b"Suite: hit").await;
+        let fetched = MockServer::start().await;
+        serving(&fetched, IN_RELEASE, b"Suite: fetched", 1).await;
+        let (fetch_ctx, _) = context(&fetched, |_| {});
+        let down = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&down)
+            .await;
+        let (stale_ctx, _) = context(&down, |_| {});
+        store(&stale_ctx, IN_RELEASE, b"Suite: stale").await;
+
+        for (ctx, body, stale) in [
+            (&hit_ctx, &b"Suite: hit"[..], false),
+            (&fetch_ctx, b"Suite: fetched", false),
+            (&stale_ctx, b"Suite: stale", true),
+        ] {
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                &format!("/deb/debian/{IN_RELEASE}"),
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get("x-nora-stale").is_some(), stale);
+            assert_eq!(
+                location(&resp),
+                Some(format!("/deb/debian/@sha256:{}/{IN_RELEASE}", digest(body)))
+            );
+            assert_eq!(&body_bytes(resp).await[..], body);
+            assert_eq!(kept(ctx, body, IN_RELEASE).await.as_deref(), Some(body));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flat_repo_inrelease_is_kept_for_both_request_forms() {
+        let up = MockServer::start().await;
+        serving(&up, "InRelease", b"Suite: flat", 2).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        for file in ["InRelease", "./InRelease"] {
+            let resp = send(&ctx.app, Method::GET, &format!("/deb/debian/{file}"), "").await;
+            assert_eq!(
+                location(&resp),
+                Some(format!(
+                    "/deb/debian/@sha256:{}/InRelease",
+                    digest(b"Suite: flat")
+                ))
+            );
+        }
+        assert!(kept(&ctx, b"Suite: flat", "InRelease").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_second_serve_of_a_kept_inrelease_writes_nothing() {
+        let up = asking_nothing().await;
+        let (ctx, counts) = context(&up, |cfg| cfg.deb.metadata_ttl = 3600);
+        store(&ctx, IN_RELEASE, b"Suite: bookworm").await;
+        get(&ctx, IN_RELEASE).await;
+
+        counts.reset();
+        assert_eq!(
+            get(&ctx, IN_RELEASE).await,
+            (StatusCode::OK, b"Suite: bookworm".to_vec())
+        );
+        assert_eq!(
+            counts.snapshot().get("put"),
+            None,
+            "{:?}",
+            counts.snapshot()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_keep_still_serves_the_inrelease_with_no_pin() {
+        let up = MockServer::start().await;
+        serving(&up, IN_RELEASE, b"Suite: bookworm", 1).await;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, proxying(up.uri(), |_| {}));
+        outage.fail_writes_of(&kept_key(b"Suite: bookworm", IN_RELEASE));
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/deb/debian/{IN_RELEASE}"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(location(&resp), None);
+        assert_eq!(&body_bytes(resp).await[..], b"Suite: bookworm");
+        assert!(kept(&ctx, b"Suite: bookworm", IN_RELEASE).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_release_file_keeps_no_copy() {
+        let up = MockServer::start().await;
+        serving(&up, "dists/bookworm/Release", b"Suite: bookworm", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/deb/debian/dists/bookworm/Release",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(location(&resp), None);
+        let keys = ctx.state.storage.list("deb/").await.unwrap();
+        assert!(keys.iter().all(|k| !k.contains(".nora-meta")), "{keys:?}");
+    }
+
+    #[tokio::test]
+    async fn a_kept_inrelease_is_no_request_path() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let key = kept_key(b"Suite: bookworm", IN_RELEASE);
+        ctx.state
+            .storage
+            .put(&key, b"Suite: bookworm")
+            .await
+            .unwrap();
+        let file = key.replace("deb/debian/", "");
+
+        assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_REQUEST);
+        let head = send(&ctx.app, Method::HEAD, &format!("/deb/debian/{file}"), "").await;
+        assert_eq!(head.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn gc_eviction_and_retention_leave_a_kept_inrelease_and_by_hash_files() {
+        let up = MockServer::start().await;
+        let (ctx, _) = context(&up, |_| {});
+        let storage = &ctx.state.storage;
+        let key = kept_key(b"Suite: bookworm", IN_RELEASE);
+        storage.put(&key, b"Suite: bookworm").await.unwrap();
+        let file = by_hash(INDEX_DIR, b"packages");
+        store(&ctx, &file, b"packages").await;
+        storage
+            .put("deb/debian/pool/main/a/a_1.0_amd64.deb", &[0u8; 64])
+            .await
+            .unwrap();
+        let locks: crate::PublishLocks = Arc::default();
+
+        let gc = crate::gc::run_gc(storage, &locks, false, 0, false, 1).await;
+        assert_eq!(gc.proxy_cache_eviction.evicted_files, 1);
+        let rules = [crate::config::RetentionRule {
+            registry: "deb".to_string(),
+            name_glob: None,
+            keep_last: Some(0),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        }];
+        crate::retention::run_retention(storage, &locks, None, &rules, false).await;
+
+        assert_eq!(&storage.get(&key).await.unwrap()[..], b"Suite: bookworm");
+        assert_eq!(stored(&ctx, &file).await.as_deref(), Some(&b"packages"[..]));
     }
 }
