@@ -965,62 +965,95 @@ fn proxy_file<'a>(
     })
 }
 
+/// Why a kept `repomd.xml` cannot be served as a pin.
+#[derive(Debug, thiserror::Error)]
+enum UnservablePin {
+    #[error("the index is not well-formed XML: {0}")]
+    Xml(#[from] quick_xml::Error),
+    #[error("an element has a malformed attribute: {0}")]
+    Attribute(#[from] quick_xml::events::attributes::AttrError),
+    #[error("a location href is not UTF-8: {0}")]
+    Utf8(#[from] std::str::Utf8Error),
+    #[error("a location href has a reference that cannot be read: {0}")]
+    Escape(#[from] quick_xml::escape::EscapeError),
+    #[error("{0}")]
+    Shape(&'static str),
+}
+
 /// The files a kept `repomd.xml` names, when each is a metadata file under `repodata/`; else why not.
 ///
 /// The index is read as XML: a `<location>` written with single quotes, spaces around `=`, a
 /// namespace prefix or a character reference names a file all the same, and a pin that missed it
-/// would answer 200 for a state it does not hold. A `<location>` with no `href` or with an
-/// `xml:base`, or an index that is not well-formed, cannot be served as a pin.
+/// would answer 200 for a state it does not hold. An index that is not one well-formed document
+/// with a `repomd` root, an `xml:base` on any element, or a `<location>` with no `href` cannot be
+/// served as a pin.
 ///
 /// Only metadata under `repodata/` is filled: it is what an index names, and proxy-cache eviction
 /// leaves it, so what the fill found stored is still stored when the pin answers. A package would
 /// come in here past the size limit and the quarantine of the package path.
-fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, &'static str> {
+fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
     use quick_xml::events::Event;
+    use UnservablePin::Shape;
     let mut reader = quick_xml::Reader::from_reader(index);
     reader.config_mut().check_end_names = true;
-    let mut depth = 0usize;
+    let (mut depth, mut roots) = (0usize, 0usize);
     let mut hrefs = Vec::new();
     loop {
-        let element = match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                depth += 1;
-                e
-            }
-            Ok(Event::Empty(e)) => e,
-            Ok(Event::End(_)) => {
+        let (element, empty) = match reader.read_event()? {
+            Event::Start(e) => (e, false),
+            Event::Empty(e) => (e, true),
+            Event::End(_) => {
                 depth = depth.saturating_sub(1);
                 continue;
             }
-            Ok(Event::Eof) if depth == 0 => break,
-            Ok(Event::Eof) | Err(_) => return Err("the index is not well-formed XML"),
-            Ok(_) => continue,
+            // An empty body or an error page is no index, even if its sha256 was kept.
+            Event::Text(text) if depth == 0 => {
+                if !text.iter().all(u8::is_ascii_whitespace) {
+                    return Err(Shape("text outside the root element"));
+                }
+                continue;
+            }
+            Event::CData(_) | Event::GeneralRef(_) if depth == 0 => {
+                return Err(Shape("text outside the root element"))
+            }
+            Event::DocType(_) => return Err(Shape("the index has a document type declaration")),
+            Event::Eof if depth == 0 && roots == 1 => break,
+            Event::Eof => return Err(Shape("the index is not one complete XML document")),
+            _ => continue,
         };
-        if element.local_name().as_ref() != b"location" {
-            continue;
+        if depth == 0 {
+            roots += 1;
+            if roots > 1 || element.local_name().as_ref() != b"repomd" {
+                return Err(Shape("the index has no single repomd root element"));
+            }
         }
+        if !empty {
+            depth += 1;
+        }
+        let location = element.local_name().as_ref() == b"location";
         let mut href = None;
         for attr in element.attributes().with_checks(true) {
-            let attr = attr.map_err(|_| "a location has a malformed attribute")?;
+            let attr = attr?;
             match attr.key.as_ref() {
-                b"href" => {
-                    let raw = std::str::from_utf8(&attr.value)
-                        .map_err(|_| "a location href is not UTF-8")?;
-                    let value = quick_xml::escape::unescape(raw)
-                        .map_err(|_| "a location href has an unknown reference")?;
-                    href = Some(value.into_owned());
+                // `xml:base` on any element changes what a `href` below it resolves to.
+                b"xml:base" => return Err(Shape("an element has an xml:base")),
+                b"href" if location => {
+                    let raw = std::str::from_utf8(&attr.value)?;
+                    href = Some(quick_xml::escape::unescape(raw)?.into_owned());
                 }
-                b"xml:base" => return Err("a location has an xml:base"),
                 _ => {}
             }
         }
-        let href = href.ok_or("a location has no href")?;
+        if !location {
+            continue;
+        }
+        let href = href.ok_or(Shape("a location has no href"))?;
         let metadata = matches!(
             ProxiedFile::of(&href),
             ProxiedFile::HashedRepodata | ProxiedFile::Metadata
         );
         if !href.starts_with(&format!("{REPODATA}/")) || !metadata {
-            return Err("a location names no metadata file under repodata/");
+            return Err(Shape("a location names no metadata file under repodata/"));
         }
         hrefs.push(href);
     }
@@ -1051,7 +1084,7 @@ async fn pinned_index(
     let hrefs = match pinned_repodata(&body) {
         Ok(hrefs) => hrefs,
         Err(why) => {
-            tracing::warn!(repo = %repo, key = %key, reason = why, "rpm: a kept repomd.xml cannot be served as a pin");
+            tracing::warn!(repo = %repo, key = %key, reason = %why, "rpm: a kept repomd.xml cannot be served as a pin");
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
