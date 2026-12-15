@@ -77,12 +77,14 @@ impl ProxiedFile {
                 is_sha256_hex(hex) && !rest.is_empty() && !rest.contains('/')
             });
         let lower = path.to_ascii_lowercase();
+        // A package is a package whatever its name: the size limit and the quarantine of the
+        // package path hold for `repodata/<sha256>-x.rpm` too.
         if path == REPOMD {
             Self::Repomd
-        } else if hashed {
-            Self::HashedRepodata
         } else if lower.ends_with(".rpm") || lower.ends_with(".drpm") {
             Self::Package
+        } else if hashed {
+            Self::HashedRepodata
         } else {
             Self::Metadata
         }
@@ -963,6 +965,68 @@ fn proxy_file<'a>(
     })
 }
 
+/// The files a kept `repomd.xml` names, when each is a metadata file under `repodata/`; else why not.
+///
+/// The index is read as XML: a `<location>` written with single quotes, spaces around `=`, a
+/// namespace prefix or a character reference names a file all the same, and a pin that missed it
+/// would answer 200 for a state it does not hold. A `<location>` with no `href` or with an
+/// `xml:base`, or an index that is not well-formed, cannot be served as a pin.
+///
+/// Only metadata under `repodata/` is filled: it is what an index names, and proxy-cache eviction
+/// leaves it, so what the fill found stored is still stored when the pin answers. A package would
+/// come in here past the size limit and the quarantine of the package path.
+fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, &'static str> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(index);
+    reader.config_mut().check_end_names = true;
+    let mut depth = 0usize;
+    let mut hrefs = Vec::new();
+    loop {
+        let element = match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                e
+            }
+            Ok(Event::Empty(e)) => e,
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            Ok(Event::Eof) if depth == 0 => break,
+            Ok(Event::Eof) | Err(_) => return Err("the index is not well-formed XML"),
+            Ok(_) => continue,
+        };
+        if element.local_name().as_ref() != b"location" {
+            continue;
+        }
+        let mut href = None;
+        for attr in element.attributes().with_checks(true) {
+            let attr = attr.map_err(|_| "a location has a malformed attribute")?;
+            match attr.key.as_ref() {
+                b"href" => {
+                    let raw = std::str::from_utf8(&attr.value)
+                        .map_err(|_| "a location href is not UTF-8")?;
+                    let value = quick_xml::escape::unescape(raw)
+                        .map_err(|_| "a location href has an unknown reference")?;
+                    href = Some(value.into_owned());
+                }
+                b"xml:base" => return Err("a location has an xml:base"),
+                _ => {}
+            }
+        }
+        let href = href.ok_or("a location has no href")?;
+        let metadata = matches!(
+            ProxiedFile::of(&href),
+            ProxiedFile::HashedRepodata | ProxiedFile::Metadata
+        );
+        if !href.starts_with(&format!("{REPODATA}/")) || !metadata {
+            return Err("a location names no metadata file under repodata/");
+        }
+        hrefs.push(href);
+    }
+    Ok(hrefs)
+}
+
 async fn pinned_index(
     state: &AppState,
     repo: &str,
@@ -984,11 +1048,22 @@ async fn pinned_index(
         tracing::error!(key = %key, "rpm: kept repomd.xml does not match its digest");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    for href in location_hrefs(&String::from_utf8_lossy(&body)) {
-        let Some(file) = proxy_file(state, repo, entry, &href) else {
+    let hrefs = match pinned_repodata(&body) {
+        Ok(hrefs) => hrefs,
+        Err(why) => {
+            tracing::warn!(repo = %repo, key = %key, reason = why, "rpm: a kept repomd.xml cannot be served as a pin");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let mut files = Vec::with_capacity(hrefs.len());
+    for href in &hrefs {
+        let Some(file) = proxy_file(state, repo, entry, href) else {
             tracing::warn!(repo = %repo, href = %href, "rpm: pinned repomd.xml names a path that is not proxied");
             return StatusCode::BAD_GATEWAY.into_response();
         };
+        files.push(file);
+    }
+    for file in files {
         if state.storage.stat(&file.key).await.is_none() {
             if let Err(response) = file.store().await {
                 return response;
@@ -3813,7 +3888,12 @@ mod repodata_proxy_tests {
                 "{body}"
             );
         }
-        let stored = ctx.state.storage.list("rpm/fedora/repodata/").await.unwrap();
+        let stored = ctx
+            .state
+            .storage
+            .list("rpm/fedora/repodata/")
+            .await
+            .unwrap();
         assert!(stored.is_empty(), "{stored:?}");
     }
 }

@@ -362,7 +362,9 @@ sha256 is read from the store with no upstream request. A client that pins a rep
   file this index names is stored; a missing one was fetched from the upstream and stored first.
 - `404`: NORA never served a `repomd.xml` with this sha256.
 - `502`: a file the index names could not be fetched or stored (an upstream `404` too). The
-  files stored before the failure stay, so the next request goes on from there.
+  files stored before the failure stay, so the next request goes on from there. Also `502`,
+  with nothing fetched: the index is not well-formed XML, or one of its `<location>` elements
+  has no `href`, has an `xml:base`, or names a package or a file outside `repodata/`.
 
 Every other path under the pin is the answer of the same path without it.
 `HEAD` of the pinned index answers from the store and fetches nothing. Limits:
