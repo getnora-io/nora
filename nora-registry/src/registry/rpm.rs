@@ -3757,9 +3757,9 @@ mod repodata_proxy_tests {
     async fn a_live_repomd_names_its_pin_on_a_hit_a_fetch_and_a_stale_serve() {
         let hit = asking_nothing().await;
         let (ctx, _) = context(&hit, |cfg| cfg.rpm.metadata_ttl = 3600);
-        store(&ctx, REPOMD, b"<repomd hit/>").await;
+        store(&ctx, REPOMD, b"<repomd revision=\"hit\"/>").await;
         let fetched = MockServer::start().await;
-        serving(&fetched, REPOMD, b"<repomd fetched/>", 1).await;
+        serving(&fetched, REPOMD, b"<repomd revision=\"fetched\"/>", 1).await;
         let (fetch_ctx, _) = context(&fetched, |_| {});
         let down = MockServer::start().await;
         Mock::given(method("GET"))
@@ -3767,12 +3767,12 @@ mod repodata_proxy_tests {
             .mount(&down)
             .await;
         let (stale_ctx, _) = context(&down, |_| {});
-        store(&stale_ctx, REPOMD, b"<repomd stale/>").await;
+        store(&stale_ctx, REPOMD, b"<repomd revision=\"stale\"/>").await;
 
         for (ctx, body) in [
-            (&ctx, &b"<repomd hit/>"[..]),
-            (&fetch_ctx, b"<repomd fetched/>"),
-            (&stale_ctx, b"<repomd stale/>"),
+            (&ctx, &b"<repomd revision=\"hit\"/>"[..]),
+            (&fetch_ctx, b"<repomd revision=\"fetched\"/>"),
+            (&stale_ctx, b"<repomd revision=\"stale\"/>"),
         ] {
             let resp = send(&ctx.app, Method::GET, "/rpm/fedora/repodata/repomd.xml", "").await;
             let pin = location(&resp).unwrap();
