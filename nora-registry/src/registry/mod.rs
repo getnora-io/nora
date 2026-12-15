@@ -1319,12 +1319,16 @@ impl RepoProxyFile<'_> {
         })
     }
 
-    pub(crate) async fn immutable_metadata(self) -> Response {
+    pub(crate) async fn immutable_metadata(self, sha256: Option<&repo_pin::Sha256Hex>) -> Response {
         if let Ok(data) = self.state.storage.get(&self.key).await {
             self.record(RepoPull::CacheHit);
             return metadata_response(self.content_type, data);
         }
         match self.fetch().await {
+            Ok(data) if sha256.is_some_and(|sha256| repo_pin::Sha256Hex::of(&data) != *sha256) => {
+                tracing::debug!(registry = self.registry, url = %self.url, "upstream bytes do not match the sha256 of their name");
+                StatusCode::BAD_GATEWAY.into_response()
+            }
             Ok(data) => {
                 self.record(RepoPull::ProxyFetch);
                 self.state
