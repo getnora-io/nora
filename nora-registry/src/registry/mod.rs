@@ -1304,6 +1304,20 @@ impl RepoProxyFile<'_> {
         .map(Bytes::from)
     }
 
+    pub(crate) async fn store(&self) -> Result<(), Response> {
+        let data = self.fetch().await.map_err(|e| match e {
+            e @ (ProxyError::CircuitOpen(_) | ProxyError::RateLimited { .. }) => self.unfetched(e),
+            e => {
+                tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed");
+                StatusCode::BAD_GATEWAY.into_response()
+            }
+        })?;
+        self.state.storage.put(&self.key, &data).await.map_err(|e| {
+            tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to store upstream file");
+            StatusCode::BAD_GATEWAY.into_response()
+        })
+    }
+
     pub(crate) async fn immutable_metadata(self) -> Response {
         if let Ok(data) = self.state.storage.get(&self.key).await {
             self.record(RepoPull::CacheHit);

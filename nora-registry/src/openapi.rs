@@ -122,6 +122,8 @@ use crate::AppState;
         crate::openapi::conan_recipe_file,
         // RPM (yum/dnf)
         crate::openapi::rpm_repomd,
+        crate::openapi::rpm_pinned_repomd,
+        crate::openapi::rpm_pinned_download,
         crate::openapi::rpm_upload,
         crate::openapi::rpm_download,
         crate::openapi::rpm_delete,
@@ -1090,12 +1092,54 @@ pub async fn conan_recipe_file() {}
         ("repo" = String, Path, description = "Repository name")
     ),
     responses(
-        (status = 200, description = "repomd.xml referencing primary/filelists/other metadata"),
+        (status = 200, description = "repomd.xml referencing primary/filelists/other metadata. For a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml (proxied repo only)")
+        )),
         (status = 404, description = "Repository not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
 pub async fn rpm_repomd() {}
+
+/// Proxied repo: repomd.xml as it was when its sha256 was served
+#[utoipa::path(
+    get,
+    path = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of a repomd.xml NORA served, 64 lowercase hex")
+    ),
+    responses(
+        (status = 200, description = "The kept repomd.xml, unchanged; every file it names is stored. Cache-Control: max-age=31536000, immutable"),
+        (status = 400, description = "Malformed digest"),
+        (status = 404, description = "NORA kept no repomd.xml with this sha256"),
+        (status = 500, description = "The kept copy does not match its sha256"),
+        (status = 502, description = "A file the index names could not be fetched or stored; the files stored so far stay, so a retry goes on from there"),
+        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_pinned_repomd() {}
+
+/// Proxied repo: any other path under a pinned repomd.xml
+#[utoipa::path(
+    get,
+    path = "/rpm/{repo}/@sha256:{digest}/{path}",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of a repomd.xml, 64 lowercase hex"),
+        ("path" = String, Path, description = "Package or repodata path")
+    ),
+    responses(
+        (status = 200, description = "The answer of GET /rpm/{repo}/{path}"),
+        (status = 400, description = "Malformed digest or empty path"),
+        (status = 404, description = "File not found; repodata/repomd.xml.asc is always 404, no signature is kept by digest"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_pinned_download() {}
 
 /// Publish an .rpm package (repodata is regenerated server-side)
 #[utoipa::path(
