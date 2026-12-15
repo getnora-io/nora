@@ -422,10 +422,45 @@ InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 | `InRelease` (clearsigned) / `Release.gpg` (detached) | Full | Signed on every regeneration (per distribution in the structured layout); verify via `signed-by` |
 | Public key (`pubkey.gpg`) | Full | Armored, for the `signed-by` keyring; key auto-generated at first boot |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages (into the flat layout — placement is upload-time intent), rebuilds + re-signs indexes |
-| by-hash | — | Not generated; index files are served `Cache-Control: no-cache` |
+| by-hash | — | Not generated for a hosted repo; index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
 | Translations / Contents indexes | — | Not generated (proxied repos pass them through) |
 | Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. apt (2.6, 2.8) retries the `429` three times, 1, 2 and 4 seconds apart, and fails at once on a `404` (measured through NORA). `deb.upstream_429_retryable = false` (`NORA_DEB_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror deb --repo <name> [--dist <dist>] [--component main] [--arch amd64]` warms the full package set |
+| Pinned repo state (proxied repo) | Full | `/deb/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `InRelease` with that sha256. See below |
+
+Pinned repo state (proxied repos only). Each `InRelease` NORA serves for a proxied repo is
+kept by its sha256 and its path, and an index file named `by-hash/{algorithm}/{hash}` is read
+from the store with no upstream request; under `SHA256`, fetched bytes that do not match the
+name are `502` and not stored. A client that pins a repo state:
+
+1. Gets `/deb/{repo}/dists/{suite}/InRelease` (`/deb/{repo}/InRelease` for a flat repo). The
+   answer names the pinned path in
+   `Content-Location: /deb/{repo}/@sha256:{digest}/dists/{suite}/InRelease` when NORA kept
+   that copy (or computes the sha256 of the body itself).
+2. Uses `deb http://nora:4000/deb/{repo}/@sha256:{digest} {suite} main` (flat:
+   `deb http://nora:4000/deb/{repo}/@sha256:{digest} ./`).
+
+`GET /deb/{repo}/@sha256:{digest}/dists/{suite}/InRelease`:
+
+- `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. No
+  upstream request.
+- `404`: NORA never served an `InRelease` with this sha256 at this path.
+- `500`: the kept copy does not match its sha256.
+
+An index file that the kept `InRelease` lists in its `SHA256` section is served with the
+listed sha256, never other bytes: from the stored `by-hash/SHA256/{sha256}` copy, else from the
+stored current copy when it still matches, else from the upstream (at `by-hash/SHA256/{sha256}`
+when the `InRelease` says `Acquire-By-Hash: yes`, else at its fixed name). Bytes that do not
+match are `502` and not stored. Every other path under the pin is the answer of the same path
+without it. `HEAD` of the pinned `InRelease` and of a listed file answers from the store and
+fetches nothing. Limits:
+
+- No detached signature is kept by digest: `Release` and `Release.gpg` under a pin are `404`;
+  apt uses `InRelease`.
+- A listed index file that NORA never stored and the upstream no longer has is `502`.
+- A package that was never pulled before the upstream removed it is `404`.
+- Nothing is pruned: kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
+  eviction leaves by-hash files.
 
 Publish (flat): `curl -u user:pass -T pkg.deb http://nora:4000/deb/myrepo/pkg.deb`
 

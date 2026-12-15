@@ -29,7 +29,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::UpstreamAuth;
-use crate::registry::repo_pin::{self, KeptIndex, Sha256Hex};
+use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -816,6 +816,164 @@ impl KeptIndex for InReleaseAt<'_> {
     }
 }
 
+struct Release {
+    acquire_by_hash: bool,
+    sha256: BTreeMap<String, Sha256Hex>,
+}
+
+impl Release {
+    fn parse(body: &[u8]) -> Self {
+        let mut release = Self {
+            acquire_by_hash: false,
+            sha256: BTreeMap::new(),
+        };
+        let mut in_sha256 = false;
+        for line in String::from_utf8_lossy(body).lines() {
+            if let Some(entry) = line.strip_prefix([' ', '\t']) {
+                if in_sha256 {
+                    release.add_sha256(entry);
+                }
+                continue;
+            }
+            let Some((field, value)) = line.split_once(':') else {
+                in_sha256 = false;
+                continue;
+            };
+            in_sha256 = field.eq_ignore_ascii_case("SHA256");
+            if field.eq_ignore_ascii_case("Acquire-By-Hash") {
+                release.acquire_by_hash = value.trim().eq_ignore_ascii_case("yes");
+            }
+        }
+        release
+    }
+
+    fn add_sha256(&mut self, entry: &str) {
+        let mut parts = entry.split_whitespace();
+        if let (Some(hex), Some(size), Some(name), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if let (Some(sha256), Ok(_)) = (Sha256Hex::parse(hex), size.parse::<u64>()) {
+                self.sha256.insert(name.to_string(), sha256);
+            }
+        }
+    }
+}
+
+struct Listed {
+    sha256: Sha256Hex,
+    by_hash: String,
+    acquire_by_hash: bool,
+}
+
+enum Pinned {
+    InRelease,
+    Detached,
+    Listed(Listed),
+    Live,
+}
+
+impl Pinned {
+    async fn resolve(
+        storage: &crate::storage::Storage,
+        repo: &str,
+        digest: &Sha256Hex,
+        path: &str,
+    ) -> Result<Self, Response> {
+        match ProxiedFile::of(path) {
+            ProxiedFile::ByHash(_) | ProxiedFile::Package => return Ok(Self::Live),
+            ProxiedFile::InRelease => return Ok(Self::InRelease),
+            ProxiedFile::Metadata => {}
+        }
+        if matches!(path.rsplit('/').next(), Some("Release" | "Release.gpg")) {
+            return Ok(Self::Detached);
+        }
+        let file_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let splits = path.match_indices('/').rev().map(|(at, _)| Some(at));
+        for split in splits.chain([None]) {
+            let (dir, name) = match split {
+                Some(at) => (&path[..=at], &path[at + 1..]),
+                None => ("", path),
+            };
+            let index = InReleaseAt {
+                repo,
+                path: &format!("{dir}{INRELEASE}"),
+            };
+            let Some(body) = repo_pin::read_kept(storage, "deb", &index, digest).await? else {
+                continue;
+            };
+            let mut release = Release::parse(&body);
+            if let Some(sha256) = release.sha256.remove(name) {
+                return Ok(Self::Listed(Listed {
+                    by_hash: match file_dir {
+                        "" => format!("by-hash/SHA256/{sha256}"),
+                        dir => format!("{dir}/by-hash/SHA256/{sha256}"),
+                    },
+                    sha256,
+                    acquire_by_hash: release.acquire_by_hash,
+                }));
+            }
+        }
+        Ok(Self::Live)
+    }
+}
+
+async fn pinned_get(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoProxyEntry,
+    digest: &Sha256Hex,
+    path: &str,
+) -> Response {
+    if !proxied_path_ok(repo, path) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match Pinned::resolve(&state.storage, repo, digest, path).await {
+        Ok(Pinned::InRelease) => {
+            let index = InReleaseAt { repo, path };
+            match repo_pin::read_kept(&state.storage, "deb", &index, digest).await {
+                Ok(Some(body)) => repo_pin::immutable_response(content_type(path), body),
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(response) => response,
+            }
+        }
+        Ok(Pinned::Detached) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Pinned::Listed(listed)) => listed_get(state, repo, entry, path, listed).await,
+        Ok(Pinned::Live) => proxied_get(state, repo, entry, path).await,
+        Err(response) => response,
+    }
+}
+
+async fn listed_get(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoProxyEntry,
+    path: &str,
+    listed: Listed,
+) -> Response {
+    let Some(mut file) = proxy_file(state, repo, entry, &listed.by_hash) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let matches = |body: &Bytes| Sha256Hex::of(body) == listed.sha256;
+    if let Ok(body) = state.storage.get(&file.key).await {
+        if matches(&body) {
+            return repo_pin::immutable_response(content_type(path), body);
+        }
+    }
+    if let Ok(body) = state.storage.get(&package_key(repo, path)).await {
+        if matches(&body) {
+            state.spawn_cache_immutable("deb", file.key, body.clone());
+            return repo_pin::immutable_response(content_type(path), body);
+        }
+    }
+    if !listed.acquire_by_hash {
+        file.url = upstream_url(entry, path);
+    }
+    match file.store(Some(&listed.sha256)).await {
+        Ok(body) => repo_pin::immutable_response(content_type(path), body),
+        Err(response) => response,
+    }
+}
+
 async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path: &str) -> Response {
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -834,17 +992,23 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
     }
 }
 
+fn proxied_path_ok(repo: &str, path: &str) -> bool {
+    crate::registry::deb_upstream_path_ok(path)
+        && validate_storage_key(&package_key(repo, path)).is_ok()
+        && !path.starts_with(META_DIR)
+}
+
+fn upstream_url(entry: &RepoProxyEntry, path: &str) -> String {
+    format!("{}/{}", entry.url().trim_end_matches('/'), path)
+}
+
 fn proxy_file<'a>(
     state: &'a AppState,
     repo: &str,
     entry: &'a RepoProxyEntry,
     path: &str,
 ) -> Option<crate::registry::RepoProxyFile<'a>> {
-    let key = package_key(repo, path);
-    if !crate::registry::deb_upstream_path_ok(path)
-        || validate_storage_key(&key).is_err()
-        || path.starts_with(META_DIR)
-    {
+    if !proxied_path_ok(repo, path) {
         return None;
     }
     Some(crate::registry::RepoProxyFile {
@@ -852,8 +1016,8 @@ fn proxy_file<'a>(
         registry: "deb",
         rt: crate::registry_type::RegistryType::Deb,
         display: format!("{repo}/{path}"),
-        key,
-        url: format!("{}/{}", entry.url().trim_end_matches('/'), path),
+        key: package_key(repo, path),
+        url: upstream_url(entry, path),
         auth: entry.auth().map(UpstreamAuth::Basic),
         timeout_secs: state.config.deb.proxy_timeout,
         content_type: content_type(path),
@@ -874,7 +1038,13 @@ async fn download(
     // which are server-generated only for hosted repos) proxies to the
     // configured upstream. Packages are immutable; metadata is TTL-bounded.
     if let Some(entry) = state.config.deb.proxies.get(&repo) {
-        return proxied_get(&state, &repo, entry, &path).await;
+        return match RepoPath::parse(&path) {
+            Some(RepoPath::Live(path)) => proxied_get(&state, &repo, entry, path).await,
+            Some(RepoPath::Pinned(digest, rest)) => {
+                pinned_get(&state, &repo, entry, &digest, strip_flat_prefix(rest)).await
+            }
+            None => StatusCode::BAD_REQUEST.into_response(),
+        };
     }
     if path == "pubkey.gpg" {
         return match &state.signer {
@@ -970,6 +1140,21 @@ async fn check_exists(
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = strip_flat_prefix(&path).to_string();
+    let path = if state.config.deb.proxies.contains_key(&repo) {
+        match RepoPath::parse(&path) {
+            Some(RepoPath::Live(path)) => path,
+            Some(RepoPath::Pinned(digest, rest)) => {
+                let rest = strip_flat_prefix(rest);
+                match pinned_head(&state, &repo, &digest, rest).await {
+                    Ok(Some(response)) | Err(response) => return response,
+                    Ok(None) => rest,
+                }
+            }
+            None => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    } else {
+        path.as_str()
+    };
     // A package of a proxied repo under an active quarantine: the decision GET takes on a cache
     // hit, on the same checked path and verified bytes (#1368). Otherwise — quarantine off,
     // mutable path, hosted repo — HEAD answers from `stat` as it always did.
@@ -978,10 +1163,10 @@ async fn check_exists(
         let immutable = lower.ends_with(".deb") || lower.ends_with(".udeb");
         let policy = crate::registry::repo_quarantine_policy(&state, "deb");
         if immutable && policy.0 != crate::digest_quarantine::QuarantineMode::Off {
-            if !crate::registry::deb_upstream_path_ok(&path) {
+            if !crate::registry::deb_upstream_path_ok(path) {
                 return StatusCode::BAD_REQUEST.into_response();
             }
-            let key = package_key(&repo, &path);
+            let key = package_key(&repo, path);
             if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
                 return StatusCode::BAD_REQUEST.into_response();
             }
@@ -990,17 +1175,48 @@ async fn check_exists(
                 "deb",
                 &key,
                 &policy,
-                content_type(&path),
+                content_type(path),
             )
             .await;
         }
     }
-    let key = package_key(&repo, &path);
+    let key = package_key(&repo, path);
     if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let stored = state.storage.stat(&key).await;
-    head_response(stored.map(|meta| meta.size), content_type(&path))
+    head_response(stored.map(|meta| meta.size), content_type(path))
+}
+
+async fn pinned_head(
+    state: &AppState,
+    repo: &str,
+    digest: &Sha256Hex,
+    path: &str,
+) -> Result<Option<Response>, Response> {
+    if !proxied_path_ok(repo, path) {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    }
+    Ok(
+        match Pinned::resolve(&state.storage, repo, digest, path).await? {
+            Pinned::InRelease => {
+                let index = InReleaseAt { repo, path };
+                Some(repo_pin::head_kept(&state.storage, &index, digest, content_type(path)).await)
+            }
+            Pinned::Detached => Some(StatusCode::NOT_FOUND.into_response()),
+            Pinned::Listed(listed) => {
+                let stored = state
+                    .storage
+                    .stat(&package_key(repo, &listed.by_hash))
+                    .await;
+                Some(head_response(
+                    stored.map(|meta| meta.size),
+                    content_type(path),
+                ))
+            }
+            Pinned::Live => None,
+        },
+    )
 }
 
 async fn delete_package(
@@ -3006,5 +3222,420 @@ mod inrelease_proxy_tests {
 
         assert_eq!(&storage.get(&key).await.unwrap()[..], b"Suite: bookworm");
         assert_eq!(stored(&ctx, &file).await.as_deref(), Some(&b"packages"[..]));
+    }
+
+    const PACKAGES: &str = "dists/bookworm/main/binary-amd64/Packages.xz";
+    const LISTED: &str = "main/binary-amd64/Packages.xz";
+
+    fn in_release(acquire_by_hash: bool, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut text = String::from(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nOrigin: Debian\nSuite: bookworm\n",
+        );
+        if acquire_by_hash {
+            text.push_str("Acquire-By-Hash: yes\n");
+        }
+        text.push_str(
+            "MD5Sum:\n 0123456789abcdef0123456789abcdef 7 main/binary-amd64/Packages.gz\n",
+        );
+        text.push_str("SHA256:\n");
+        for (name, body) in files {
+            text.push_str(&format!(" {} {} {name}\n", digest(body), body.len()));
+        }
+        text.push_str(" not-a-line\n");
+        text.push_str(
+            "-----BEGIN PGP SIGNATURE-----\n\niQIzBAEBCgAdFiEE\n-----END PGP SIGNATURE-----\n",
+        );
+        text.into_bytes()
+    }
+
+    fn pinned(body: &[u8], rest: &str) -> String {
+        format!("@sha256:{}/{rest}", digest(body))
+    }
+
+    async fn keep(ctx: &TestContext, body: &[u8], file: &str) {
+        ctx.state
+            .storage
+            .put(&kept_key(body, file), body)
+            .await
+            .unwrap();
+    }
+
+    async fn head(ctx: &TestContext, file: &str) -> (StatusCode, Option<String>) {
+        let resp = send(&ctx.app, Method::HEAD, &format!("/deb/debian/{file}"), "").await;
+        let length = resp
+            .headers()
+            .get("content-length")
+            .map(|v| v.to_str().unwrap().to_string());
+        (resp.status(), length)
+    }
+
+    #[tokio::test]
+    async fn a_pinned_inrelease_is_served_with_no_upstream_request() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[(LISTED, b"packages")]);
+        keep(&ctx, &body, IN_RELEASE).await;
+        keep(&ctx, &body, "InRelease").await;
+
+        for file in [
+            pinned(&body, IN_RELEASE),
+            pinned(&body, "InRelease"),
+            pinned(&body, "./InRelease"),
+        ] {
+            let resp = send(&ctx.app, Method::GET, &format!("/deb/debian/{file}"), "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{file}");
+            assert_eq!(
+                resp.headers().get("content-type").unwrap(),
+                "text/plain; charset=utf-8"
+            );
+            assert_eq!(
+                resp.headers().get("cache-control").unwrap(),
+                "max-age=31536000, immutable"
+            );
+            assert_eq!(location(&resp), None);
+            assert_eq!(&body_bytes(resp).await[..], &body[..]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_digest_is_404_and_a_malformed_one_or_an_empty_rest_is_400() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[]);
+
+        assert_eq!(
+            get(&ctx, &pinned(&body, IN_RELEASE)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            head(&ctx, &pinned(&body, IN_RELEASE)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let upper = format!("@sha256:{}/{IN_RELEASE}", digest(&body).to_uppercase());
+        let short = format!("@sha256:{}/{IN_RELEASE}", &digest(&body)[1..]);
+        let bare = format!("@sha256:{}", digest(&body));
+        for file in [
+            upper,
+            short,
+            bare,
+            pinned(&body, ""),
+            format!("@sha256:/{IN_RELEASE}"),
+        ] {
+            assert_eq!(get(&ctx, &file).await.0, StatusCode::BAD_REQUEST, "{file}");
+            assert_eq!(head(&ctx, &file).await.0, StatusCode::BAD_REQUEST, "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_digest_of_another_suites_inrelease_is_404() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[]);
+        keep(&ctx, &body, IN_RELEASE).await;
+
+        let other = pinned(&body, "dists/trixie/InRelease");
+        assert_eq!(get(&ctx, &other).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(head(&ctx, &other).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn kept_bytes_that_do_not_match_the_digest_are_500() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[(LISTED, b"packages")]);
+        ctx.state
+            .storage
+            .put(&kept_key(&body, IN_RELEASE), b"other")
+            .await
+            .unwrap();
+
+        for file in [IN_RELEASE, PACKAGES] {
+            assert_eq!(
+                get(&ctx, &pinned(&body, file)).await.0,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{file}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn release_and_its_detached_signature_under_a_pin_are_404() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[]);
+        keep(&ctx, &body, IN_RELEASE).await;
+        store(&ctx, "dists/bookworm/Release", b"Suite: bookworm").await;
+
+        for file in [
+            "dists/bookworm/Release",
+            "dists/bookworm/Release.gpg",
+            "Release",
+        ] {
+            assert_eq!(
+                get(&ctx, &pinned(&body, file)).await.0,
+                StatusCode::NOT_FOUND,
+                "{file}"
+            );
+            assert_eq!(
+                head(&ctx, &pinned(&body, file)).await.0,
+                StatusCode::NOT_FOUND,
+                "{file}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_by_hash_file_under_a_pin_is_served_with_no_upstream_request() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[]);
+        let file = by_hash(INDEX_DIR, b"packages");
+        store(&ctx, &file, b"packages").await;
+
+        assert_eq!(
+            get(&ctx, &pinned(&body, &file)).await,
+            (StatusCode::OK, b"packages".to_vec())
+        );
+        assert_eq!(
+            head(&ctx, &pinned(&body, &file)).await,
+            (StatusCode::OK, Some("8".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_by_hash_file_under_a_pin_that_does_not_match_is_502_and_not_stored() {
+        let up = MockServer::start().await;
+        let file = by_hash(INDEX_DIR, b"packages");
+        serving(&up, &file, b"changed", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[]);
+
+        assert_eq!(
+            get(&ctx, &pinned(&body, &file)).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(stored(&ctx, &file).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_is_served_from_its_stored_by_hash_copy_with_no_upstream_request() {
+        for acquire_by_hash in [true, false] {
+            let up = asking_nothing().await;
+            let (ctx, _) = context(&up, |_| {});
+            let body = in_release(acquire_by_hash, &[(LISTED, b"packages")]);
+            keep(&ctx, &body, IN_RELEASE).await;
+            store(&ctx, &by_hash(INDEX_DIR, b"packages"), b"packages").await;
+            store(&ctx, PACKAGES, b"newer packages").await;
+
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                &format!("/deb/debian/{}", pinned(&body, PACKAGES)),
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get("cache-control").unwrap(),
+                "max-age=31536000, immutable"
+            );
+            assert_eq!(&body_bytes(resp).await[..], b"packages");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_reuses_a_live_copy_that_matches_and_keeps_it_by_hash() {
+        for acquire_by_hash in [true, false] {
+            let up = asking_nothing().await;
+            let (ctx, _) = context(&up, |_| {});
+            let body = in_release(acquire_by_hash, &[(LISTED, b"packages")]);
+            keep(&ctx, &body, IN_RELEASE).await;
+            store(&ctx, PACKAGES, b"packages").await;
+
+            assert_eq!(
+                get(&ctx, &pinned(&body, PACKAGES)).await,
+                (StatusCode::OK, b"packages".to_vec())
+            );
+            await_stored(&ctx, &by_hash(INDEX_DIR, b"packages")).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_is_fetched_at_by_hash_when_the_inrelease_says_so() {
+        let up = MockServer::start().await;
+        let file = by_hash(INDEX_DIR, b"packages");
+        serving(&up, &file, b"packages", 1).await;
+        serving(&up, PACKAGES, b"packages", 0).await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(true, &[(LISTED, b"packages")]);
+        keep(&ctx, &body, IN_RELEASE).await;
+        store(&ctx, PACKAGES, b"newer packages").await;
+
+        for _ in 0..2 {
+            assert_eq!(
+                get(&ctx, &pinned(&body, PACKAGES)).await,
+                (StatusCode::OK, b"packages".to_vec())
+            );
+        }
+        assert_eq!(stored(&ctx, &file).await.as_deref(), Some(&b"packages"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_is_fetched_at_its_fixed_name_without_acquire_by_hash() {
+        let up = MockServer::start().await;
+        serving(&up, PACKAGES, b"packages", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[(LISTED, b"packages")]);
+        keep(&ctx, &body, IN_RELEASE).await;
+
+        for _ in 0..2 {
+            assert_eq!(
+                get(&ctx, &pinned(&body, PACKAGES)).await,
+                (StatusCode::OK, b"packages".to_vec())
+            );
+        }
+        let file = by_hash(INDEX_DIR, b"packages");
+        assert_eq!(stored(&ctx, &file).await.as_deref(), Some(&b"packages"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_the_upstream_changed_is_502_and_nothing_is_stored() {
+        for acquire_by_hash in [true, false] {
+            let up = MockServer::start().await;
+            let asked = if acquire_by_hash {
+                by_hash(INDEX_DIR, b"packages")
+            } else {
+                PACKAGES.to_string()
+            };
+            serving(&up, &asked, b"changed", 1).await;
+            let (ctx, _) = context(&up, |_| {});
+            let body = in_release(acquire_by_hash, &[(LISTED, b"packages")]);
+            keep(&ctx, &body, IN_RELEASE).await;
+
+            assert_eq!(
+                get(&ctx, &pinned(&body, PACKAGES)).await.0,
+                StatusCode::BAD_GATEWAY
+            );
+            let keys = ctx.state.storage.list("deb/debian/dists/").await.unwrap();
+            assert!(keys.is_empty(), "{keys:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn head_of_a_listed_file_answers_from_its_by_hash_copy_with_no_fetch() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(true, &[(LISTED, b"packages")]);
+        keep(&ctx, &body, IN_RELEASE).await;
+        store(&ctx, PACKAGES, b"packages").await;
+
+        assert_eq!(
+            head(&ctx, &pinned(&body, PACKAGES)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        store(&ctx, &by_hash(INDEX_DIR, b"packages"), b"packages").await;
+        assert_eq!(
+            head(&ctx, &pinned(&body, PACKAGES)).await,
+            (StatusCode::OK, Some("8".to_string()))
+        );
+        assert_eq!(
+            head(&ctx, &pinned(&body, IN_RELEASE)).await,
+            (StatusCode::OK, Some(body.len().to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_path_and_a_package_under_a_pin_give_the_live_answer() {
+        const PACKAGE: &str = "pool/main/a/a_1.0_amd64.deb";
+        const UNLISTED: &str = "dists/bookworm/main/binary-amd64/Packages.gz";
+        let up = MockServer::start().await;
+        serving(&up, PACKAGE, b"debbytes", 1).await;
+        serving(&up, UNLISTED, b"live", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[(LISTED, b"packages")]);
+        keep(&ctx, &body, IN_RELEASE).await;
+
+        for (file, bytes) in [(PACKAGE, &b"debbytes"[..]), (UNLISTED, b"live")] {
+            assert_eq!(
+                get(&ctx, &pinned(&body, file)).await,
+                (StatusCode::OK, bytes.to_vec())
+            );
+        }
+        assert_eq!(
+            head(&ctx, &pinned(&body, PACKAGE)).await,
+            head(&ctx, PACKAGE).await
+        );
+        let unkept = in_release(false, &[]);
+        assert_eq!(
+            head(&ctx, &pinned(&unkept, "pool/main/none.deb")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(&ctx, &pinned(&body, "a%3Fb")).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_pin_still_serves_its_files_after_the_upstream_moved_on() {
+        let up = MockServer::start().await;
+        let v1 = in_release(false, &[(LISTED, b"packages v1")]);
+        serving(&up, IN_RELEASE, &v1, 1).await;
+        serving(&up, PACKAGES, b"packages v1", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        let live = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/deb/debian/{IN_RELEASE}"),
+            "",
+        )
+        .await;
+        let pin = location(&live).unwrap();
+        let pinned_packages = pin.replace("InRelease", LISTED);
+        let resp = send(&ctx.app, Method::GET, &pinned_packages, "").await;
+        assert_eq!(&body_bytes(resp).await[..], b"packages v1");
+
+        up.reset().await;
+        let v2 = in_release(false, &[(LISTED, b"packages v2")]);
+        serving(&up, IN_RELEASE, &v2, 1).await;
+        assert_eq!(get(&ctx, IN_RELEASE).await.1, v2);
+
+        let resp = send(&ctx.app, Method::GET, &pin, "").await;
+        assert_eq!(&body_bytes(resp).await[..], &v1[..]);
+        let resp = send(&ctx.app, Method::GET, &pinned_packages, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"packages v1");
+    }
+
+    #[tokio::test]
+    async fn a_hosted_repo_keeps_its_answers_for_a_pinned_form() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[]);
+        ctx.state
+            .storage
+            .put(&format!("deb/hosted/{IN_RELEASE}"), &body)
+            .await
+            .unwrap();
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/deb/hosted/{IN_RELEASE}"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(location(&resp), None);
+        let file = format!("/deb/hosted/{}", pinned(&body, IN_RELEASE));
+        assert_eq!(
+            send(&ctx.app, Method::GET, &file, "").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&ctx.app, Method::HEAD, &file, "").await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }

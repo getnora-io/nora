@@ -930,7 +930,8 @@ async fn pinned_index(
     digest: &Sha256Hex,
 ) -> Response {
     let body = match repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await {
-        Ok(body) => body,
+        Ok(Some(body)) => body,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(response) => return response,
     };
     for href in location_hrefs(&String::from_utf8_lossy(&body)) {
@@ -939,7 +940,7 @@ async fn pinned_index(
             return StatusCode::BAD_GATEWAY.into_response();
         };
         if state.storage.stat(&file.key).await.is_none() {
-            if let Err(response) = file.store().await {
+            if let Err(response) = file.store(None).await {
                 return response;
             }
         }

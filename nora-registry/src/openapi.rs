@@ -132,6 +132,8 @@ use crate::AppState;
         // Debian (APT)
         crate::openapi::deb_release,
         crate::openapi::deb_dist_release,
+        crate::openapi::deb_pinned_inrelease,
+        crate::openapi::deb_pinned_download,
         crate::openapi::deb_upload,
         crate::openapi::deb_download,
         crate::openapi::deb_delete,
@@ -1262,6 +1264,48 @@ pub async fn deb_release() {}
 )]
 pub async fn deb_dist_release() {}
 
+/// Proxied repo: InRelease as it was when its sha256 was served
+#[utoipa::path(
+    get,
+    path = "/deb/{repo}/@sha256:{digest}/dists/{distribution}/InRelease",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of an InRelease NORA served at this path, 64 lowercase hex"),
+        ("distribution" = String, Path, description = "Distribution (suite) name")
+    ),
+    responses(
+        (status = 200, description = "The kept InRelease, unchanged; no upstream request. Cache-Control: max-age=31536000, immutable"),
+        (status = 400, description = "Malformed digest"),
+        (status = 404, description = "NORA kept no InRelease with this sha256 at this path"),
+        (status = 500, description = "The kept copy does not match its sha256"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_pinned_inrelease() {}
+
+/// Proxied repo: any other path under a pinned InRelease
+#[utoipa::path(
+    get,
+    path = "/deb/{repo}/@sha256:{digest}/{path}",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of an InRelease, 64 lowercase hex"),
+        ("path" = String, Path, description = "Package or index path")
+    ),
+    responses(
+        (status = 200, description = "An index file the kept InRelease lists in its SHA256 section: the bytes with that sha256, Cache-Control: max-age=31536000, immutable. Any other path: the answer of GET /deb/{repo}/{path}"),
+        (status = 400, description = "Malformed digest or empty path"),
+        (status = 404, description = "File not found; Release and Release.gpg are always 404, apt uses InRelease"),
+        (status = 500, description = "The kept InRelease does not match its sha256"),
+        (status = 502, description = "A listed index file could not be fetched, did not match its sha256, or could not be stored"),
+        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_pinned_download() {}
+
 /// Publish a .deb package (indexes are regenerated server-side)
 #[utoipa::path(
     put,
@@ -1292,7 +1336,9 @@ pub async fn deb_upload() {}
         ("path" = String, Path, description = "Package or index path")
     ),
     responses(
-        (status = 200, description = "File content"),
+        (status = 200, description = "File content. For an InRelease of a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/deb/{repo}/@sha256:{digest}/{path} (InRelease of a proxied repo only)")
+        )),
         (status = 404, description = "File not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
