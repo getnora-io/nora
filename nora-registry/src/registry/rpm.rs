@@ -21,7 +21,8 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::UpstreamAuth;
-use crate::registry::{method_not_allowed, proxied_repo_conflict};
+use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
@@ -74,7 +75,7 @@ impl ProxiedFile {
             .strip_prefix(&format!("{REPODATA}/"))
             .and_then(|name| name.split_once('-'))
             .is_some_and(|(hex, rest)| {
-                is_sha256_hex(hex) && !rest.is_empty() && !rest.contains('/')
+                Sha256Hex::parse(hex).is_some() && !rest.is_empty() && !rest.contains('/')
             });
         let lower = path.to_ascii_lowercase();
         if path == REPOMD {
@@ -91,62 +92,31 @@ impl ProxiedFile {
 
 enum ProxiedRequest<'a> {
     Live(&'a str),
-    PinnedIndex(RepomdDigest),
+    PinnedIndex(Sha256Hex),
     PinnedSignature,
 }
 
 impl<'a> ProxiedRequest<'a> {
     fn parse(path: &'a str) -> Option<Self> {
-        let Some(pinned) = path.strip_prefix("@sha256:") else {
-            return Some(Self::Live(path));
-        };
-        let (hex, rest) = pinned.split_once('/')?;
-        let digest = RepomdDigest::parse(hex)?;
-        match rest {
-            "" => None,
-            REPOMD => Some(Self::PinnedIndex(digest)),
-            REPOMD_SIGNATURE => Some(Self::PinnedSignature),
-            rest => Some(Self::Live(rest)),
-        }
+        Some(match RepoPath::parse(path)? {
+            RepoPath::Live(path) => Self::Live(path),
+            RepoPath::Pinned(digest, REPOMD) => Self::PinnedIndex(digest),
+            RepoPath::Pinned(_, REPOMD_SIGNATURE) => Self::PinnedSignature,
+            RepoPath::Pinned(_, rest) => Self::Live(rest),
+        })
     }
 }
 
-#[derive(PartialEq)]
-struct RepomdDigest(String);
+struct Repomd<'a>(&'a str);
 
-impl RepomdDigest {
-    fn of(body: &[u8]) -> Self {
-        Self(hex::encode(sha2::Sha256::digest(body)))
+impl KeptIndex for Repomd<'_> {
+    fn key(&self, digest: &Sha256Hex) -> String {
+        format!("rpm/{}/{META_DIR}/repomd/{digest}.xml", self.0)
     }
 
-    fn parse(hex: &str) -> Option<Self> {
-        is_sha256_hex(hex).then(|| Self(hex.to_string()))
+    fn location(&self, digest: &Sha256Hex) -> String {
+        format!("/rpm/{}/@sha256:{digest}/{REPOMD}", self.0)
     }
-
-    fn kept_key(&self, repo: &str) -> String {
-        format!("rpm/{repo}/{META_DIR}/repomd/{}.xml", self.0)
-    }
-
-    fn pinned_index(&self, repo: &str) -> String {
-        format!("/rpm/{repo}/@sha256:{}/{REPOMD}", self.0)
-    }
-}
-
-async fn keep_repomd(
-    storage: &crate::storage::Storage,
-    repo: &str,
-    digest: &RepomdDigest,
-    body: &[u8],
-) -> Result<(), crate::storage::StorageError> {
-    let key = digest.kept_key(repo);
-    if storage.stat(&key).await.is_none() {
-        storage.put(&key, body).await?;
-    }
-    Ok(())
-}
-
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn package_key(repo: &str, path: &str) -> String {
@@ -910,24 +880,14 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
         ProxiedFile::Package => file.package(state.config.rpm.max_file_size).await,
         ProxiedFile::Repomd => match file.served_metadata(state.config.rpm.metadata_ttl).await {
             Ok(served) => {
-                let digest = RepomdDigest::of(served.bytes());
-                let kept = keep_repomd(&state.storage, repo, &digest, served.bytes()).await;
-                let mut response = served.response(content_type(path));
-                match kept {
-                    Ok(()) => {
-                        if let Ok(location) =
-                            header::HeaderValue::try_from(digest.pinned_index(repo))
-                        {
-                            response
-                                .headers_mut()
-                                .insert(header::CONTENT_LOCATION, location);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(repo = %repo, error = %e, "rpm: failed to keep repomd.xml by its digest");
-                    }
-                }
-                response
+                repo_pin::keep(
+                    &state.storage,
+                    "rpm",
+                    &Repomd(repo),
+                    served,
+                    content_type(path),
+                )
+                .await
             }
             Err(response) => response,
         },
@@ -967,23 +927,12 @@ async fn pinned_index(
     state: &AppState,
     repo: &str,
     entry: &RepoProxyEntry,
-    digest: &RepomdDigest,
+    digest: &Sha256Hex,
 ) -> Response {
-    let key = digest.kept_key(repo);
-    let body = match state.storage.get(&key).await {
+    let body = match repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await {
         Ok(body) => body,
-        Err(crate::storage::StorageError::NotFound) => {
-            return StatusCode::NOT_FOUND.into_response()
-        }
-        Err(e) => {
-            tracing::error!(error = %e, key = %key, "rpm: failed to read kept repomd.xml");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+        Err(response) => return response,
     };
-    if RepomdDigest::of(&body) != *digest {
-        tracing::error!(key = %key, "rpm: kept repomd.xml does not match its digest");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
     for href in location_hrefs(&String::from_utf8_lossy(&body)) {
         let Some(file) = proxy_file(state, repo, entry, &href) else {
             tracing::warn!(repo = %repo, href = %href, "rpm: pinned repomd.xml names a path that is not proxied");
@@ -995,15 +944,7 @@ async fn pinned_index(
             }
         }
     }
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, content_type(REPOMD)),
-            (header::CACHE_CONTROL, "max-age=31536000, immutable"),
-        ],
-        body,
-    )
-        .into_response()
+    repo_pin::immutable_response(content_type(REPOMD), body)
 }
 
 async fn download(
@@ -1121,8 +1062,13 @@ async fn check_exists(
         match ProxiedRequest::parse(&path) {
             Some(ProxiedRequest::Live(path)) => path,
             Some(ProxiedRequest::PinnedIndex(digest)) => {
-                let kept = state.storage.stat(&digest.kept_key(&repo)).await;
-                return head_response(kept.map(|meta| meta.size), content_type(REPOMD));
+                return repo_pin::head_kept(
+                    &state.storage,
+                    &Repomd(&repo),
+                    &digest,
+                    content_type(REPOMD),
+                )
+                .await;
             }
             Some(ProxiedRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
             None => return StatusCode::BAD_REQUEST.into_response(),
@@ -1161,20 +1107,6 @@ async fn check_exists(
     }
     let stored = state.storage.stat(&key).await;
     head_response(stored.map(|meta| meta.size), content_type(path))
-}
-
-fn head_response(size: Option<u64>, content_type: &'static str) -> Response {
-    match size {
-        Some(size) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_LENGTH, size.to_string()),
-                (header::CONTENT_TYPE, content_type.to_string()),
-            ],
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
 }
 
 async fn delete_package(
