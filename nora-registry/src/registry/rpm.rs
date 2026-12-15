@@ -3704,4 +3704,116 @@ mod repodata_proxy_tests {
             StatusCode::NOT_FOUND
         );
     }
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn a_package_with_a_hashed_repodata_name_meets_the_quarantine_like_any_package() {
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"heldrpm".to_vec()))
+            .mount(&up)
+            .await;
+        let (ctx, _) = context(&up, |cfg| {
+            cfg.curation.rpm.quarantine = Some(crate::digest_quarantine::QuarantineMode::Enforce);
+        });
+
+        for name in ["held-1.0-1.x86_64.rpm", "held-1.0-1.x86_64.DRPM"] {
+            let file = format!("repodata/{HEX}-{name}");
+            for asked in [file.clone(), format!("@sha256:{HEX}/{file}")] {
+                assert_eq!(get(&ctx, &asked).await.0, StatusCode::FORBIDDEN, "{asked}");
+            }
+            let package = format!("Packages/{name}");
+            store(&ctx, &file, b"heldrpm").await;
+            store(&ctx, &package, b"heldrpm").await;
+            let held = head(&ctx, &package).await.0;
+            assert_ne!(held, StatusCode::OK, "{package}");
+            for asked in [file.clone(), format!("@sha256:{HEX}/{file}")] {
+                assert_eq!(get(&ctx, &asked).await.0, StatusCode::FORBIDDEN, "{asked}");
+                assert_eq!(head(&ctx, &asked).await.0, held, "{asked}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_index_fills_only_metadata_files_under_repodata() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        store(&ctx, PRIMARY, b"primary").await;
+        let hashed_package = format!("repodata/{HEX}-a-1.0-1.x86_64.drpm");
+        for href in [
+            "Packages/a-1.0-1.x86_64.rpm",
+            "repodata/a-1.0-1.x86_64.rpm",
+            &hashed_package,
+            "metadata/filelists.xml.gz",
+            "filelists.xml.gz",
+            "repodata/repomd.xml",
+        ] {
+            let body = index(&[PRIMARY, href]);
+            keep(&ctx, &body).await;
+            assert_eq!(
+                get(&ctx, &pinned(&body, REPOMD)).await.0,
+                StatusCode::BAD_GATEWAY,
+                "{href}"
+            );
+            let key = format!("rpm/fedora/{href}");
+            assert!(ctx.state.storage.stat(&key).await.is_none(), "{href}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_well_formed_way_of_naming_a_location_is_filled() {
+        let up = MockServer::start().await;
+        let files = [
+            "repodata/single.xml.gz",
+            "repodata/spaced.xml.gz",
+            "repodata/prefixed.xml.gz",
+            "repodata/escaped-name.xml.gz",
+        ];
+        for file in files {
+            serving(&up, file, file.as_bytes(), 1).await;
+        }
+        let (ctx, _) = context(&up, |_| {});
+        let body = br#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
+  <data type="primary"><location href='repodata/single.xml.gz'/></data>
+  <data type="filelists"><location href = "repodata/spaced.xml.gz"/></data>
+  <data type="other"><rpm:location href="repodata/prefixed.xml.gz"></rpm:location></data>
+  <data type="group"><location href="repodata/escaped&#45;name.xml.gz"/></data>
+</repomd>
+"#;
+        keep(&ctx, body).await;
+
+        assert_eq!(
+            get(&ctx, &pinned(body, REPOMD)).await,
+            (StatusCode::OK, body.to_vec())
+        );
+        for file in files {
+            let stored = ctx.state.storage.get(&format!("rpm/fedora/{file}")).await;
+            assert_eq!(&stored.unwrap()[..], file.as_bytes(), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_the_pin_cannot_read_whole_is_502_and_asks_nothing() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        for body in [
+            r#"<repomd><data><location href="repodata/a.xml.gz"/></repomd>"#,
+            r#"<repomd><data><location href="repodata/a.xml.gz"/></data>"#,
+            r#"<repomd><data><location/></data></repomd>"#,
+            r#"<repomd><data><location href="repodata/a.xml.gz" href="repodata/b.xml.gz"/></data></repomd>"#,
+            r#"<repomd><data><location xml:base="https://mirror.example/" href="repodata/a.xml.gz"/></data></repomd>"#,
+            r#"<repomd><data><location href="repodata/&unknown;.xml.gz"/></data></repomd>"#,
+        ] {
+            keep(&ctx, body.as_bytes()).await;
+            assert_eq!(
+                get(&ctx, &pinned(body.as_bytes(), REPOMD)).await.0,
+                StatusCode::BAD_GATEWAY,
+                "{body}"
+            );
+        }
+        let stored = ctx.state.storage.list("rpm/fedora/repodata/").await.unwrap();
+        assert!(stored.is_empty(), "{stored:?}");
+    }
 }
