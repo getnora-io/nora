@@ -1305,7 +1305,10 @@ impl RepoProxyFile<'_> {
         .map(Bytes::from)
     }
 
-    pub(crate) async fn store(&self) -> Result<(), Response> {
+    pub(crate) async fn store(
+        &self,
+        sha256: Option<&repo_pin::Sha256Hex>,
+    ) -> Result<Bytes, Response> {
         let data = self.fetch().await.map_err(|e| match e {
             e @ (ProxyError::CircuitOpen(_) | ProxyError::RateLimited { .. }) => self.unfetched(e),
             e => {
@@ -1313,10 +1316,15 @@ impl RepoProxyFile<'_> {
                 StatusCode::BAD_GATEWAY.into_response()
             }
         })?;
+        if sha256.is_some_and(|sha256| repo_pin::Sha256Hex::of(&data) != *sha256) {
+            tracing::debug!(registry = self.registry, url = %self.url, "upstream bytes do not match the expected sha256");
+            return Err(StatusCode::BAD_GATEWAY.into_response());
+        }
         self.state.storage.put(&self.key, &data).await.map_err(|e| {
             tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to store upstream file");
             StatusCode::BAD_GATEWAY.into_response()
-        })
+        })?;
+        Ok(data)
     }
 
     pub(crate) async fn immutable_metadata(self, sha256: Option<&repo_pin::Sha256Hex>) -> Response {
@@ -1326,7 +1334,7 @@ impl RepoProxyFile<'_> {
         }
         match self.fetch().await {
             Ok(data) if sha256.is_some_and(|sha256| repo_pin::Sha256Hex::of(&data) != *sha256) => {
-                tracing::debug!(registry = self.registry, url = %self.url, "upstream bytes do not match the sha256 of their name");
+                tracing::debug!(registry = self.registry, url = %self.url, "upstream bytes do not match the expected sha256");
                 StatusCode::BAD_GATEWAY.into_response()
             }
             Ok(data) => {

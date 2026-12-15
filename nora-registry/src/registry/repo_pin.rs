@@ -80,11 +80,11 @@ pub(crate) async fn read_kept(
     registry: &'static str,
     index: &impl KeptIndex,
     digest: &Sha256Hex,
-) -> Result<Bytes, Response> {
+) -> Result<Option<Bytes>, Response> {
     let key = index.key(digest);
     let body = match storage.get(&key).await {
         Ok(body) => body,
-        Err(StorageError::NotFound) => return Err(StatusCode::NOT_FOUND.into_response()),
+        Err(StorageError::NotFound) => return Ok(None),
         Err(e) => {
             tracing::error!(registry, error = %e, key = %key, "failed to read a kept index");
             return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -94,7 +94,7 @@ pub(crate) async fn read_kept(
         tracing::error!(registry, key = %key, "kept index does not match its sha256");
         return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
-    Ok(body)
+    Ok(Some(body))
 }
 
 pub(crate) async fn head_kept(
