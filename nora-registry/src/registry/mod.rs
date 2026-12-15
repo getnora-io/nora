@@ -21,6 +21,7 @@ pub(crate) mod pub_dart;
 mod pypi;
 pub(crate) mod range;
 pub(crate) mod raw;
+pub(crate) mod repo_pin;
 pub(crate) mod rpm;
 mod spool;
 pub(crate) mod terraform;
@@ -1690,6 +1691,20 @@ async fn fill_package(
             tracing::error!(registry, key, error = %e, "Failed to store upstream package, serving the downloaded file");
             Filled::Unstored(std::sync::Arc::new(spooled))
         }
+    }
+}
+
+pub(crate) fn head_response(size: Option<u64>, content_type: &'static str) -> Response {
+    match size {
+        Some(size) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_LENGTH, size.to_string()),
+                (header::CONTENT_TYPE, content_type.to_string()),
+            ],
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
