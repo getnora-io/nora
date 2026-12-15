@@ -58,6 +58,35 @@ pub fn routes() -> Router<AppState> {
 const META_DIR: &str = ".nora-meta";
 const REPODATA: &str = "repodata";
 
+enum ProxiedFile {
+    Package,
+    HashedRepodata,
+    Metadata,
+}
+
+impl ProxiedFile {
+    fn of(path: &str) -> Self {
+        let hashed = path
+            .strip_prefix(&format!("{REPODATA}/"))
+            .and_then(|name| name.split_once('-'))
+            .is_some_and(|(hex, rest)| {
+                is_sha256_hex(hex) && !rest.is_empty() && !rest.contains('/')
+            });
+        let lower = path.to_ascii_lowercase();
+        if hashed {
+            Self::HashedRepodata
+        } else if lower.ends_with(".rpm") || lower.ends_with(".drpm") {
+            Self::Package
+        } else {
+            Self::Metadata
+        }
+    }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn package_key(repo: &str, path: &str) -> String {
     format!("rpm/{repo}/{path}")
 }
@@ -821,7 +850,8 @@ async fn download(
     }
     // Pull-through repo: every path (including repodata/ and repomd.xml.key,
     // which are server-generated only for hosted repos) proxies to the
-    // configured upstream. Packages are immutable; metadata is TTL-bounded.
+    // configured upstream. Packages and sha256-named repodata are immutable; other metadata is
+    // TTL-bounded.
     if let Some(entry) = state.config.rpm.proxies.get(&repo) {
         // A byte the upstream URL cuts at is no byte of a package path: refused before the upstream
         // is asked.
@@ -832,7 +862,6 @@ async fn download(
         if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let lower = path.to_ascii_lowercase();
         let file = crate::registry::RepoProxyFile {
             state: &state,
             registry: "rpm",
@@ -845,10 +874,10 @@ async fn download(
             content_type: content_type(&path),
             rate_limited_upstream: state.config.rpm.upstream_429_retryable.then(|| entry.url()),
         };
-        return if lower.ends_with(".rpm") || lower.ends_with(".drpm") {
-            file.package(state.config.rpm.max_file_size).await
-        } else {
-            file.metadata(state.config.rpm.metadata_ttl).await
+        return match ProxiedFile::of(&path) {
+            ProxiedFile::Package => file.package(state.config.rpm.max_file_size).await,
+            ProxiedFile::HashedRepodata => file.immutable_metadata().await,
+            ProxiedFile::Metadata => file.metadata(state.config.rpm.metadata_ttl).await,
         };
     }
     if path == format!("{REPODATA}/repomd.xml.key") {
@@ -948,10 +977,10 @@ async fn check_exists(
     // hit, on the same checked path and verified bytes (#1368). Otherwise — quarantine off,
     // mutable path, hosted repo — HEAD answers from `stat` as it always did.
     if state.config.rpm.proxies.contains_key(&repo) {
-        let lower = path.to_ascii_lowercase();
-        let immutable = lower.ends_with(".rpm") || lower.ends_with(".drpm");
         let policy = crate::registry::repo_quarantine_policy(&state, "rpm");
-        if immutable && policy.0 != crate::digest_quarantine::QuarantineMode::Off {
+        if matches!(ProxiedFile::of(&path), ProxiedFile::Package)
+            && policy.0 != crate::digest_quarantine::QuarantineMode::Off
+        {
             if !crate::registry::rpm_upstream_path_ok(&path) {
                 return StatusCode::BAD_REQUEST.into_response();
             }
@@ -2806,6 +2835,130 @@ mod url_fold {
         assert!(
             !upstream_paths(&up).await.is_empty(),
             "legitimate path never reached the upstream"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod repodata_proxy_tests {
+    use crate::config::registry::RepoProxyEntry;
+    use crate::config::Config;
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage_and_config, op_counting_storage, send,
+        OpCounts, TestContext,
+    };
+    use axum::http::{Method, StatusCode};
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const HASHED: &str =
+        "repodata/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-primary.xml.gz";
+
+    fn proxying(uri: String, customize: impl FnOnce(&mut Config)) -> impl FnOnce(&mut Config) {
+        move |cfg| {
+            cfg.rpm.enabled = true;
+            cfg.rpm.metadata_ttl = 0;
+            cfg.rpm
+                .proxies
+                .insert("fedora".to_string(), RepoProxyEntry::Simple(uri));
+            customize(cfg);
+        }
+    }
+
+    fn context(
+        up: &MockServer,
+        customize: impl FnOnce(&mut Config),
+    ) -> (TestContext, Arc<OpCounts>) {
+        let (storage, counts) = op_counting_storage();
+        let ctx =
+            create_test_context_with_storage_and_config(storage, proxying(up.uri(), customize));
+        (ctx, counts)
+    }
+
+    async fn serving(up: &MockServer, file: &str, body: &[u8], asked: u64) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .expect(asked)
+            .mount(up)
+            .await;
+    }
+
+    async fn get(ctx: &TestContext, file: &str) -> (StatusCode, Vec<u8>) {
+        let resp = send(&ctx.app, Method::GET, &format!("/rpm/fedora/{file}"), "").await;
+        (resp.status(), body_bytes(resp).await.to_vec())
+    }
+
+    async fn await_stored(ctx: &TestContext, key: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ctx.state.storage.stat(key).await.is_none() {
+            assert!(std::time::Instant::now() < deadline, "{key} never stored");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_hashed_repodata_file_is_served_with_no_upstream_request() {
+        let up = MockServer::start().await;
+        serving(&up, HASHED, b"upstream", 0).await;
+        let (ctx, _) = context(&up, |_| {});
+        let key = format!("rpm/fedora/{HASHED}");
+        ctx.state.storage.put(&key, b"stored").await.unwrap();
+
+        assert_eq!(
+            get(&ctx, HASHED).await,
+            (StatusCode::OK, b"stored".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_hashed_repodata_file_is_fetched_once_then_stored() {
+        let up = MockServer::start().await;
+        serving(&up, HASHED, b"primary", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        assert_eq!(
+            get(&ctx, HASHED).await,
+            (StatusCode::OK, b"primary".to_vec())
+        );
+        await_stored(&ctx, &format!("rpm/fedora/{HASHED}")).await;
+        assert_eq!(
+            get(&ctx, HASHED).await,
+            (StatusCode::OK, b"primary".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn repomd_and_an_unhashed_repodata_file_still_revalidate() {
+        for file in ["repodata/repomd.xml", "repodata/primary.xml.gz"] {
+            let up = MockServer::start().await;
+            serving(&up, file, b"fresh", 2).await;
+            let (ctx, _) = context(&up, |_| {});
+            ctx.state
+                .storage
+                .put(&format!("rpm/fedora/{file}"), b"stored")
+                .await
+                .unwrap();
+
+            for _ in 0..2 {
+                assert_eq!(get(&ctx, file).await, (StatusCode::OK, b"fresh".to_vec()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hashed_repodata_file_passes_an_enforced_quarantine() {
+        let up = MockServer::start().await;
+        serving(&up, HASHED, b"primary", 1).await;
+        let (ctx, _) = context(&up, |cfg| {
+            cfg.curation.rpm.quarantine = Some(crate::digest_quarantine::QuarantineMode::Enforce);
+        });
+
+        assert_eq!(
+            get(&ctx, HASHED).await,
+            (StatusCode::OK, b"primary".to_vec())
         );
     }
 }

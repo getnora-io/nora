@@ -1262,6 +1262,37 @@ impl RepoProxyFile<'_> {
         }
     }
 
+    async fn fetch(&self) -> Result<Bytes, ProxyError> {
+        let (scope, on_429) = self.scope();
+        proxy_fetch_on_429(
+            &self.state.http_client,
+            &self.url,
+            Duration::from_secs(self.timeout_secs),
+            self.auth,
+            &self.state.circuit_breaker,
+            scope,
+            on_429,
+        )
+        .await
+        .map(Bytes::from)
+    }
+
+    pub(crate) async fn immutable_metadata(self) -> Response {
+        if let Ok(data) = self.state.storage.get(&self.key).await {
+            self.record(RepoPull::CacheHit);
+            return metadata_response(self.content_type, data);
+        }
+        match self.fetch().await {
+            Ok(data) => {
+                self.record(RepoPull::ProxyFetch);
+                self.state
+                    .spawn_cache_immutable(self.registry, self.key, data.clone());
+                metadata_response(self.content_type, data)
+            }
+            Err(e) => self.unfetched(e),
+        }
+    }
+
     pub(crate) async fn metadata(self, ttl: i64) -> Response {
         let state = self.state;
         let cached = state.storage.get(&self.key).await.ok();
@@ -1272,20 +1303,8 @@ impl RepoProxyFile<'_> {
                 return metadata_response(self.content_type, data.clone());
             }
         }
-        let (scope, on_429) = self.scope();
-        match proxy_fetch_on_429(
-            &state.http_client,
-            &self.url,
-            Duration::from_secs(self.timeout_secs),
-            self.auth,
-            &state.circuit_breaker,
-            scope,
-            on_429,
-        )
-        .await
-        {
+        match self.fetch().await {
             Ok(data) => {
-                let data = Bytes::from(data);
                 self.record(RepoPull::ProxyFetch);
                 state.spawn_cache(self.registry, self.key, data.clone());
                 metadata_response(self.content_type, data)
