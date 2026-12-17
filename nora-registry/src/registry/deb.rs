@@ -818,7 +818,32 @@ impl KeptIndex for InReleaseAt<'_> {
 
 struct Release {
     acquire_by_hash: bool,
-    sha256: BTreeMap<String, Sha256Hex>,
+    /// The sha256 each name is listed with; `None` for a name listed with two different ones.
+    sha256: BTreeMap<String, Option<Sha256Hex>>,
+}
+
+/// The signed text of a clearsigned `InRelease`, as apt reads it: the lines between the armor
+/// header block and the signature, dash-escaping undone. A body that is not clearsigned is
+/// read whole.
+fn signed_text(body: &str) -> String {
+    let mut lines = body.lines();
+    if lines.next().map(str::trim_end) != Some("-----BEGIN PGP SIGNED MESSAGE-----") {
+        return body.to_string();
+    }
+    let mut text = String::new();
+    for line in lines.by_ref() {
+        if line.trim_end().is_empty() {
+            break;
+        }
+    }
+    for line in lines {
+        if line.trim_end() == "-----BEGIN PGP SIGNATURE-----" {
+            break;
+        }
+        text.push_str(line.strip_prefix("- ").unwrap_or(line));
+        text.push('\n');
+    }
+    text
 }
 
 impl Release {
@@ -828,7 +853,7 @@ impl Release {
             sha256: BTreeMap::new(),
         };
         let mut in_sha256 = false;
-        for line in String::from_utf8_lossy(body).lines() {
+        for line in signed_text(&String::from_utf8_lossy(body)).lines() {
             if let Some(entry) = line.strip_prefix([' ', '\t']) {
                 if in_sha256 {
                     release.add_sha256(entry);
@@ -853,7 +878,14 @@ impl Release {
             (parts.next(), parts.next(), parts.next(), parts.next())
         {
             if let (Some(sha256), Ok(_)) = (Sha256Hex::parse(hex), size.parse::<u64>()) {
-                self.sha256.insert(name.to_string(), sha256);
+                self.sha256
+                    .entry(name.to_string())
+                    .and_modify(|listed| {
+                        if listed.as_ref() != Some(&sha256) {
+                            *listed = None;
+                        }
+                    })
+                    .or_insert(Some(sha256));
             }
         }
     }
@@ -902,7 +934,11 @@ impl Pinned {
                 continue;
             };
             let mut release = Release::parse(&body);
-            if let Some(sha256) = release.sha256.remove(name) {
+            if let Some(listed) = release.sha256.remove(name) {
+                let Some(sha256) = listed else {
+                    tracing::warn!(repo = %repo, path = %path, "deb: a pinned InRelease lists this file with two different sha256");
+                    return Err(StatusCode::BAD_GATEWAY.into_response());
+                };
                 return Ok(Self::Listed(Listed {
                     by_hash: match file_dir {
                         "" => format!("by-hash/SHA256/{sha256}"),
@@ -1201,7 +1237,10 @@ async fn pinned_head(
         match Pinned::resolve(&state.storage, repo, digest, path).await? {
             Pinned::InRelease => {
                 let index = InReleaseAt { repo, path };
-                Some(repo_pin::head_kept(&state.storage, &index, digest, content_type(path)).await)
+                Some(
+                    repo_pin::head_kept(&state.storage, "deb", &index, digest, content_type(path))
+                        .await,
+                )
             }
             Pinned::Detached => Some(StatusCode::NOT_FOUND.into_response()),
             Pinned::Listed(listed) => {
@@ -3550,9 +3589,8 @@ mod inrelease_proxy_tests {
     #[tokio::test]
     async fn a_listing_outside_the_signed_part_or_listed_twice_is_not_served() {
         let mut after_signature = in_release(false, &[(LISTED, b"packages")]);
-        after_signature.extend_from_slice(
-            format!("SHA256:\n {} 4 {LISTED}\n", digest(b"evil")).as_bytes(),
-        );
+        after_signature
+            .extend_from_slice(format!("SHA256:\n {} 4 {LISTED}\n", digest(b"evil")).as_bytes());
         let twice = in_release(false, &[(LISTED, b"packages"), (LISTED, b"evil")]);
         // The listed sha256 of the signed part is fetched once and does not match; a name listed
         // twice is refused before any fetch.
@@ -3564,7 +3602,12 @@ mod inrelease_proxy_tests {
             store(&ctx, PACKAGES, b"evil").await;
 
             let (status, served) = get(&ctx, &pinned(&body, PACKAGES)).await;
-            assert_ne!(served, b"evil".to_vec(), "{}", String::from_utf8_lossy(&body));
+            assert_ne!(
+                served,
+                b"evil".to_vec(),
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
             assert_eq!(status, StatusCode::BAD_GATEWAY);
             assert_eq!(stored(&ctx, &by_hash(INDEX_DIR, b"evil")).await, None);
         }

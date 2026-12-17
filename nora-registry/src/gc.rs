@@ -1324,7 +1324,7 @@ fn is_index_file(key: &str) -> bool {
     if key.contains("/repodata/") {
         return true;
     }
-    if crate::registry::deb::ByHash::of(key).is_some() {
+    if key.starts_with("deb/") && crate::registry::deb::ByHash::of(key).is_some() {
         return true;
     }
     // deb: Packages, Packages.gz, Release, InRelease, etc.

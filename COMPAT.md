@@ -374,7 +374,10 @@ Every other path under the pin is the answer of the same path without it.
   `repo_gpgcheck` cannot be used with a pin.
 - A repodata file without a sha256 name resolves to the current copy.
 - A package that was never pulled before the upstream removed it is `404`.
-- Nothing is pruned: kept `repomd.xml` copies and old repodata files stay in storage.
+- A pin holds what NORA has stored. The files a pinned index names are fetched on the first
+  request for it, so ask for the pinned index soon after NORA served it: a file the upstream
+  has since removed and NORA never stored is `502`.
+- Nothing is pruned: kept `repomd.xml` copies and old repodata files stay in storage (#1412).
 
 Publish: `curl -u user:pass -T pkg.rpm http://nora:4000/rpm/myrepo/pkg.rpm`
 
@@ -460,9 +463,15 @@ fetches nothing. Limits:
 
 - No detached signature is kept by digest: `Release` and `Release.gpg` under a pin are `404`;
   apt uses `InRelease`.
+- Only the signed part of the kept `InRelease` lists files. A file it lists twice with two
+  different sha256 is `502`.
+- A package under a pin is the package of the same path, not checked against the kept
+  `InRelease`: apt checks it against the pinned `Packages` index.
 - A listed index file that NORA never stored and the upstream no longer has is `502`.
 - A package that was never pulled before the upstream removed it is `404`.
-- Nothing is pruned: kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
+- A pin holds what NORA has stored. A listed index file is fetched the first time it is asked
+  for, so a client that pins a state reads it soon after NORA served the `InRelease`.
+- Nothing is pruned (#1412): kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
   eviction leaves by-hash files.
 
 Publish (flat): `curl -u user:pass -T pkg.deb http://nora:4000/deb/myrepo/pkg.deb`

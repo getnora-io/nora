@@ -55,9 +55,11 @@ pub(crate) async fn keep(
 ) -> Response {
     let digest = Sha256Hex::of(served.bytes());
     let key = index.key(&digest);
-    let kept = match storage.stat(&key).await {
-        Some(_) => Ok(()),
-        None => storage.put(&key, served.bytes()).await,
+    // A copy is kept once; one that no longer matches its sha256 is written again, so the pin
+    // this answer names serves.
+    let kept = match storage.get(&key).await {
+        Ok(body) if Sha256Hex::of(&body) == digest => Ok(()),
+        _ => storage.put(&key, served.bytes()).await,
     };
     let mut response = served.response(content_type);
     match kept {
@@ -97,14 +99,19 @@ pub(crate) async fn read_kept(
     Ok(Some(body))
 }
 
+/// `HEAD` of a kept index: what its `GET` answers, with no body. The copy is read and checked
+/// as `GET` checks it; an index is small.
 pub(crate) async fn head_kept(
     storage: &Storage,
+    registry: &'static str,
     index: &impl KeptIndex,
     digest: &Sha256Hex,
     content_type: &'static str,
 ) -> Response {
-    let kept = storage.stat(&index.key(digest)).await;
-    head_response(kept.map(|meta| meta.size), content_type)
+    match read_kept(storage, registry, index, digest).await {
+        Ok(kept) => head_response(kept.map(|body| body.len() as u64), content_type),
+        Err(response) => response,
+    }
 }
 
 pub(crate) fn immutable_response(content_type: &'static str, body: Bytes) -> Response {
