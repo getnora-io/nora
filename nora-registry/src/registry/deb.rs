@@ -3544,6 +3544,78 @@ mod inrelease_proxy_tests {
         );
     }
 
+    /// Only the signed part of a kept `InRelease` lists files: a `SHA256` section after the
+    /// signature names nothing, and a name the signed part lists with two different sha256 is
+    /// served with neither.
+    #[tokio::test]
+    async fn a_listing_outside_the_signed_part_or_listed_twice_is_not_served() {
+        let mut after_signature = in_release(false, &[(LISTED, b"packages")]);
+        after_signature.extend_from_slice(
+            format!("SHA256:\n {} 4 {LISTED}\n", digest(b"evil")).as_bytes(),
+        );
+        let twice = in_release(false, &[(LISTED, b"packages"), (LISTED, b"evil")]);
+        // The listed sha256 of the signed part is fetched once and does not match; a name listed
+        // twice is refused before any fetch.
+        for (body, asked) in [(after_signature, 1), (twice, 0)] {
+            let up = MockServer::start().await;
+            serving(&up, PACKAGES, b"evil", asked).await;
+            let (ctx, _) = context(&up, |_| {});
+            keep(&ctx, &body, IN_RELEASE).await;
+            store(&ctx, PACKAGES, b"evil").await;
+
+            let (status, served) = get(&ctx, &pinned(&body, PACKAGES)).await;
+            assert_ne!(served, b"evil".to_vec(), "{}", String::from_utf8_lossy(&body));
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(stored(&ctx, &by_hash(INDEX_DIR, b"evil")).await, None);
+        }
+    }
+
+    /// A kept copy that no longer matches its sha256 is no pin: its `HEAD` is what its `GET`
+    /// is, and the next live serve of that `InRelease` writes it again before naming it.
+    #[tokio::test]
+    async fn a_kept_inrelease_that_does_not_match_is_500_on_head_and_kept_again_on_a_live_serve() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |cfg| cfg.deb.metadata_ttl = 3600);
+        let body = in_release(false, &[(LISTED, b"packages")]);
+        ctx.state
+            .storage
+            .put(&kept_key(&body, IN_RELEASE), b"broken")
+            .await
+            .unwrap();
+        store(&ctx, IN_RELEASE, &body).await;
+
+        assert_eq!(
+            get(&ctx, &pinned(&body, IN_RELEASE)).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            head(&ctx, &pinned(&body, IN_RELEASE)).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/deb/debian/{IN_RELEASE}"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            location(&resp),
+            Some(format!("/deb/debian/{}", pinned(&body, IN_RELEASE)))
+        );
+        assert_eq!(kept(&ctx, &body, IN_RELEASE).await, Some(body.clone()));
+        assert_eq!(
+            get(&ctx, &pinned(&body, IN_RELEASE)).await,
+            (StatusCode::OK, body.clone())
+        );
+        assert_eq!(
+            head(&ctx, &pinned(&body, IN_RELEASE)).await,
+            (StatusCode::OK, Some(body.len().to_string()))
+        );
+    }
+
     #[tokio::test]
     async fn an_unlisted_path_and_a_package_under_a_pin_give_the_live_answer() {
         const PACKAGE: &str = "pool/main/a/a_1.0_amd64.deb";

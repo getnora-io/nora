@@ -3622,10 +3622,10 @@ mod tests {
             .unwrap();
 
         let result = evict_proxy_cache(&storage, &test_publish_locks(), 1, false).await;
-        assert_eq!(result.evicted_files, 1);
-        for key in by_hash {
-            assert!(storage.get(key).await.is_ok(), "{key} evicted");
-        }
+        // Only deb has by-hash files: an rpm key that looks like one is evicted like any other.
+        assert_eq!(result.evicted_files, 2);
+        assert!(storage.get(by_hash[0]).await.is_ok(), "deb by-hash evicted");
+        assert!(storage.get(by_hash[1]).await.is_err(), "rpm key kept");
     }
 
     #[tokio::test]
