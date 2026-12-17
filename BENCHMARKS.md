@@ -117,5 +117,5 @@ pending the harness in #693.
 Release reports are published as GitHub Release artifacts:
 
 ```bash
-gh release download <tag> --pattern 'bench-*.json' --dir /tmp/<tag>
+gh release download <tag> --pattern 'nora-bench-report.json' --dir /tmp/<tag>
 ```
