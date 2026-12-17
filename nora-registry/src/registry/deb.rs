@@ -823,37 +823,42 @@ struct Release {
 }
 
 /// The signed text of a clearsigned `InRelease`, as apt reads it: the lines between the armor
-/// header block and the signature, dash-escaping undone. A body that is not clearsigned is
-/// read whole.
-fn signed_text(body: &str) -> String {
+/// header block and the signature, dash-escaping undone. A body with no armor line is read
+/// whole. `None` for broken armor — text before it, or no signature after the signed part —
+/// which apt refuses too.
+fn signed_text(body: &str) -> Option<String> {
+    let armor = |line: &str| line.trim_end().starts_with("-----BEGIN PGP ");
     let mut lines = body.lines();
-    if lines.next().map(str::trim_end) != Some("-----BEGIN PGP SIGNED MESSAGE-----") {
-        return body.to_string();
+    match lines.next() {
+        Some(first) if first.trim_end() == "-----BEGIN PGP SIGNED MESSAGE-----" => {}
+        _ if body.lines().any(armor) => return None,
+        _ => return Some(body.to_string()),
     }
-    let mut text = String::new();
     for line in lines.by_ref() {
         if line.trim_end().is_empty() {
             break;
         }
     }
+    let mut text = String::new();
     for line in lines {
         if line.trim_end() == "-----BEGIN PGP SIGNATURE-----" {
-            break;
+            return Some(text);
         }
         text.push_str(line.strip_prefix("- ").unwrap_or(line));
         text.push('\n');
     }
-    text
+    None
 }
 
 impl Release {
-    fn parse(body: &[u8]) -> Self {
+    /// The listing of a kept `InRelease`; `None` when its armor is broken.
+    fn parse(body: &[u8]) -> Option<Self> {
         let mut release = Self {
             acquire_by_hash: false,
             sha256: BTreeMap::new(),
         };
         let mut in_sha256 = false;
-        for line in signed_text(&String::from_utf8_lossy(body)).lines() {
+        for line in signed_text(&String::from_utf8_lossy(body))?.lines() {
             if let Some(entry) = line.strip_prefix([' ', '\t']) {
                 if in_sha256 {
                     release.add_sha256(entry);
@@ -869,7 +874,7 @@ impl Release {
                 release.acquire_by_hash = value.trim().eq_ignore_ascii_case("yes");
             }
         }
-        release
+        Some(release)
     }
 
     fn add_sha256(&mut self, entry: &str) {
@@ -933,7 +938,10 @@ impl Pinned {
             let Some(body) = repo_pin::read_kept(storage, "deb", &index, digest).await? else {
                 continue;
             };
-            let mut release = Release::parse(&body);
+            let Some(mut release) = Release::parse(&body) else {
+                tracing::warn!(repo = %repo, path = %path, "deb: a pinned InRelease has broken armor and lists nothing");
+                return Err(StatusCode::BAD_GATEWAY.into_response());
+            };
             if let Some(listed) = release.sha256.remove(name) {
                 let Some(sha256) = listed else {
                     tracing::warn!(repo = %repo, path = %path, "deb: a pinned InRelease lists this file with two different sha256");
@@ -1244,12 +1252,15 @@ async fn pinned_head(
             }
             Pinned::Detached => Some(StatusCode::NOT_FOUND.into_response()),
             Pinned::Listed(listed) => {
+                // The by-hash copy counts only with the listed bytes, as for GET.
                 let stored = state
                     .storage
-                    .stat(&package_key(repo, &listed.by_hash))
-                    .await;
+                    .get(&package_key(repo, &listed.by_hash))
+                    .await
+                    .ok()
+                    .filter(|body| Sha256Hex::of(body) == listed.sha256);
                 Some(head_response(
-                    stored.map(|meta| meta.size),
+                    stored.map(|body| body.len() as u64),
                     content_type(path),
                 ))
             }
