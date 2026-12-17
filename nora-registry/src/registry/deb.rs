@@ -3669,6 +3669,32 @@ mod inrelease_proxy_tests {
         );
     }
 
+    /// A `Release` the kept `InRelease` lists, as a component's `main/binary-amd64/Release`, is a
+    /// listed file like any other; only the detached `Release` and `Release.gpg` beside the
+    /// `InRelease` are `404` under a pin.
+    #[tokio::test]
+    async fn a_listed_component_release_is_served_and_the_detached_release_is_404() {
+        const COMPONENT: &str = "dists/bookworm/main/binary-amd64/Release";
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(false, &[("main/binary-amd64/Release", b"component")]);
+        keep(&ctx, &body, IN_RELEASE).await;
+        store(&ctx, COMPONENT, b"component").await;
+        store(&ctx, "dists/bookworm/Release", b"Suite: bookworm").await;
+
+        assert_eq!(
+            get(&ctx, &pinned(&body, COMPONENT)).await,
+            (StatusCode::OK, b"component".to_vec())
+        );
+        for detached in ["dists/bookworm/Release", "dists/bookworm/Release.gpg"] {
+            assert_eq!(
+                get(&ctx, &pinned(&body, detached)).await.0,
+                StatusCode::NOT_FOUND,
+                "{detached}"
+            );
+        }
+    }
+
     /// A kept copy that no longer matches its sha256 is no pin: its `HEAD` is what its `GET`
     /// is, and the next live serve of that `InRelease` writes it again before naming it.
     #[tokio::test]
