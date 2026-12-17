@@ -921,9 +921,6 @@ impl Pinned {
             ProxiedFile::InRelease => return Ok(Self::InRelease),
             ProxiedFile::Metadata => {}
         }
-        if matches!(path.rsplit('/').next(), Some("Release" | "Release.gpg")) {
-            return Ok(Self::Detached);
-        }
         let file_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
         let splits = path.match_indices('/').rev().map(|(at, _)| Some(at));
         for split in splits.chain([None]) {
@@ -956,6 +953,10 @@ impl Pinned {
                     acquire_by_hash: release.acquire_by_hash,
                 }));
             }
+        }
+        // A `Release` no kept `InRelease` lists is the detached one beside it, which no pin keeps.
+        if matches!(path.rsplit('/').next(), Some("Release" | "Release.gpg")) {
+            return Ok(Self::Detached);
         }
         Ok(Self::Live)
     }

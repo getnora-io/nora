@@ -461,7 +461,8 @@ match are `502` and not stored. Every other path under the pin is the answer of 
 without it. `HEAD` of the pinned `InRelease` and of a listed file answers from the store and
 fetches nothing. Limits:
 
-- No detached signature is kept by digest: `Release` and `Release.gpg` under a pin are `404`;
+- No detached signature is kept by digest: `Release` and `Release.gpg` beside the `InRelease`
+  are `404` under a pin;
   apt uses `InRelease`.
 - Only the signed part of the kept `InRelease` lists files. A file it lists twice with two
   different sha256 is `502`.
