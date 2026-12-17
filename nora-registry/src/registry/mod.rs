@@ -1208,6 +1208,33 @@ pub(crate) struct RepoProxyFile<'a> {
     pub(crate) rate_limited_upstream: Option<&'a str>,
 }
 
+pub(crate) enum ServedMetadata {
+    Current(Bytes),
+    Stale(Bytes),
+}
+
+impl ServedMetadata {
+    pub(crate) fn bytes(&self) -> &Bytes {
+        match self {
+            Self::Current(data) | Self::Stale(data) => data,
+        }
+    }
+
+    pub(crate) fn response(self, content_type: &'static str) -> Response {
+        match self {
+            Self::Current(data) => metadata_response(content_type, data),
+            Self::Stale(data) => {
+                let mut response = metadata_response(content_type, data);
+                response.headers_mut().insert(
+                    header::HeaderName::from_static("x-nora-stale"),
+                    header::HeaderValue::from_static("true"),
+                );
+                response
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RepoPull {
     CacheHit,
@@ -1262,46 +1289,82 @@ impl RepoProxyFile<'_> {
         }
     }
 
+    async fn fetch(&self) -> Result<Bytes, ProxyError> {
+        let (scope, on_429) = self.scope();
+        proxy_fetch_on_429(
+            &self.state.http_client,
+            &self.url,
+            Duration::from_secs(self.timeout_secs),
+            self.auth,
+            &self.state.circuit_breaker,
+            scope,
+            on_429,
+        )
+        .await
+        .map(Bytes::from)
+    }
+
+    pub(crate) async fn store(&self) -> Result<(), Response> {
+        let data = self.fetch().await.map_err(|e| match e {
+            e @ (ProxyError::CircuitOpen(_) | ProxyError::RateLimited { .. }) => self.unfetched(e),
+            e => {
+                tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed");
+                StatusCode::BAD_GATEWAY.into_response()
+            }
+        })?;
+        self.state.storage.put(&self.key, &data).await.map_err(|e| {
+            tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to store upstream file");
+            StatusCode::BAD_GATEWAY.into_response()
+        })
+    }
+
+    pub(crate) async fn immutable_metadata(self) -> Response {
+        if let Ok(data) = self.state.storage.get(&self.key).await {
+            self.record(RepoPull::CacheHit);
+            return metadata_response(self.content_type, data);
+        }
+        match self.fetch().await {
+            Ok(data) => {
+                self.record(RepoPull::ProxyFetch);
+                self.state
+                    .spawn_cache_immutable(self.registry, self.key, data.clone());
+                metadata_response(self.content_type, data)
+            }
+            Err(e) => self.unfetched(e),
+        }
+    }
+
     pub(crate) async fn metadata(self, ttl: i64) -> Response {
+        let content_type = self.content_type;
+        match self.served_metadata(ttl).await {
+            Ok(served) => served.response(content_type),
+            Err(response) => response,
+        }
+    }
+
+    pub(crate) async fn served_metadata(self, ttl: i64) -> Result<ServedMetadata, Response> {
         let state = self.state;
         let cached = state.storage.get(&self.key).await.ok();
         if let Some(data) = &cached {
             let modified = state.storage.stat(&self.key).await.map(|m| m.modified);
             if crate::cache_ttl::mutable_ref_fresh(true, ttl, modified) {
                 self.record(RepoPull::CacheHit);
-                return metadata_response(self.content_type, data.clone());
+                return Ok(ServedMetadata::Current(data.clone()));
             }
         }
-        let (scope, on_429) = self.scope();
-        match proxy_fetch_on_429(
-            &state.http_client,
-            &self.url,
-            Duration::from_secs(self.timeout_secs),
-            self.auth,
-            &state.circuit_breaker,
-            scope,
-            on_429,
-        )
-        .await
-        {
+        match self.fetch().await {
             Ok(data) => {
-                let data = Bytes::from(data);
                 self.record(RepoPull::ProxyFetch);
                 state.spawn_cache(self.registry, self.key, data.clone());
-                metadata_response(self.content_type, data)
+                Ok(ServedMetadata::Current(data))
             }
-            Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+            Err(ProxyError::CircuitOpen(reg)) => Err(circuit_open_response(&reg)),
             Err(e) => match cached {
                 Some(data) => {
                     tracing::warn!(registry = self.registry, url = %self.url, error = ?e, "upstream failed, serving stale cached copy");
-                    let mut response = metadata_response(self.content_type, data);
-                    response.headers_mut().insert(
-                        header::HeaderName::from_static("x-nora-stale"),
-                        header::HeaderValue::from_static("true"),
-                    );
-                    response
+                    Ok(ServedMetadata::Stale(data))
                 }
-                None => self.unfetched(e),
+                None => Err(self.unfetched(e)),
             },
         }
     }

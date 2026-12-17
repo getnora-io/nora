@@ -342,9 +342,39 @@ upstream's signatures) is served verbatim within `rpm.metadata_ttl` seconds
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages, rebuilds + re-signs repodata |
 | Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `rpm.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `rpm.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. dnf (Fedora 41) makes its four attempts at once either way and names the status; NORA asks the upstream once for all of them (measured through NORA). `rpm.upstream_429_retryable = false` (`NORA_RPM_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror rpm --repo <name> [--arch x86_64,noarch]` warms the full package set |
+| Pinned repo state (proxied repo) | Full | `/rpm/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `repomd.xml` with that sha256. See below |
 | sqlite metadata (`*_db`) | — | XML metadata only (all modern dnf/yum versions) |
 | Delta RPMs (`prestodelta`) | — | Not generated |
 | Module metadata (`modules.yaml`) | — | Not generated |
+
+Pinned repo state (proxied repos only). Each `repodata/repomd.xml` NORA serves for a
+proxied repo is kept by its sha256, and a repodata file whose name starts with its own
+sha256 is read from the store with no upstream request. A client that pins a repo state:
+
+1. Gets `/rpm/{repo}/repodata/repomd.xml`. The answer names the pinned path in
+   `Content-Location: /rpm/{repo}/@sha256:{digest}/repodata/repomd.xml` when NORA kept that
+   copy (or computes the sha256 of the body itself).
+2. Uses `baseurl=http://nora:4000/rpm/{repo}/@sha256:{digest}/`.
+
+`GET /rpm/{repo}/@sha256:{digest}/repodata/repomd.xml`:
+
+- `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. Each
+  file this index names is stored; a missing one was fetched from the upstream and stored first.
+- `404`: NORA never served a `repomd.xml` with this sha256.
+- `502`: a file the index names could not be fetched or stored (an upstream `404` too). The
+  files stored before the failure stay, so the next request goes on from there. Also `502`,
+  with nothing fetched: the index is not one well-formed XML document with a `repomd` root, an
+  element in it has an `xml:base`, or one of its `<location>` elements has no `href` or names a
+  package or a file outside `repodata/`.
+
+Every other path under the pin is the answer of the same path without it.
+`HEAD` of the pinned index answers from the store and fetches nothing. Limits:
+
+- No signature is kept by digest: `repodata/repomd.xml.asc` under a pin is `404`, so
+  `repo_gpgcheck` cannot be used with a pin.
+- A repodata file without a sha256 name resolves to the current copy.
+- A package that was never pulled before the upstream removed it is `404`.
+- Nothing is pruned: kept `repomd.xml` copies and old repodata files stay in storage.
 
 Publish: `curl -u user:pass -T pkg.rpm http://nora:4000/rpm/myrepo/pkg.rpm`
 

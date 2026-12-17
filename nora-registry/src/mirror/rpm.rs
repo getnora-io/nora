@@ -9,6 +9,7 @@
 //! the upstream unreachable.
 
 use super::{decompress_index, fetch_repo_file, warm_repo_paths, MirrorResult};
+use crate::registry::rpm::location_hrefs;
 
 pub async fn run_rpm_mirror(
     client: &reqwest::Client,
@@ -68,30 +69,6 @@ fn primary_location(repomd: &str) -> Option<String> {
     let block = &repomd[start..];
     let end = block.find("</data>").unwrap_or(block.len());
     location_hrefs(&block[..end]).into_iter().next()
-}
-
-/// All `href` attributes of `<location …>` elements, in document order.
-/// Hand-rolled scan: repodata XML is machine-generated (createrepo_c and our
-/// own generator) with attribute-quoted hrefs — no XML dependency needed.
-fn location_hrefs(xml: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find("<location") {
-        rest = &rest[pos..];
-        let tag_end = match rest.find('>') {
-            Some(e) => e,
-            None => break,
-        };
-        let tag = &rest[..tag_end];
-        if let Some(href_start) = tag.find("href=\"") {
-            let val = &tag[href_start + 6..];
-            if let Some(href_end) = val.find('"') {
-                out.push(val[..href_end].to_string());
-            }
-        }
-        rest = &rest[tag_end..];
-    }
-    out
 }
 
 #[cfg(test)]
