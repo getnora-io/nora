@@ -3613,6 +3613,51 @@ mod inrelease_proxy_tests {
         }
     }
 
+    /// A kept `InRelease` whose armor is broken lists nothing a pin serves: text before the
+    /// armor, or a signed part with no signature after it, is `502` for every file the pin
+    /// would look up in it.
+    #[tokio::test]
+    async fn a_kept_inrelease_with_broken_armor_lists_nothing() {
+        let listing = format!("SHA256:\n {} 4 {LISTED}\n", digest(b"evil"));
+        let mut preamble = listing.clone().into_bytes();
+        preamble.extend_from_slice(&in_release(false, &[]));
+        let unterminated = format!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nSuite: bookworm\n{listing}"
+        )
+        .into_bytes();
+        for body in [preamble, unterminated] {
+            let up = asking_nothing().await;
+            let (ctx, _) = context(&up, |_| {});
+            keep(&ctx, &body, IN_RELEASE).await;
+            store(&ctx, PACKAGES, b"evil").await;
+
+            let (status, served) = get(&ctx, &pinned(&body, PACKAGES)).await;
+            assert_ne!(
+                served,
+                b"evil".to_vec(),
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    /// `HEAD` of a listed file answers from a stored by-hash copy only when its bytes are the
+    /// listed ones; a broken copy is no copy.
+    #[tokio::test]
+    async fn head_of_a_listed_file_with_a_broken_by_hash_copy_is_404() {
+        let up = asking_nothing().await;
+        let (ctx, _) = context(&up, |_| {});
+        let body = in_release(true, &[(LISTED, b"packages")]);
+        keep(&ctx, &body, IN_RELEASE).await;
+        store(&ctx, &by_hash(INDEX_DIR, b"packages"), b"broken!!").await;
+
+        assert_eq!(
+            head(&ctx, &pinned(&body, PACKAGES)).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
     /// A kept copy that no longer matches its sha256 is no pin: its `HEAD` is what its `GET`
     /// is, and the next live serve of that `InRelease` writes it again before naming it.
     #[tokio::test]
