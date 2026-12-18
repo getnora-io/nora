@@ -21,6 +21,7 @@ pub(crate) mod pub_dart;
 mod pypi;
 pub(crate) mod range;
 pub(crate) mod raw;
+pub(crate) mod repo_pin;
 pub(crate) mod rpm;
 mod spool;
 pub(crate) mod terraform;
@@ -1304,7 +1305,10 @@ impl RepoProxyFile<'_> {
         .map(Bytes::from)
     }
 
-    pub(crate) async fn store(&self) -> Result<(), Response> {
+    pub(crate) async fn store(
+        &self,
+        sha256: Option<&repo_pin::Sha256Hex>,
+    ) -> Result<Bytes, Response> {
         let data = self.fetch().await.map_err(|e| match e {
             e @ (ProxyError::CircuitOpen(_) | ProxyError::RateLimited { .. }) => self.unfetched(e),
             e => {
@@ -1312,18 +1316,27 @@ impl RepoProxyFile<'_> {
                 StatusCode::BAD_GATEWAY.into_response()
             }
         })?;
+        if sha256.is_some_and(|sha256| repo_pin::Sha256Hex::of(&data) != *sha256) {
+            tracing::debug!(registry = self.registry, url = %self.url, "upstream bytes do not match the expected sha256");
+            return Err(StatusCode::BAD_GATEWAY.into_response());
+        }
         self.state.storage.put(&self.key, &data).await.map_err(|e| {
             tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to store upstream file");
             StatusCode::BAD_GATEWAY.into_response()
-        })
+        })?;
+        Ok(data)
     }
 
-    pub(crate) async fn immutable_metadata(self) -> Response {
+    pub(crate) async fn immutable_metadata(self, sha256: Option<&repo_pin::Sha256Hex>) -> Response {
         if let Ok(data) = self.state.storage.get(&self.key).await {
             self.record(RepoPull::CacheHit);
             return metadata_response(self.content_type, data);
         }
         match self.fetch().await {
+            Ok(data) if sha256.is_some_and(|sha256| repo_pin::Sha256Hex::of(&data) != *sha256) => {
+                tracing::debug!(registry = self.registry, url = %self.url, "upstream bytes do not match the expected sha256");
+                StatusCode::BAD_GATEWAY.into_response()
+            }
             Ok(data) => {
                 self.record(RepoPull::ProxyFetch);
                 self.state
@@ -1690,6 +1703,20 @@ async fn fill_package(
             tracing::error!(registry, key, error = %e, "Failed to store upstream package, serving the downloaded file");
             Filled::Unstored(std::sync::Arc::new(spooled))
         }
+    }
+}
+
+pub(crate) fn head_response(size: Option<u64>, content_type: &'static str) -> Response {
+    match size {
+        Some(size) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_LENGTH, size.to_string()),
+                (header::CONTENT_TYPE, content_type.to_string()),
+            ],
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
