@@ -92,13 +92,13 @@ impl ProxiedFile {
     }
 }
 
-enum ProxiedRequest<'a> {
+enum RepoRequest<'a> {
     Live(&'a str),
     PinnedIndex(Sha256Hex),
     PinnedSignature,
 }
 
-impl<'a> ProxiedRequest<'a> {
+impl<'a> RepoRequest<'a> {
     fn parse(path: &'a str) -> Option<Self> {
         Some(match RepoPath::parse(path)? {
             RepoPath::Live(path) => Self::Live(path),
@@ -161,6 +161,9 @@ fn validate_package_path(repo: &str, path: &str) -> Result<(), &'static str> {
     }
     if path.starts_with(&format!("{REPODATA}/")) {
         return Err("repodata/ is server-generated");
+    }
+    if !matches!(RepoPath::parse(path), Some(RepoPath::Live(_))) {
+        return Err("@sha256: names a pinned repo state");
     }
     Ok(())
 }
@@ -730,10 +733,17 @@ pub(crate) async fn regenerate_repodata(
     // that fetched the old repomd in the regeneration window gets a 404 on the
     // old blobs and re-fetches repomd — dnf handles this (same behaviour as
     // createrepo_c without --retain-old-md).
-    let current: std::collections::HashSet<String> = built
+    let mut current: std::collections::HashSet<String> = built
         .iter()
         .map(|f| format!("rpm/{repo}/{}", f.href))
         .collect();
+    match kept_repodata(storage, repo).await {
+        Ok(kept) => current.extend(kept),
+        Err(e) => {
+            tracing::warn!(repo = %repo, error = %e, "rpm: kept repomd.xml unreadable, stale repodata left");
+            return Ok(());
+        }
+    }
     if let Ok(existing) = storage.list(&format!("rpm/{repo}/{REPODATA}/")).await {
         for key in existing {
             if key.ends_with("repomd.xml")
@@ -748,6 +758,18 @@ pub(crate) async fn regenerate_repodata(
         }
     }
     Ok(())
+}
+
+async fn kept_repodata(storage: &crate::Storage, repo: &str) -> Result<Vec<String>, String> {
+    let kept = super::read_keyed_blobs(storage, &format!("rpm/{repo}/{META_DIR}/repomd/"))
+        .await
+        .map_err(|(key, e)| format!("read {key}: {e}"))?;
+    Ok(kept
+        .iter()
+        .filter_map(|(_, index)| pinned_repodata(index).ok())
+        .flatten()
+        .map(|href| package_key(repo, &href))
+        .collect())
 }
 
 // ============================================================================
@@ -1056,6 +1078,27 @@ async fn pinned_index(
     repo_pin::immutable_response(content_type(REPOMD), body)
 }
 
+async fn hosted_pinned_index(
+    state: &AppState,
+    repo: &str,
+    digest: &Sha256Hex,
+) -> Result<Bytes, Response> {
+    let Some(body) = repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await?
+    else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    let hrefs = pinned_repodata(&body).map_err(|why| {
+        tracing::error!(repo = %repo, digest = %digest, reason = %why, "rpm: a kept repomd.xml cannot be served as a pin");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })?;
+    for href in &hrefs {
+        if state.storage.stat(&package_key(repo, href)).await.is_none() {
+            return Err(StatusCode::NOT_FOUND.into_response());
+        }
+    }
+    Ok(body)
+}
+
 async fn download(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1065,15 +1108,26 @@ async fn download(
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(entry) = state.config.rpm.proxies.get(&repo) {
-        return match ProxiedRequest::parse(&path) {
-            Some(ProxiedRequest::Live(path)) => proxied_get(&state, &repo, entry, path).await,
-            Some(ProxiedRequest::PinnedIndex(digest)) => {
+        return match RepoRequest::parse(&path) {
+            Some(RepoRequest::Live(path)) => proxied_get(&state, &repo, entry, path).await,
+            Some(RepoRequest::PinnedIndex(digest)) => {
                 pinned_index(&state, &repo, entry, &digest).await
             }
-            Some(ProxiedRequest::PinnedSignature) => StatusCode::NOT_FOUND.into_response(),
+            Some(RepoRequest::PinnedSignature) => StatusCode::NOT_FOUND.into_response(),
             None => StatusCode::BAD_REQUEST.into_response(),
         };
     }
+    let path = match RepoRequest::parse(&path) {
+        Some(RepoRequest::Live(path)) => path,
+        Some(RepoRequest::PinnedIndex(digest)) => {
+            return match hosted_pinned_index(&state, &repo, &digest).await {
+                Ok(body) => repo_pin::immutable_response(content_type(REPOMD), body),
+                Err(response) => response,
+            };
+        }
+        Some(RepoRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
+        None => return StatusCode::BAD_REQUEST.into_response(),
+    };
     if path == format!("{REPODATA}/repomd.xml.key") {
         return match &state.signer {
             Some(signer) => (
@@ -1085,7 +1139,7 @@ async fn download(
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    let key = package_key(&repo, &path);
+    let key = package_key(&repo, path);
     if validate_storage_key(&key).is_err() || path.starts_with(META_DIR) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -1109,7 +1163,7 @@ async fn download(
                 &[&key],
                 &headers,
                 meta.size,
-                content_type(&path),
+                content_type(path),
                 &[],
             )
             .await
@@ -1138,19 +1192,37 @@ async fn download(
             };
             let mut builder = axum::http::Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, content_type(&path));
+                .header(header::CONTENT_TYPE, content_type(path));
             if is_package {
                 builder = builder.header(header::ACCEPT_RANGES, "bytes");
             }
             // repomd.xml is rewritten in place on every publish — clients must
             // revalidate it. Hashed repodata blobs and .rpm files are immutable.
-            if path == format!("{REPODATA}/repomd.xml") {
+            let pin = if path == REPOMD {
                 builder = builder.header(header::CACHE_CONTROL, "no-cache");
-            }
-            builder
+                let lock = state.publish_lock(&repo_publish_lock_key(&repo));
+                let index = Repomd(&repo);
+                repo_pin::keep_live(
+                    &state.storage,
+                    &lock,
+                    "rpm",
+                    &index,
+                    &key,
+                    &data,
+                    std::future::ready(Ok(())),
+                )
+                .await
+            } else {
+                None
+            };
+            let response = builder
                 .body(axum::body::Body::from(data))
                 .expect("valid response")
-                .into_response()
+                .into_response();
+            match pin {
+                Some(digest) => repo_pin::name_pin(response, &Repomd(&repo), &digest),
+                None => response,
+            }
         }
         Err(crate::storage::StorageError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
@@ -1167,29 +1239,32 @@ async fn check_exists(
     if !state.config.rpm.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let path = if state.config.rpm.proxies.contains_key(&repo) {
-        match ProxiedRequest::parse(&path) {
-            Some(ProxiedRequest::Live(path)) => path,
-            Some(ProxiedRequest::PinnedIndex(digest)) => {
-                return repo_pin::head_kept(
-                    &state.storage,
-                    "rpm",
-                    &Repomd(&repo),
-                    &digest,
-                    content_type(REPOMD),
-                )
-                .await;
-            }
-            Some(ProxiedRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
-            None => return StatusCode::BAD_REQUEST.into_response(),
+    let proxied = state.config.rpm.proxies.contains_key(&repo);
+    let path = match RepoRequest::parse(&path) {
+        Some(RepoRequest::Live(path)) => path,
+        Some(RepoRequest::PinnedIndex(digest)) if proxied => {
+            return repo_pin::head_kept(
+                &state.storage,
+                "rpm",
+                &Repomd(&repo),
+                &digest,
+                content_type(REPOMD),
+            )
+            .await;
         }
-    } else {
-        path.as_str()
+        Some(RepoRequest::PinnedIndex(digest)) => {
+            return match hosted_pinned_index(&state, &repo, &digest).await {
+                Ok(body) => head_response(Some(body.len() as u64), content_type(REPOMD)),
+                Err(response) => response,
+            };
+        }
+        Some(RepoRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
+        None => return StatusCode::BAD_REQUEST.into_response(),
     };
     // A package of a proxied repo under an active quarantine: the decision GET takes on a cache
     // hit, on the same checked path and verified bytes (#1368). Otherwise — quarantine off,
     // mutable path, hosted repo — HEAD answers from `stat` as it always did.
-    if state.config.rpm.proxies.contains_key(&repo) {
+    if proxied {
         let policy = crate::registry::repo_quarantine_policy(&state, "rpm");
         if matches!(ProxiedFile::of(path), ProxiedFile::Package)
             && policy.0 != crate::digest_quarantine::QuarantineMode::Off
@@ -1614,7 +1689,7 @@ mod integration_tests {
 
     /// Build a real .rpm in memory with a known dependency, config file,
     /// binary, and changelog — exercises the same parse path dnf publishes hit.
-    fn build_test_rpm(name: &str, version: &str) -> Vec<u8> {
+    pub(super) fn build_test_rpm(name: &str, version: &str) -> Vec<u8> {
         let pkg = rpm::PackageBuilder::new(name, version, "MIT", "x86_64", "A test package")
             .release("1")
             .description("Test package for the NORA rpm registry")
@@ -1802,9 +1877,13 @@ mod integration_tests {
             build_test_rpm("aaa", "1.0"),
         )
         .await;
-        let resp = send(&ctx.app, Method::GET, "/rpm/myrepo/repodata/repomd.xml", "").await;
-        let repomd_v1 = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
-        let primary_v1 = repomd_href(&repomd_v1, "primary");
+        let repomd_v1 = ctx
+            .state
+            .storage
+            .get("rpm/myrepo/repodata/repomd.xml")
+            .await
+            .unwrap();
+        let primary_v1 = repomd_href(std::str::from_utf8(&repomd_v1).unwrap(), "primary");
 
         send(
             &ctx.app,
@@ -3743,30 +3822,241 @@ mod repodata_proxy_tests {
         }
     }
 
+    const HOSTED_REPOMD: &str = "/rpm/hosted/repodata/repomd.xml";
+
+    fn hosted_kept_key(body: &[u8]) -> String {
+        format!("rpm/hosted/.nora-meta/repomd/{}.xml", digest(body))
+    }
+
+    async fn upload(ctx: &TestContext, name: &str) {
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/rpm/hosted/Packages/{name}-1.0-1.x86_64.rpm"),
+            super::integration_tests::build_test_rpm(name, "1.0"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    async fn live(ctx: &TestContext) -> (Vec<u8>, Option<String>) {
+        let resp = send(&ctx.app, Method::GET, HOSTED_REPOMD, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pin = location(&resp);
+        (body_bytes(resp).await.to_vec(), pin)
+    }
+
+    async fn assert_pin_serves(ctx: &TestContext, pin: &str, index: &[u8]) {
+        let resp = send(&ctx.app, Method::GET, pin, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("cache-control").unwrap(),
+            "max-age=31536000, immutable"
+        );
+        assert_eq!(&body_bytes(resp).await[..], index);
+        let head = send(&ctx.app, Method::HEAD, pin, "").await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers().get("content-length").unwrap(),
+            &index.len().to_string()
+        );
+        let base = pin.strip_suffix(REPOMD).unwrap();
+        let hrefs = super::location_hrefs(std::str::from_utf8(index).unwrap());
+        assert_eq!(hrefs.len(), 3);
+        for href in hrefs {
+            let resp = send(&ctx.app, Method::GET, &format!("{base}{href}"), "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{href}");
+        }
+    }
+
     #[tokio::test]
-    async fn a_hosted_repo_keeps_its_answers_for_a_pinned_form() {
-        let up = asking_nothing().await;
-        let (ctx, _) = context(&up, |_| {});
+    async fn a_hosted_repo_names_its_pin_and_an_old_pin_serves_its_files_after_a_rebuild() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        let (v1, pin) = live(&ctx).await;
+        let pin = pin.unwrap();
+        assert_eq!(pin, format!("/rpm/hosted/{}", pinned(&v1, REPOMD)));
+        let head = send(&ctx.app, Method::HEAD, HOSTED_REPOMD, "").await;
+        assert_eq!(location(&head), None);
+
+        upload(&ctx, "b").await;
+        let (v2, _) = live(&ctx).await;
+        assert_ne!(v2, v1);
+        assert_pin_serves(&ctx, &pin, &v1).await;
+    }
+
+    #[tokio::test]
+    async fn a_hosted_pin_with_no_kept_copy_or_a_missing_named_file_is_404() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        let missing_file = index(&[PRIMARY]);
+        ctx.state
+            .storage
+            .put(&hosted_kept_key(&missing_file), &missing_file)
+            .await
+            .unwrap();
+
+        for body in [index(&[]), missing_file] {
+            let file = format!("/rpm/hosted/{}", pinned(&body, REPOMD));
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    send(&ctx.app, method, &file, "").await.status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hosted_pin_that_is_malformed_is_400_its_signature_404_and_a_bad_copy_500() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
         let body = index(&[]);
         ctx.state
             .storage
-            .put("rpm/hosted/repodata/repomd.xml", &body)
+            .put(&hosted_kept_key(&body), b"other bytes")
             .await
             .unwrap();
-        keep(&ctx, &body).await;
 
-        let resp = send(&ctx.app, Method::GET, "/rpm/hosted/repodata/repomd.xml", "").await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        for (file, status) in [
+            (
+                "@sha256:xyz/repodata/repomd.xml".to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                pinned(&body, "repodata/repomd.xml.asc"),
+                StatusCode::NOT_FOUND,
+            ),
+            (pinned(&body, REPOMD), StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let file = format!("/rpm/hosted/{file}");
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    send(&ctx.app, method, &file, "").await.status(),
+                    status,
+                    "{file}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repomd_read_before_a_rebuild_is_kept_by_no_pin() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        let v1 = ctx
+            .state
+            .storage
+            .get("rpm/hosted/repodata/repomd.xml")
+            .await
+            .unwrap();
+        let lock = ctx
+            .state
+            .publish_lock(&super::repo_publish_lock_key("hosted"));
+        let rebuild = lock.lock().await;
+        let waiting = Arc::strong_count(&lock) + 1;
+        let app = ctx.app.clone();
+        let read = tokio::spawn(async move { send(&app, Method::GET, HOSTED_REPOMD, "").await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Arc::strong_count(&lock) < waiting {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the read never waited"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        ctx.state
+            .storage
+            .delete(&super::sidecar_key("hosted", "Packages/a-1.0-1.x86_64.rpm"))
+            .await
+            .unwrap();
+        super::regenerate_repodata(&ctx.state.storage, ctx.state.signer.as_deref(), "hosted")
+            .await
+            .unwrap();
+        drop(rebuild);
+
+        let resp = read.await.unwrap();
         assert_eq!(location(&resp), None);
-        let file = format!("/rpm/hosted/{}", pinned(&body, REPOMD));
+        assert_eq!(body_bytes(resp).await, v1);
+        let old = format!("/rpm/hosted/{}", pinned(&v1, REPOMD));
         assert_eq!(
-            send(&ctx.app, Method::GET, &file, "").await.status(),
+            send(&ctx.app, Method::GET, &old, "").await.status(),
             StatusCode::NOT_FOUND
         );
+        let (v2, pin) = live(&ctx).await;
         assert_eq!(
-            send(&ctx.app, Method::HEAD, &file, "").await.status(),
-            StatusCode::NOT_FOUND
+            send(&ctx.app, Method::GET, &pin.unwrap(), "")
+                .await
+                .status(),
+            StatusCode::OK
         );
+        assert_ne!(&v2[..], &v1[..]);
+    }
+
+    #[tokio::test]
+    async fn a_read_of_a_kept_repomd_takes_no_publish_lock() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        live(&ctx).await;
+        let lock = ctx
+            .state
+            .publish_lock(&super::repo_publish_lock_key("hosted"));
+        let _rebuild = lock.lock().await;
+
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send(&ctx.app, Method::GET, HOSTED_REPOMD, ""),
+        )
+        .await
+        .expect("the read waited on the publish lock");
+        assert!(location(&resp).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_upload_or_delete_under_a_pin_is_400() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        let file = format!("/rpm/hosted/@sha256:{HEX}/Packages/a-1.0-1.x86_64.rpm");
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            &file,
+            super::integration_tests::build_test_rpm("a", "1.0"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            send(&ctx.app, Method::DELETE, &file, "").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_eviction_and_retention_leave_a_hosted_pin_and_its_files() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        let (v1, pin) = live(&ctx).await;
+        upload(&ctx, "b").await;
+        let storage = &ctx.state.storage;
+        let locks: crate::PublishLocks = Arc::default();
+
+        crate::gc::run_gc(storage, &locks, false, 0, false, 1).await;
+        let rules = [crate::config::RetentionRule {
+            registry: "rpm".to_string(),
+            name_glob: None,
+            keep_last: Some(0),
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        }];
+        crate::retention::run_retention(storage, &locks, None, &rules, false).await;
+
+        assert!(storage
+            .list("rpm/hosted/.nora-meta/")
+            .await
+            .unwrap()
+            .iter()
+            .all(|k| !k.ends_with(".json")));
+        assert_pin_serves(&ctx, &pin.unwrap(), &v1).await;
     }
 
     const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
