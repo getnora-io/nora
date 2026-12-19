@@ -1264,13 +1264,13 @@ pub async fn deb_release() {}
 )]
 pub async fn deb_dist_release() {}
 
-/// Proxied repo: InRelease as it was when its sha256 was served
+/// InRelease as it was when its sha256 was served
 #[utoipa::path(
     get,
     path = "/deb/{repo}/@sha256:{digest}/dists/{distribution}/InRelease",
     tag = "deb",
     params(
-        ("repo" = String, Path, description = "Proxied repository name"),
+        ("repo" = String, Path, description = "Repository name; a hosted repo must be signed"),
         ("digest" = String, Path, description = "sha256 of an InRelease NORA served at this path, 64 lowercase hex"),
         ("distribution" = String, Path, description = "Distribution (suite) name")
     ),
@@ -1284,23 +1284,23 @@ pub async fn deb_dist_release() {}
 )]
 pub async fn deb_pinned_inrelease() {}
 
-/// Proxied repo: any other path under a pinned InRelease
+/// Any other path under a pinned InRelease
 #[utoipa::path(
     get,
     path = "/deb/{repo}/@sha256:{digest}/{path}",
     tag = "deb",
     params(
-        ("repo" = String, Path, description = "Proxied repository name"),
+        ("repo" = String, Path, description = "Repository name; a hosted repo must be signed"),
         ("digest" = String, Path, description = "sha256 of an InRelease, 64 lowercase hex"),
         ("path" = String, Path, description = "Package or index path")
     ),
     responses(
         (status = 200, description = "An index file the kept InRelease lists in its SHA256 section: the bytes with that sha256, Cache-Control: max-age=31536000, immutable. Any other path: the answer of GET /deb/{repo}/{path}"),
         (status = 400, description = "Malformed digest or empty path"),
-        (status = 404, description = "File not found; Release and Release.gpg are always 404, apt uses InRelease"),
+        (status = 404, description = "File not found; Release and Release.gpg are always 404, apt uses InRelease. Hosted repo: a listed index file with no copy that matches"),
         (status = 500, description = "The kept InRelease does not match its sha256"),
-        (status = 502, description = "A listed index file could not be fetched, did not match its sha256, or could not be stored"),
-        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 502, description = "Proxied repo: a listed index file could not be fetched, did not match its sha256, or could not be stored"),
+        (status = 503, description = "Proxied repo: upstream circuit breaker open"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
@@ -1319,7 +1319,7 @@ pub async fn deb_pinned_download() {}
     ),
     responses(
         (status = 201, description = "Package stored and indexes regenerated"),
-        (status = 400, description = "Invalid path, placement, or not a valid deb", body = ErrorResponse),
+        (status = 400, description = "Invalid path (a first segment of @sha256: too), placement, or not a valid deb", body = ErrorResponse),
         (status = 413, description = "File exceeds deb.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1336,8 +1336,8 @@ pub async fn deb_upload() {}
         ("path" = String, Path, description = "Package or index path")
     ),
     responses(
-        (status = 200, description = "File content. For an InRelease of a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
-            ("Content-Location" = String, description = "/deb/{repo}/@sha256:{digest}/{path} (InRelease of a proxied repo only)")
+        (status = 200, description = "File content. For an InRelease, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/deb/{repo}/@sha256:{digest}/{path} (InRelease only)")
         )),
         (status = 404, description = "File not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
@@ -1356,7 +1356,7 @@ pub async fn deb_download() {}
     ),
     responses(
         (status = 204, description = "Package deleted and indexes regenerated"),
-        (status = 400, description = "Invalid path", body = ErrorResponse),
+        (status = 400, description = "Invalid path (a first segment of @sha256: too)", body = ErrorResponse),
         (status = 404, description = "Package not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
