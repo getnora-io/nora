@@ -2054,6 +2054,28 @@ mod integration_tests {
 
     /// As for deb: an empty segment in front of `.nora-meta/` never reaches the sidecar file.
     #[tokio::test]
+    async fn a_rebuild_reads_no_kept_index_as_a_sidecar() {
+        let ctx = create_test_context();
+        ctx.state
+            .storage
+            .put(
+                "rpm/myrepo/.nora-meta/repomd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.xml",
+                b"<repomd/>",
+            )
+            .await
+            .unwrap();
+
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            "/rpm/myrepo/Packages/hello-1.0-1.x86_64.rpm",
+            build_test_rpm("hello", "1.0"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
     async fn an_empty_segment_never_reaches_the_metadata_sidecars() {
         let ctx = create_test_context();
         let put = send(
