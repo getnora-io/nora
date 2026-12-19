@@ -72,6 +72,31 @@ pub(crate) async fn keep_copy(
     }
 }
 
+pub(crate) async fn keep_live(
+    storage: &Storage,
+    rebuild_lock: &tokio::sync::Mutex<()>,
+    registry: &'static str,
+    index: &impl KeptIndex,
+    live_key: &str,
+    body: &[u8],
+    copies: impl std::future::Future<Output = Result<(), String>>,
+) -> Option<Sha256Hex> {
+    let digest = Sha256Hex::of(body);
+    if is_kept(storage, index, &digest).await {
+        return Some(digest);
+    }
+    let _guard = rebuild_lock.lock().await;
+    let live = storage.get(live_key).await.ok()?;
+    if Sha256Hex::of(&live) != digest {
+        return None;
+    }
+    if let Err(e) = copies.await {
+        tracing::error!(registry, error = %e, "failed to copy the files a kept index names");
+        return None;
+    }
+    keep_copy(storage, registry, index, body).await
+}
+
 pub(crate) fn name_pin(
     mut response: Response,
     index: &impl KeptIndex,
