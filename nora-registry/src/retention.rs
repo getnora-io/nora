@@ -1799,6 +1799,7 @@ mod tests {
             older_than_days,
             include_tags: Vec::new(),
             exclude_tags: exclude_tags.into_iter().map(String::from).collect(),
+            remove_empty: false,
         }
     }
 
@@ -2540,6 +2541,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
 
         let result =
@@ -2581,6 +2583,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
         let result =
             super::run_retention(&storage, &test_publish_locks(), None, &rules, true).await;
@@ -2632,6 +2635,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
         let result =
             super::run_retention(&storage, &test_publish_locks(), None, &rules, true).await;
@@ -2666,6 +2670,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
 
         let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
@@ -2719,6 +2724,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
         let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
         for key in service {
@@ -2748,6 +2754,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
 
         let result = run_retention(&storage, &test_publish_locks(), None, &rules, true).await;
@@ -2776,6 +2783,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
 
         let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
@@ -2803,6 +2811,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
 
         let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
@@ -2843,6 +2852,7 @@ mod tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }];
 
         let result = run_retention(&storage, &test_publish_locks(), None, &rules, false).await;
@@ -2882,6 +2892,7 @@ mod format_retention_tests {
             older_than_days: days,
             include_tags: Vec::new(),
             exclude_tags: vec![],
+            remove_empty: false,
         }
     }
 
@@ -5190,6 +5201,7 @@ mod upload_racing_retention {
             older_than_days: days,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }
     }
 
@@ -6254,6 +6266,7 @@ mod pypi_inputs_listed_in_full {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }]
     }
 
@@ -6355,6 +6368,7 @@ mod pypi_inputs_listed_in_full {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }];
         let result = run_retention(&storage, &locks(), None, &maven_only, false).await;
         assert!(result.skipped.is_empty(), "{:?}", result.skipped);
@@ -6447,6 +6461,7 @@ mod pypi_inputs_listed_in_full {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }];
         let result = run_retention(&storage, &locks(), None, &rules, false).await;
         let deleted: Vec<_> = probe
@@ -6503,6 +6518,7 @@ mod every_listing_reaches_the_report {
                 older_than_days: None,
                 include_tags: Vec::new(),
                 exclude_tags: Vec::new(),
+                remove_empty: false,
             };
             let result = run_retention(
                 &storage,
@@ -6550,6 +6566,7 @@ mod every_listing_reaches_the_report {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         };
         let result = run_retention(
             &storage,
@@ -6654,6 +6671,7 @@ mod stat_error_is_not_age_zero {
             older_than_days,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }
     }
 

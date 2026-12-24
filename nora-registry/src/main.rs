@@ -6485,6 +6485,7 @@ mod cleanup_pass_tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }];
         (storage, rules)
     }
@@ -6768,6 +6769,7 @@ mod cleanup_pass_tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         };
         let enabled: HashSet<RegistryType> =
             [RegistryType::Maven, RegistryType::PyPI, RegistryType::Raw]

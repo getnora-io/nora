@@ -3268,6 +3268,7 @@ mod inrelease_proxy_tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }];
         crate::retention::run_retention(storage, &locks, None, &rules, false).await;
 

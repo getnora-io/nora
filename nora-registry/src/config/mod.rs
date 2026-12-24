@@ -1447,6 +1447,14 @@ impl Config {
                 "retention.enabled=true but no retention rules configured — retention scheduler will run but do nothing. Add [retention.rules] or set retention.enabled=false".to_string(),
             );
         }
+        for rule in &self.retention.rules {
+            if rule.remove_empty && !matches!(rule.registry.as_str(), "rpm" | "deb" | "*") {
+                warnings.push(format!(
+                    "retention rule for registry \"{}\" sets remove_empty=true — only rpm and deb repositories are removed when empty, so it does nothing here. Remove it from this rule",
+                    rule.registry
+                ));
+            }
+        }
 
         // 8. Curation validation.
         // Compute once: is any first-seen quarantine active (global or per-registry)?
@@ -4014,10 +4022,48 @@ proxies = [
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }];
         let (warnings, errors) = config.validate();
         assert!(errors.is_empty());
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn remove_empty_is_off_by_default_and_warned_about_where_it_does_nothing() {
+        let _lock = env_lock();
+        let config: Config = toml::from_str(
+            r#"
+            [[retention.rules]]
+            registry = "docker"
+
+            [[retention.rules]]
+            registry = "raw"
+            remove_empty = true
+
+            [[retention.rules]]
+            registry = "rpm"
+            remove_empty = true
+
+            [[retention.rules]]
+            registry = "deb"
+            remove_empty = true
+
+            [[retention.rules]]
+            registry = "*"
+            remove_empty = true
+            "#,
+        )
+        .unwrap();
+        assert!(!config.retention.rules[0].remove_empty);
+        let (warnings, errors) = config.validate();
+        assert!(errors.is_empty(), "{errors:?}");
+        let about: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.contains("remove_empty"))
+            .collect();
+        assert_eq!(about.len(), 1, "{warnings:?}");
+        assert!(about[0].contains("\"raw\""), "{about:?}");
     }
 
     #[test]
