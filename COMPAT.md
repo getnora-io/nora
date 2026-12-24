@@ -330,7 +330,7 @@ upstream's signatures) is served verbatim within `rpm.metadata_ttl` seconds
 | Feature | Status | Notes |
 |---------|--------|-------|
 | `repodata/repomd.xml` | Full | Regenerated on publish/delete, `Cache-Control: no-cache` |
-| `primary.xml.gz` | Full | name/evr/arch, provides/requires/conflicts/obsoletes with flags, primary file subset, header-range |
+| `primary.xml.gz` | Full | name/evr/arch (`src` for a source package: one with no SOURCERPM tag in its header), provides/requires/conflicts/obsoletes with flags, primary file subset, header-range |
 | `filelists.xml.gz` | Full | All files with dir/ghost types |
 | `other.xml.gz` | Full | Changelogs (last 10 per package, configurable) |
 | Package publish (`PUT {repo}/{name}.rpm`) | Full | Header parsed and validated; invalid RPMs rejected |
