@@ -1635,6 +1635,8 @@ mod ca_cert_tests {
 
     /// A GCS key file for a store that takes no token (`disable_oauth`): the client asks for
     /// one on every request, and the fields must be there though nothing reads them.
+    // the macOS verifier refuses a server certificate valid for more than 825 days
+    #[cfg(not(target_vendor = "apple"))]
     fn no_oauth_key() -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         write!(
@@ -1664,6 +1666,7 @@ mod ca_cert_tests {
         }
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     #[tokio::test]
     async fn an_s3_store_signed_by_a_private_ca_is_trusted_through_ca_cert() {
         let (address, seen) = private_ca_store();
@@ -1689,6 +1692,7 @@ mod ca_cert_tests {
         assert!(seen.refused.load(Ordering::SeqCst) >= 1);
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn a_gcs_store_signed_by_a_private_ca_is_trusted_through_ca_cert() {
         // The GCS client reads the environment while it is built.

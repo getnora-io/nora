@@ -1160,7 +1160,7 @@ pub struct RetentionRun<'a> {
 }
 
 #[cfg(test)]
-fn hosted(rules: &[RetentionRule], dry_run: bool) -> RetentionRun<'_> {
+pub(crate) fn hosted(rules: &[RetentionRule], dry_run: bool) -> RetentionRun<'_> {
     const NO_PROXIES: &BTreeMap<String, RepoProxyEntry> = &BTreeMap::new();
     RetentionRun {
         rules,
