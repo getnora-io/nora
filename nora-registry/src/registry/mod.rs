@@ -173,8 +173,8 @@ pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
 /// ~1.7k packages on GCS).
 const SIDECAR_READ_CONCURRENCY: usize = 32;
 
-/// The keys under `prefix`, each named as a read finds it. No rpm or deb object has the older
-/// `_at_` form of a key, so the objects listed under that form belong to another repository.
+/// The keys under `prefix`, each named as a read finds it. The older `_at_` form is left out: only
+/// a prefix with `@` lists it, and for rpm and deb those objects belong to another repository.
 pub(crate) async fn keys_as_read(
     storage: &crate::storage::Storage,
     prefix: &str,

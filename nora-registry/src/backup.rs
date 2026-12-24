@@ -56,10 +56,14 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
 
     // List all keys
     println!("Scanning storage...");
-    let mut keys = storage
-        .list("")
+    let mut keys = crate::registry::keys_as_read(storage, "")
         .await
         .map_err(|e| format!("storage list failed: {}", e.operator_detail()))?;
+
+    keys.sort_unstable();
+
+    keys.dedup();
+
     // npm cache provenance (#1055) and first-seen times sit under internal prefixes that
     // list() hides. Without them a restored owned scope is not trusted — refetched from
     // its owner, and served by no one while that owner is down — and every npm release
@@ -67,7 +71,7 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
     for prefix in crate::registry::npm::INTERNAL_PREFIXES {
         keys.extend(
             storage
-                .list_internal(prefix)
+                .list_internal_as_read(prefix)
                 .await
                 .map_err(|e| format!("storage list failed: {}", e.operator_detail()))?,
         );
