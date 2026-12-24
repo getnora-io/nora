@@ -622,8 +622,7 @@ pub(crate) async fn regenerate_indexes(
                 .map_err(|e| format!("delete stale {name}: {e}"))?;
         }
     }
-    let existing = storage
-        .list(&format!("{repo_prefix}dists/"))
+    let existing = super::keys_as_read(storage, &format!("{repo_prefix}dists/"))
         .await
         .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
     for key in existing {
@@ -1360,7 +1359,7 @@ async fn reindex(
     let _guard = lock.lock().await;
 
     let prefix = format!("deb/{repo}/");
-    let keys = match state.storage.list(&prefix).await {
+    let keys = match super::keys_as_read(&state.storage, &prefix).await {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e.operator_detail(), repo = %repo, "deb reindex: list failed");
