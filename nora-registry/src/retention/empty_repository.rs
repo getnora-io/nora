@@ -642,4 +642,57 @@ mod tests {
 
         assert_eq!(left, [""; 0]);
     }
+
+    const AT_REPO: &str = "a@b";
+    const OTHER_REPO: &str = "a_at_b";
+
+    #[tokio::test]
+    async fn an_empty_repository_with_an_at_sign_goes_and_the_one_its_old_key_form_names_stays() {
+        for layout in LAYOUTS {
+            let ctx = create_test_context_in_memory(|_| {});
+
+            layout.emptied(&ctx, AT_REPO).await;
+
+            layout.upload(&ctx, OTHER_REPO, "1.0").await;
+
+            let other = layout.keys(&ctx, OTHER_REPO).await;
+
+            retain(&ctx, hosted(&[layout.rule(None)], false)).await;
+
+            assert_eq!(
+                (
+                    layout.keys(&ctx, AT_REPO).await,
+                    layout.keys(&ctx, OTHER_REPO).await
+                ),
+                (Vec::new(), other),
+                "{layout:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_removal_deletes_no_key_of_the_repository_its_old_key_form_names() {
+        for layout in LAYOUTS {
+            let ctx = create_test_context_in_memory(|_| {});
+
+            let key = |repo: &str, file: &str| format!("{}/{repo}/{file}", layout.registry());
+
+            for key in [key(AT_REPO, layout.index()), key(OTHER_REPO, "kept")] {
+                ctx.state.storage.put(&key, b"index").await.unwrap();
+            }
+
+            let rules = [
+                rule(layout.registry(), Some("a_at_b/*"), None, false),
+                layout.rule(None),
+            ];
+
+            retain(&ctx, hosted(&rules, false)).await;
+
+            assert_eq!(
+                layout.keys(&ctx, OTHER_REPO).await,
+                [key(OTHER_REPO, "kept")],
+                "{layout:?}"
+            );
+        }
+    }
 }
