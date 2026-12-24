@@ -8,6 +8,7 @@ use crate::circuit_breaker::{upstream_key, CircuitBreakerRegistry, ProbeToken, R
 use crate::config::basic_auth_header;
 use crate::proxy_coalesce::Flight;
 use crate::registry::docker_auth::{DockerAuth, TokenError};
+use crate::registry::spool::{spool_follower, SpoolFailure, SpoolFile, SpoolStatus};
 use crate::registry::{
     content_length, sha256_of_file, stream_body_to_file, StreamOutcome, TempFileGuard,
 };
@@ -354,14 +355,16 @@ pub(crate) fn canonicalize(
     }
 }
 
-/// Open a streaming reader for a blob, trying namespaced then legacy key (#580).
+/// Open a streaming reader for a blob, trying namespaced then legacy key (#580). The one place a
+/// blob request picks its stored copy: GET serves the copy it opens, HEAD describes only a copy it
+/// opens (#1368), so neither speaks of a copy the other could not use.
 ///
 /// This provides backward compatibility during migration from flat to namespaced storage.
 /// The fallback fires ONLY on `NotFound`: the two keys can hold different bytes (a
 /// proxied-current copy vs a pre-migration one), so falling back on a transient backend
 /// error would make which copy is served depend on backend weather — a per-request
 /// divergent answer for the same reference. Transient errors propagate instead.
-async fn storage_get_reader_with_fallback(
+async fn blob_open(
     storage: &Storage,
     ns_key: &str,
     legacy_key: &str,
@@ -1161,7 +1164,9 @@ async fn docker_v2_dispatch(
             return StatusCode::FORBIDDEN.into_response();
         }
         return match method {
-            Method::HEAD => check_blob(state, Path((name.to_string(), digest.to_string()))).await,
+            Method::HEAD => {
+                check_blob(state, headers, Path((name.to_string(), digest.to_string()))).await
+            }
             Method::GET => {
                 download_blob(state, headers, Path((name.to_string(), digest.to_string()))).await
             }
@@ -1286,7 +1291,7 @@ async fn catalog(State(state): State<AppState>) -> Response {
     let keys = match state.storage.list("docker/").await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = ?e, "docker: failed to list storage for catalog");
+            tracing::error!(error = %e.operator_detail(), "docker: failed to list storage for catalog");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -1323,14 +1328,23 @@ async fn catalog(State(state): State<AppState>) -> Response {
     Json(json!({ "repositories": repos })).into_response()
 }
 
+/// HEAD of a blob: the decision GET takes up to its first upstream request, by the same
+/// functions on one version of the rules (#1368) — the name, then the copy GET would open
+/// ([`blob_open`]) with its integrity and quarantine gates, and on a miss the integrity refusal
+/// GET gives before it asks an upstream. A copy GET could not open is not described; a blob GET
+/// would fetch from an upstream is 404 here (a HEAD fills no cache).
 async fn check_blob(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path((name, digest)): Path<(String, String)>,
 ) -> Response {
     let c = canonicalize(&name, &state.config.docker);
     if let Some(r) = c.denied_response() {
         return r;
     }
+    let has_upstream = !c
+        .upstreams_to_try(&state.config.docker.upstreams)
+        .is_empty();
     let name = c.name;
     let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
@@ -1340,45 +1354,83 @@ async fn check_blob(
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
+    let rc = state.curation_snapshot();
+    let internal = match blob_name_decision(&rc, &headers, &name, &digest) {
+        BlobName::Refused(response) => return response,
+        BlobName::Internal => true,
+        BlobName::Allowed => false,
+    };
+
     let (key, legacy_key) = blob_keys(c.namespace.as_deref(), &name, &local, &digest);
-    // Use stat() instead of get() to avoid loading multi-GB blobs into memory
-    // just to return Content-Length on a HEAD request (#526).
-    match storage_stat_with_fallback(&state.storage, &key, &legacy_key).await {
-        Some(meta) => {
-            // Mirror download_blob / HEAD-manifest: a proxy-cached blob still within its
-            // cooldown is reported as held (403), not available — so HEAD and GET agree.
-            // A local/internal blob has no proxy record (`New`) and acks normally.
-            if let Some(resp) = quarantine_cache_serve_gate(&state, &digest) {
+    // The copy GET would serve, opened the way GET opens it; the reader is dropped unread.
+    match blob_open(&state.storage, &key, &legacy_key).await {
+        Ok((size, _reader)) => {
+            if let Some(resp) = stored_blob_refusal(&rc, &state, &name, &digest) {
                 return resp;
             }
-            (
-                StatusCode::OK,
-                [(header::CONTENT_LENGTH, meta.size.to_string())],
-            )
-                .into_response()
+            (StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response()
         }
-        None => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => {
+            // GET goes on to its upstreams, the first of which it asks only after the integrity
+            // check of this name — a refusal it gives before any upstream answers, HEAD gives too.
+            if !internal && has_upstream {
+                if let Some(response) = upstream_integrity_refusal(&rc, &name, &digest) {
+                    return response;
+                }
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
     }
 }
 
-/// Serve a blob already in storage (`key`, or the pre-namespace `legacy_key`): curation
-/// integrity, the quarantine cooldown, `Range` (206/416), else the whole blob through the
-/// streaming digest check. `None` when storage has neither key.
-async fn serve_local_blob(
-    state: &AppState,
+/// What curation says about a blob request by its name and digest, before storage is asked.
+enum BlobName {
+    /// An internal-namespace image: served from local copies only, never proxied (#733).
+    Internal,
+    /// Curation lets the name through.
+    Allowed,
+    /// Curation refuses it: the response GET and HEAD give.
+    Refused(Response),
+}
+
+/// The name decision for a blob, made once per request on the request's version of the rules —
+/// GET, HEAD and every later step of the request read the same `rc` (#1368). Curation is
+/// defence in depth for blobs; an internal-namespace image is operator-owned and skips it.
+fn blob_name_decision(
+    rc: &crate::ReloadableConfig,
     headers: &axum::http::HeaderMap,
     name: &str,
     digest: &str,
-    key: &str,
-    legacy_key: &str,
+) -> BlobName {
+    let engine = &rc.curation_engine;
+    if crate::curation::is_internal_namespace(engine, crate::curation::RegistryType::Docker, name) {
+        return BlobName::Internal;
+    }
+    match crate::curation::check_download(
+        engine,
+        rc.bypass(),
+        headers,
+        crate::curation::RegistryType::Docker,
+        name,
+        crate::curation::RequestVersion::Known(digest.to_string()),
+        None,
+    ) {
+        Some(response) => BlobName::Refused(response),
+        None => BlobName::Allowed,
+    }
+}
+
+/// The gates a stored copy of a blob passes before it is served or described: curation
+/// integrity on the URL digest (content-addressed: the digest IS the hash, no rehash) and the
+/// quarantine cooldown. Internal images pass them too. `Some(403)` refuses.
+fn stored_blob_refusal(
+    rc: &crate::ReloadableConfig,
+    state: &AppState,
+    name: &str,
+    digest: &str,
 ) -> Option<Response> {
-    let (size, reader) = storage_get_reader_with_fallback(&state.storage, key, legacy_key)
-        .await
-        .ok()?;
-    // Curation integrity check using digest from URL (no full-data rehash).
-    // Docker blobs are content-addressed: the URL digest IS the integrity.
     if let Some(response) = crate::curation::verify_integrity_by_hash(
-        &state.curation().curation_engine,
+        &rc.curation_engine,
         crate::curation::RegistryType::Docker,
         name,
         Some(digest),
@@ -1386,12 +1438,45 @@ async fn serve_local_blob(
     ) {
         return Some(response);
     }
+    // A proxy-cached blob still within its cooldown window is held. A blob with no proxy
+    // record (a local push, or an entry pruned past 90d) reads as `New` and is served; only
+    // `Pending` blocks (enforce).
+    quarantine_cache_serve_gate(state, digest)
+}
 
-    // Quarantine: a proxy-cached blob still within its cooldown window is held.
-    // A blob with no proxy record (a local push, or an entry pruned past 90d)
-    // reads as `New` and is served; only `Pending` blocks (enforce). Covers both
-    // the 206 range serve and the 200 full serve below.
-    if let Some(resp) = quarantine_cache_serve_gate(state, digest) {
+/// The curation integrity check of a blob GET is about to ask an upstream for under
+/// `upstream_name`: the URL digest is the hash the spool verifies before storing, so it is
+/// checked before the upstream is opened — a refusal must not strand a circuit-breaker probe.
+fn upstream_integrity_refusal(
+    rc: &crate::ReloadableConfig,
+    upstream_name: &str,
+    digest: &str,
+) -> Option<Response> {
+    crate::curation::verify_integrity_by_hash(
+        &rc.curation_engine,
+        crate::curation::RegistryType::Docker,
+        upstream_name,
+        Some(digest),
+        digest,
+    )
+}
+
+/// Serve a blob already in storage (`key`, or the pre-namespace `legacy_key`): curation
+/// integrity, the quarantine cooldown, `Range` (206/416), else the whole blob through the
+/// streaming digest check. `None` when storage has neither key.
+async fn serve_local_blob(
+    state: &AppState,
+    rc: &crate::ReloadableConfig,
+    headers: &axum::http::HeaderMap,
+    name: &str,
+    digest: &str,
+    key: &str,
+    legacy_key: &str,
+) -> Option<Response> {
+    let (size, reader) = blob_open(&state.storage, key, legacy_key).await.ok()?;
+    // Integrity and quarantine — the gates HEAD asks too. Cover both the 206 range serve and
+    // the 200 full serve below.
+    if let Some(resp) = stored_blob_refusal(rc, state, name, digest) {
         return Some(resp);
     }
 
@@ -1468,33 +1553,22 @@ async fn download_blob(
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
-    // Curation check — defense in depth: check blobs too. #733 serve-local: an internal-namespace
-    // image is operator-owned — skip curation and serve any local blob below; block the upstream
-    // branch separately (never proxy an internal name).
-    let internal = crate::curation::is_internal_namespace(
-        &state.curation().curation_engine,
-        crate::curation::RegistryType::Docker,
-        &name,
-    );
-    if !internal {
-        if let Some(response) = crate::curation::check_download(
-            &state.curation().curation_engine,
-            state.bypass_token().as_deref(),
-            &headers,
-            crate::curation::RegistryType::Docker,
-            &name,
-            crate::curation::RequestVersion::Known(digest.to_string()),
-            None,
-        ) {
-            return response;
-        }
-    }
+    // One version of the rules for the whole request, upstream integrity and a finished fill
+    // included (#1368). #733 serve-local: an internal-namespace image is operator-owned — skip
+    // curation and serve any local blob below; block the upstream branch separately (never proxy
+    // an internal name).
+    let rc = state.curation_snapshot();
+    let internal = match blob_name_decision(&rc, &headers, &name, &digest) {
+        BlobName::Refused(response) => return response,
+        BlobName::Internal => true,
+        BlobName::Allowed => false,
+    };
 
     let (key, legacy_key) = blob_keys(ns.as_deref(), &name, &local, &digest);
 
     // Try local storage first — streaming read, never loads full blob into RAM (#580)
     if let Some(response) =
-        serve_local_blob(&state, &headers, &name, &digest, &key, &legacy_key).await
+        serve_local_blob(&state, &rc, &headers, &name, &digest, &key, &legacy_key).await
     {
         return response;
     }
@@ -1526,16 +1600,7 @@ async fn download_blob(
         .collect();
     for try_name in &names_to_try {
         for (upstream, miss) in upstreams_to_try.iter().zip(misses.iter_mut()) {
-            // Content-addressed: the URL digest is the hash the spool verifies before
-            // storing, so the curation integrity check runs on it before upstream is
-            // opened — a rejection must not strand a circuit-breaker probe.
-            if let Some(response) = crate::curation::verify_integrity_by_hash(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Docker,
-                try_name,
-                Some(&digest),
-                &digest,
-            ) {
+            if let Some(response) = upstream_integrity_refusal(&rc, try_name, &digest) {
                 return response;
             }
             // One upstream fetch per blob, shared by every request that asks while it fills
@@ -1565,6 +1630,7 @@ async fn download_blob(
                     )
                     .await;
                 let target = BlobTarget {
+                    rc: &rc,
                     name: &name,
                     upstream_name: try_name,
                     digest: &digest,
@@ -1573,13 +1639,28 @@ async fn download_blob(
                     upstream_url: &upstream.url,
                 };
                 match flight {
-                    Some(Flight::Leader { value, own, lease }) => {
-                        return lead_fill(&state, value, own, Some(lease), &target, &headers).await;
+                    Some(Flight::Leader {
+                        value: BlobShare::Fill(share),
+                        own: Some(own),
+                        lease,
+                    }) => {
+                        return lead_fill(&state, share, own, Some(lease), &target, &headers).await;
                     }
-                    Some(Flight::Alone { value, own }) => {
-                        return lead_fill(&state, value, own, None, &target, &headers).await;
+                    Some(Flight::Alone {
+                        value: BlobShare::Fill(share),
+                        own: Some(own),
+                    }) => {
+                        return lead_fill(&state, share, own, None, &target, &headers).await;
                     }
-                    Some(Flight::Follower(share)) => {
+                    // The guard refused where the upstream sent this request or the leader it
+                    // waited on: final — no next name, no next upstream, no fill. A leader
+                    // drops its lease here, after its waiters were woken with the refusal.
+                    Some(
+                        Flight::Leader { .. }
+                        | Flight::Alone { .. }
+                        | Flight::Follower(BlobShare::Refused),
+                    ) => return crate::upstream_client::refused_response(),
+                    Some(Flight::Follower(BlobShare::Fill(share))) => {
                         if let Some(response) = follow_fill(&state, share, &target, &headers).await
                         {
                             return response;
@@ -2674,11 +2755,14 @@ fn miss_key(namespace: Option<&str>, name: &str, reference: &str) -> String {
 }
 
 /// What the requests that ask for one missing tag share (#1192): a waiter takes the leader's
-/// `NotFound` as the answer, and asks the upstreams itself after any other share.
+/// `NotFound` as the answer, and the leader's `Refused` (an upstream sent the leader
+/// where the guard refuses to go) as a final 502; it asks the upstreams itself after any other
+/// share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ManifestShare {
     Found,
     NotFound,
+    Refused,
     Unanswered,
 }
 
@@ -2936,6 +3020,7 @@ async fn get_manifest(
                 .await;
                 let share = match &attempt {
                     ManifestAttempt::Found(_) => ManifestShare::Found,
+                    ManifestAttempt::Missed(miss) if miss.guard_refused() => ManifestShare::Refused,
                     ManifestAttempt::Missed(miss) if miss.all_not_found() => {
                         ManifestShare::NotFound
                     }
@@ -2963,6 +3048,10 @@ async fn get_manifest(
         Some(Flight::Alone { own, .. }) => (own, None),
         Some(Flight::Follower(ManifestShare::NotFound)) if cached.is_none() => {
             return manifest_unknown_response(&name, &reference);
+        }
+        // Final, as for the leader: no upstream asked again and no stale copy served.
+        Some(Flight::Follower(ManifestShare::Refused)) => {
+            return crate::upstream_client::refused_response();
         }
         Some(Flight::Follower(_)) | None => (
             ask_manifest_upstreams(&state, &upstreams_to_try, &name, &reference, &key).await,
@@ -3399,7 +3488,7 @@ async fn list_tags(
     let mut keys = match state.storage.list(&prefix).await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(error = ?e, "docker: failed to list manifests for tags");
+            tracing::error!(error = %e.operator_detail(), "docker: failed to list manifests for tags");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
@@ -3412,7 +3501,7 @@ async fn list_tags(
         match state.storage.list(&legacy_prefix).await {
             Ok(legacy_keys) => legacy_keys,
             Err(e) => {
-                tracing::error!(error = ?e, "docker: failed to list legacy manifests for tags");
+                tracing::error!(error = %e.operator_detail(), "docker: failed to list legacy manifests for tags");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         }
@@ -3820,7 +3909,7 @@ async fn delete_manifest(
         if let Err(e) =
             delete_tags_for_digest(&state, ns.as_deref(), &name, &local, &reference).await
         {
-            tracing::error!(error = %e, name = %name, reference = %reference, "delete by digest: reading the tags failed; nothing deleted");
+            tracing::error!(error = %e.operator_detail(), name = %name, reference = %reference, "delete by digest: reading the tags failed; nothing deleted");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
@@ -3924,131 +4013,6 @@ pub struct UpstreamBlob {
     _download_gauge_guard: ProxyDownloadGuard,
 }
 
-/// Progress of an in-flight spool, published to the response followers reading it.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SpoolStatus {
-    /// Bytes flushed to the spool file so far.
-    pub written: u64,
-    /// `Some` once the spool has finished: the upstream body is complete and verified
-    /// (`Ok`) or the fetch failed and the file is being discarded (`Err`).
-    pub done: Option<Result<(), String>>,
-}
-
-/// Temp file a spool writes into. Created by the caller so a follower can open its own
-/// handle before the first byte lands and keep reading it after storage moves or the
-/// guard deletes the path.
-pub(crate) struct SpoolFile {
-    path: std::path::PathBuf,
-    file: tokio::fs::File,
-    guard: TempFileGuard,
-}
-
-impl SpoolFile {
-    pub(crate) async fn create(temp_dir: &std::path::Path) -> Result<Self, ProxyError> {
-        let path = temp_dir.join(format!("proxy-{}", uuid::Uuid::new_v4()));
-        let guard = TempFileGuard::new(path.clone());
-        let file = tokio::fs::File::create(&path)
-            .await
-            .map_err(|e| ProxyError::Network(format!("temp file create: {}", e)))?;
-        Ok(Self { path, file, guard })
-    }
-
-    /// A second, read-only handle on the spool file for a response to follow.
-    pub(crate) async fn follower(&self) -> std::io::Result<tokio::fs::File> {
-        tokio::fs::File::open(&self.path).await
-    }
-}
-
-/// Read a spool file as it is being written, ending when the spool reports completion.
-///
-/// Bytes are released only up to what the spool has flushed, less a one-byte holdback
-/// until it reports `done`: with a `Content-Length` body hyper stops reading once the
-/// declared bytes are out, so the digest verdict has to gate the final byte, not EOF. A
-/// failed spool surfaces as a read error, so the response aborts short instead of ending
-/// cleanly. Progress is re-read after every short read, so bytes flushed between a read
-/// and the next status check are never waited on.
-///
-/// `file` is positioned at byte `start` of the blob: a ranged response follows the
-/// spool from there. A spool that reports nothing for `stall` fails the read.
-fn spool_follower(
-    file: tokio::fs::File,
-    status: tokio::sync::watch::Receiver<SpoolStatus>,
-    start: u64,
-    stall: Duration,
-) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send {
-    const READ_BUF: usize = 256 * 1024;
-    const HOLDBACK_BYTES: u64 = 1;
-    // Flushed bytes are visible to a second handle at once; a run of empty reads below
-    // the published count means the file is gone or truncated, not still in flight.
-    const MAX_EMPTY_READS: u32 = 1_000;
-    futures::stream::unfold(
-        (file, status, start, 0u32),
-        move |(mut file, mut status, mut offset, mut empty_reads)| async move {
-            use tokio::io::AsyncReadExt;
-            loop {
-                let current = status.borrow_and_update().clone();
-                let released = match &current.done {
-                    Some(Ok(())) => current.written,
-                    Some(Err(reason)) => {
-                        let err =
-                            std::io::Error::other(format!("upstream blob fetch failed: {reason}"));
-                        return Some((Err(err), (file, status, offset, empty_reads)));
-                    }
-                    None => current.written.saturating_sub(HOLDBACK_BYTES),
-                };
-                if offset < released {
-                    let want = usize::try_from(released - offset)
-                        .unwrap_or(READ_BUF)
-                        .min(READ_BUF);
-                    let mut buf = vec![0u8; want];
-                    match file.read(&mut buf).await {
-                        Ok(0) => {
-                            empty_reads += 1;
-                            if empty_reads > MAX_EMPTY_READS {
-                                let err = std::io::Error::other(format!(
-                                    "spool published {} bytes but only {} were readable",
-                                    current.written, offset
-                                ));
-                                return Some((Err(err), (file, status, offset, empty_reads)));
-                            }
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                        }
-                        Ok(n) => {
-                            empty_reads = 0;
-                            offset += n as u64;
-                            buf.truncate(n);
-                            return Some((
-                                Ok(Bytes::from(buf)),
-                                (file, status, offset, empty_reads),
-                            ));
-                        }
-                        Err(e) => return Some((Err(e), (file, status, offset, empty_reads))),
-                    }
-                    continue;
-                }
-                if current.done.is_some() {
-                    return None;
-                }
-                // CANCEL-SAFETY: `changed()` only borrows the receiver; a timeout drops the
-                // wait and the stream ends with an error, the file handle goes with it.
-                match tokio::time::timeout(stall, status.changed()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => {
-                        let err = std::io::Error::other("upstream blob fetch abandoned");
-                        return Some((Err(err), (file, status, offset, empty_reads)));
-                    }
-                    Err(_) => {
-                        let err = std::io::Error::other(format!(
-                            "upstream blob fill reported nothing for {stall:?}"
-                        ));
-                        return Some((Err(err), (file, status, offset, empty_reads)));
-                    }
-                }
-            }
-        },
-    )
-}
-
 /// Answer a blob cache miss from the spool as it fills.
 ///
 /// The last byte is withheld until the spool has verified the digest, so a poisoned
@@ -4133,9 +4097,18 @@ async fn spool_response(
     response.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// What a request joining a running blob fill needs — the value a fill's leader publishes
-/// through `blob_flights` (#1003): the spool file to open its own read handle on, the fill's
-/// progress, and upstream's declared length for `Range`.
+/// What the leader of a blob flight publishes through `blob_flights` to the requests waiting
+/// on it: the fill it opened (#1003), or the guard's refusal of where the upstream sent it
+/// — the answer of every waiter, which then asks no upstream itself. A leader that
+/// is cancelled or fails otherwise publishes nothing, and its waiters elect a new one.
+#[derive(Clone)]
+pub(crate) enum BlobShare {
+    Fill(SpoolShare),
+    Refused,
+}
+
+/// What a request joining a running blob fill needs: the spool file to open its own read
+/// handle on, the fill's progress, and upstream's declared length for `Range`.
 #[derive(Clone)]
 pub(crate) struct SpoolShare {
     path: std::path::PathBuf,
@@ -4162,7 +4135,8 @@ enum FillStartError {
 
 /// Open a fill: the spool file and its first read handle, then the upstream request. The
 /// spool exists before upstream answers, so once a circuit-breaker probe is taken the
-/// only exits left are the ones the spool task records.
+/// only exits left are the ones the spool task records. An upstream request the guard
+/// refused opens no fill: [`BlobShare::Refused`] with no leader part, for the waiters.
 async fn start_fill(
     state: &AppState,
     upstream_url: &str,
@@ -4171,7 +4145,7 @@ async fn start_fill(
     digest: &str,
     temp_dir: &std::path::Path,
     failure: &mut Option<FillStartError>,
-) -> Option<(SpoolShare, LeaderFill)> {
+) -> Option<(BlobShare, Option<LeaderFill>)> {
     let spool = match SpoolFile::create(temp_dir).await {
         Ok(spool) => spool,
         Err(e) => {
@@ -4208,15 +4182,16 @@ async fn start_fill(
                 content_length: blob.content_length,
             };
             Some((
-                share,
-                LeaderFill {
+                BlobShare::Fill(share),
+                Some(LeaderFill {
                     blob,
                     spool,
                     follower,
                     progress,
-                },
+                }),
             ))
         }
+        Err(ProxyError::Refused) => Some((BlobShare::Refused, None)),
         Err(e) => {
             *failure = Some(FillStartError::Upstream(e));
             None
@@ -4230,7 +4205,7 @@ async fn lead_fill(
     state: &AppState,
     share: SpoolShare,
     own: LeaderFill,
-    lease: Option<crate::proxy_coalesce::Lease<SpoolShare>>,
+    lease: Option<crate::proxy_coalesce::Lease<BlobShare>>,
     blob: &BlobTarget<'_>,
     headers: &axum::http::HeaderMap,
 ) -> Response {
@@ -4272,7 +4247,8 @@ async fn lead_fill(
 
 /// Follow a fill another request leads, from the joiner's own read handle on the spool.
 /// `None` when the fill can no longer be joined — it failed, or it finished and its spool
-/// has already moved into storage — so the caller looks in storage or leads a new fill.
+/// has already moved into storage — so the caller looks in storage or leads a new fill. A
+/// fill the guard refused is not left: its refusal is the joiner's answer (502).
 async fn join_fill(
     state: &AppState,
     share: SpoolShare,
@@ -4280,8 +4256,10 @@ async fn join_fill(
     upstream_url: &str,
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
-    if matches!(share.status.borrow().done, Some(Err(_))) {
-        return None;
+    match &share.status.borrow().done {
+        Some(Err(SpoolFailure::Refused)) => return Some(crate::upstream_client::refused_response()),
+        Some(Err(SpoolFailure::Failed(_))) => return None,
+        Some(Ok(())) | None => {}
     }
     // An open handle survives the spool's later rename into storage or its removal.
     let follower = tokio::fs::File::open(&share.path).await.ok()?;
@@ -4305,6 +4283,9 @@ async fn join_fill(
 /// The blob a request asked for, as its own request resolved it: the canonical name and
 /// storage keys, and the upstream (with the name it goes by there) it is fetched from.
 struct BlobTarget<'a> {
+    /// The version of the rules the request started with: a fill that finished before the
+    /// request joined it is served from storage under the same rules (#1368).
+    rc: &'a crate::ReloadableConfig,
     name: &'a str,
     upstream_name: &'a str,
     digest: &'a str,
@@ -4327,6 +4308,7 @@ async fn follow_fill(
     }
     serve_local_blob(
         state,
+        blob.rc,
         headers,
         blob.name,
         blob.digest,
@@ -4362,7 +4344,7 @@ fn spawn_blob_spool(
     spool: SpoolFile,
     target: &BlobTarget<'_>,
     progress: tokio::sync::watch::Sender<SpoolStatus>,
-    lease: Option<crate::proxy_coalesce::Lease<SpoolShare>>,
+    lease: Option<crate::proxy_coalesce::Lease<BlobShare>>,
 ) {
     use futures::FutureExt as _;
     use std::panic::AssertUnwindSafe;
@@ -4389,12 +4371,22 @@ fn spawn_blob_spool(
         .await;
         let mut fetched = match outcome {
             Ok(fetched) => fetched,
+            Err(ProxyError::Refused) => {
+                tracing::warn!(key = %key, "Docker blob fill refused mid-stream");
+                // A refusal is reported while the flight is still held, so a request that
+                // joined the fill takes the refusal as its answer instead of a fill of
+                // its own.
+                progress.send_modify(|s| s.done = Some(Err(SpoolFailure::Refused)));
+                drop(lease);
+                return;
+            }
             Err(e) => {
                 tracing::warn!(error = ?e, key = %key, "Docker blob proxy fetch failed mid-stream");
                 // Release the flight before announcing the failure, so a request that sees
                 // it can only start a fresh fill, never join this dead one.
                 drop(lease);
-                progress.send_modify(|s| s.done = Some(Err(format!("{e:?}"))));
+                progress
+                    .send_modify(|s| s.done = Some(Err(SpoolFailure::Failed(format!("{e:?}")))));
                 return;
             }
         };
@@ -4409,7 +4401,9 @@ fn spawn_blob_spool(
             // TempFileGuard drops and cleans up; the follower's own handle still reads
             // to the end, and the verifying stream fails the response before its last frame.
             drop(lease);
-            progress.send_modify(|s| s.done = Some(Err("SHA-256 mismatch".to_string())));
+            progress.send_modify(|s| {
+                s.done = Some(Err(SpoolFailure::Failed("SHA-256 mismatch".to_string())))
+            });
             return;
         }
         // The digest is the verdict the response is waiting on; release the last byte
@@ -4451,7 +4445,7 @@ fn spawn_blob_spool(
             tracing::error!(panic = ?panic, key = %panic_key, "Docker blob spool task panicked");
             on_panic.send_modify(|s| {
                 if s.done.is_none() {
-                    s.done = Some(Err("spool task panicked".to_string()));
+                    s.done = Some(Err(SpoolFailure::Failed("spool task panicked".to_string())));
                 }
             });
         }
@@ -4461,7 +4455,7 @@ fn spawn_blob_spool(
 /// How to ask upstream for a blob again: kept with an opened blob so a spool that loses
 /// the connection mid-body can request the missing tail instead of failing the fill.
 struct BlobSource {
-    client: reqwest::Client,
+    client: crate::upstream_client::UpstreamClient,
     upstream_url: String,
     name: String,
     url: String,
@@ -4471,12 +4465,31 @@ struct BlobSource {
     timeout: u64,
 }
 
+/// The error of an upstream request that produced no response, with the breaker told: the
+/// guard's refusal is not the upstream failing, so the probe goes back as it was and the
+/// miss says `Refused`; anything else is the upstream failing.
+fn send_failed(
+    cb: &CircuitBreakerRegistry,
+    cb_key: &str,
+    probe: ProbeToken,
+    e: &crate::upstream_client::UpstreamError,
+) -> ProxyError {
+    if e.is_refused() {
+        cb.release_probe(cb_key, probe);
+        return ProxyError::Refused;
+    }
+    cb.record_failure(cb_key, probe);
+    ProxyError::Network(e.to_string())
+}
+
 /// Why a blob request produced no response.
 enum BlobRequestError {
     /// Connection, TLS or header timeout: counts against the upstream's breaker.
     Network(String),
     /// Upstream answered 401 and no token came of it: refused, or the token server failed.
     Token(TokenError),
+    /// The guard refused where the request led: neither the upstream down nor alive.
+    Guard,
 }
 
 impl BlobSource {
@@ -4484,6 +4497,7 @@ impl BlobSource {
     fn proxy_error(&self, e: BlobRequestError) -> ProxyError {
         match e {
             BlobRequestError::Network(reason) => ProxyError::Network(reason),
+            BlobRequestError::Guard => ProxyError::Refused,
             BlobRequestError::Token(e) => token_error(
                 e,
                 &self.upstream_url,
@@ -4578,6 +4592,7 @@ impl BlobSource {
         // timeout drops the connection attempt before any body byte reaches the spool.
         match tokio::time::timeout(Duration::from_secs(self.timeout), request.send()).await {
             Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) if e.is_refused() => Err(BlobRequestError::Guard),
             Ok(Err(e)) => Err(BlobRequestError::Network(e.to_string())),
             Err(_) => Err(BlobRequestError::Network(format!(
                 "no response headers within {}s",
@@ -4602,6 +4617,7 @@ impl BlobSource {
             Err(BlobRequestError::Network(reason)) => {
                 return Err(FillFailure::Unavailable(ProxyError::Network(reason)))
             }
+            Err(BlobRequestError::Guard) => return Err(FillFailure::Refused(ProxyError::Refused)),
             Err(e @ BlobRequestError::Token(_)) => {
                 return Err(FillFailure::Refused(self.proxy_error(e)))
             }
@@ -4680,7 +4696,7 @@ fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
 /// per-chunk `read_timeout` of the spool, which also resumes a cut body.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_blob_from_upstream(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     upstream_url: &str,
     name: &str,
     digest: &str,
@@ -4730,8 +4746,16 @@ pub async fn open_blob_from_upstream(
             cb.record_failure(&cb_key, probe);
             return Err(ProxyError::Network(reason));
         }
+        Err(BlobRequestError::Guard) => {
+            cb.release_probe(&cb_key, probe);
+            return Err(ProxyError::Refused);
+        }
         // The registry answered (401) and the token server gave no token: an auth
         // issue, not the registry down — alive, as on resume (`FillFailure::Refused`).
+        Err(BlobRequestError::Token(TokenError::Guard)) => {
+            cb.release_probe(&cb_key, probe);
+            return Err(ProxyError::Refused);
+        }
         Err(e @ BlobRequestError::Token(_)) => {
             cb.record_alive(&cb_key, probe);
             return Err(source.proxy_error(e));
@@ -4898,6 +4922,12 @@ pub(crate) async fn spool_upstream_blob(
                 .await
             {
                 Ok(next) => break next,
+                // The guard refused where the resume led: the fill ends here, nothing is
+                // stored, and the breaker is left as it was.
+                Err(FillFailure::Refused(ProxyError::Refused)) => {
+                    cb.release_probe(&cb_key, probe);
+                    return Err(ProxyError::Refused);
+                }
                 // A rate-limited upstream is not asked again within its window: the fill ends.
                 Err(FillFailure::Refused(e @ ProxyError::RateLimited { .. })) => {
                     cb.record_alive(&cb_key, probe);
@@ -4934,7 +4964,7 @@ pub(crate) async fn spool_upstream_blob(
 /// [`spool_upstream_blob`] separately.
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_blob_from_upstream(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     upstream_url: &str,
     name: &str,
     digest: &str,
@@ -4987,6 +5017,8 @@ fn token_error(
             tracing::error!(upstream = %upstream_url, name, "Failed to acquire token");
             ProxyError::Network("token fetch failed".into())
         }
+        // The guard already logged the refused realm.
+        TokenError::Guard => ProxyError::Refused,
     }
 }
 
@@ -4994,7 +5026,7 @@ fn token_error(
 /// Returns (manifest_bytes, content_type)
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_manifest_from_upstream(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     upstream_url: &str,
     name: &str,
     reference: &str,
@@ -5040,8 +5072,7 @@ pub async fn fetch_manifest_from_upstream(
             url = %crate::url_userinfo::masked(&url),
             "Failed to send request to upstream"
         );
-        cb.record_failure(&cb_key, probe);
-        ProxyError::Network(e.to_string())
+        send_failed(cb, &cb_key, probe, &e)
     })?;
 
     tracing::debug!(status = %response.status(), "Initial upstream response");
@@ -5070,14 +5101,19 @@ pub async fn fetch_manifest_from_upstream(
                     .await
                     .map_err(|e| {
                         tracing::error!(error = %e, "Failed to send authenticated request");
-                        cb.record_failure(&cb_key, probe);
-                        ProxyError::Network(e.to_string())
+                        send_failed(cb, &cb_key, probe, &e)
                     })?
             }
             // The registry answered (401) and gave no token: an auth issue, not the
             // registry down — alive, so the probe is returned.
             Err(e) => {
-                cb.record_alive(&cb_key, probe);
+                // A realm the guard refused says nothing of the registry: the probe goes back
+                // as it was. Any other token failure is the registry answering: alive.
+                if e == TokenError::Guard {
+                    cb.release_probe(&cb_key, probe);
+                } else {
+                    cb.record_alive(&cb_key, probe);
+                }
                 return Err(token_error(e, upstream_url, name, basic_auth));
             }
         }
@@ -5133,7 +5169,7 @@ const MAX_UPSTREAM_TAG_PAGES: usize = 200;
 /// credentials, and its breaker. Copied into each page of the listing.
 #[derive(Clone, Copy)]
 struct TagListing<'a> {
-    client: &'a reqwest::Client,
+    client: &'a crate::upstream_client::UpstreamClient,
     upstream_url: &'a str,
     name: &'a str,
     docker_auth: &'a DockerAuth,
@@ -5198,8 +5234,7 @@ async fn fetch_tags_page(
     }
     let response = request.send().await.map_err(|e| {
         tracing::error!(error = %e, url = %url, "Failed to send tag list request to upstream");
-        cb.record_failure(&cb_key, probe);
-        ProxyError::Network(e.to_string())
+        send_failed(cb, &cb_key, probe, &e)
     })?;
 
     let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -5221,12 +5256,17 @@ async fn fetch_tags_page(
                 .await
                 .map_err(|e| {
                     tracing::error!(error = %e, "Failed to send authenticated tag list request");
-                    cb.record_failure(&cb_key, probe);
-                    ProxyError::Network(e.to_string())
+                    send_failed(cb, &cb_key, probe, &e)
                 })?,
             // The registry answered (401) and gave no token: an auth issue, not the registry down.
             Err(e) => {
-                cb.record_alive(&cb_key, probe);
+                // A realm the guard refused says nothing of the registry: the probe goes back
+                // as it was. Any other token failure is the registry answering: alive.
+                if e == TokenError::Guard {
+                    cb.release_probe(&cb_key, probe);
+                } else {
+                    cb.record_alive(&cb_key, probe);
+                }
                 return Err(token_error(e, upstream_url, name, basic_auth));
             }
         }
@@ -11457,6 +11497,64 @@ mod integration_tests {
         }
     }
 
+    /// A delete by digest whose tags listing cannot read the store removes nothing, answers
+    /// without a path, and logs the directory for the operator.
+    #[tokio::test]
+    async fn a_delete_by_digest_over_an_unreadable_manifests_directory_logs_its_path() {
+        use sha2::Digest;
+        use std::os::unix::fs::PermissionsExt;
+        let (_server, ctx, _ns) = table_context().await;
+        let pushed = table_push(&ctx).await;
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&pushed)));
+        let sub = ctx._tempdir.path().join("docker/corp/app/manifests/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&sub).is_err();
+        let path = format!("corp/app/manifests/{digest}");
+        let (capture, guard) = crate::test_helpers::LogCapture::start();
+        let resp = {
+            use axum::extract::{Path, State};
+            use axum::http::Uri;
+            use axum::Extension;
+            super::docker_v2_dispatch(
+                State(ctx.state.clone()),
+                Method::DELETE,
+                Path(path.clone()),
+                Extension(crate::auth::NamespaceAuthority::Unrestricted),
+                format!("/v2/{path}").parse::<Uri>().unwrap(),
+                axum::http::HeaderMap::new(),
+                Body::empty(),
+            )
+            .await
+        };
+        drop(guard);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable, "precondition: the test runs as root");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        assert!(
+            !body.contains("manifests/sub"),
+            "no path in the body: {body}"
+        );
+        let log = capture.text();
+        assert!(
+            log.contains("docker/corp/app/manifests/sub"),
+            "path in the log: {log}"
+        );
+        assert!(ctx
+            .state
+            .storage
+            .stat(&super::manifest_key(None, "corp/app", "1.0"))
+            .await
+            .is_some());
+        assert!(ctx
+            .state
+            .storage
+            .stat(&super::manifest_key(None, "corp/app", &digest))
+            .await
+            .is_some());
+    }
+
     /// A push by digest with other bytes is refused also where an upstream is configured (the
     /// name then has an upstream namespace).
     #[tokio::test]
@@ -15047,6 +15145,83 @@ mod integration_tests {
         );
     }
 
+    /// Four requests for one tag while its upstream answers a redirect inside. The
+    /// leader asks once and is refused; the requests waiting on it take that refusal as their
+    /// answer — 502 for every client, the upstream asked once, nothing reached inside.
+    #[tokio::test]
+    async fn docker_manifest_waiters_share_the_leaders_refusal() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in inside.incoming() {
+                if stream.is_ok() {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        let hub = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header(
+                        "location",
+                        format!("http://localhost:{port}/inside").as_str(),
+                    )
+                    .set_delay(std::time::Duration::from_millis(800)),
+            )
+            .mount(&hub)
+            .await;
+        let url = hub.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstreams = vec![crate::config::DockerUpstream {
+                url,
+                auth: None,
+                namespace: None,
+                prefix: None,
+                namespaces: Vec::new(),
+                metadata_ttl: None,
+            }];
+        });
+        let mut requests = Vec::new();
+        for _ in 0..4 {
+            let app = ctx.app.clone();
+            let request = tokio::spawn(async move {
+                send(
+                    &app,
+                    Method::GET,
+                    "/v2/library/app/manifests/v1",
+                    Body::empty(),
+                )
+                .await
+                .status()
+            });
+            requests.push(request);
+        }
+        for request in requests {
+            assert_eq!(request.await.unwrap(), StatusCode::BAD_GATEWAY);
+        }
+        let asked = hub.received_requests().await.unwrap();
+        assert_eq!(
+            asked.len(),
+            1,
+            "a waiter asked the upstream again instead of taking the leader's refusal: {:?}",
+            asked
+                .iter()
+                .map(|r| r.url.path().to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "NORA connected inside"
+        );
+    }
+
     /// Repeats of a tag that no upstream has, within `miss_ttl`, are answered without asking the
     /// upstreams again (#1192).
     #[tokio::test]
@@ -15528,128 +15703,6 @@ mod stream_spool_tests {
         assert_eq!(proxy_temp_count(&ctx), 0);
     }
 
-    async fn follower_over(
-        bytes: &[u8],
-        status: super::SpoolStatus,
-    ) -> (
-        std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<Bytes>> + Send>>,
-        tokio::sync::watch::Sender<super::SpoolStatus>,
-        tempfile::TempDir,
-    ) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("spool");
-        tokio::fs::write(&path, bytes).await.unwrap();
-        let file = tokio::fs::File::open(&path).await.unwrap();
-        let (tx, rx) = tokio::sync::watch::channel(status);
-        (
-            Box::pin(super::spool_follower(file, rx, 0, Duration::from_secs(60))),
-            tx,
-            dir,
-        )
-    }
-
-    /// A spool that reports nothing past the stall ceiling fails the read instead of
-    /// holding the response forever.
-    #[tokio::test]
-    async fn spool_follower_fails_past_the_stall_ceiling() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("spool");
-        tokio::fs::write(&path, b"abc").await.unwrap();
-        let file = tokio::fs::File::open(&path).await.unwrap();
-        let (_tx, rx) = tokio::sync::watch::channel(super::SpoolStatus {
-            written: 3,
-            done: None,
-        });
-        let mut follower = Box::pin(super::spool_follower(
-            file,
-            rx,
-            0,
-            Duration::from_millis(100),
-        ));
-        // Two bytes are released (one held back), then nothing more ever comes.
-        let first = tokio::time::timeout(Duration::from_secs(1), follower.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.as_ref(), b"ab");
-        let stalled = tokio::time::timeout(Duration::from_secs(2), follower.next())
-            .await
-            .expect("the ceiling ends the wait")
-            .expect("an item, not a clean end");
-        assert!(stalled.is_err(), "a silent spool must fail the read");
-    }
-
-    /// The follower withholds the last flushed byte until the spool reports a verified
-    /// end, so a `Content-Length` body can never complete on unverified bytes.
-    #[tokio::test]
-    async fn spool_follower_withholds_last_byte_until_done() {
-        let data = b"0123456789";
-        let pending = super::SpoolStatus {
-            written: data.len() as u64,
-            done: None,
-        };
-        let (mut follower, tx, _dir) = follower_over(data, pending).await;
-
-        let first = follower.next().await.unwrap().unwrap();
-        assert_eq!(first.as_ref(), &data[..data.len() - 1]);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), follower.next())
-                .await
-                .is_err(),
-            "the last byte must not be released while the spool is unverified"
-        );
-
-        tx.send_modify(|s| s.done = Some(Ok(())));
-        let last = follower.next().await.unwrap().unwrap();
-        assert_eq!(last.as_ref(), &data[data.len() - 1..]);
-        assert!(
-            follower.next().await.is_none(),
-            "EOF after the verified last byte"
-        );
-    }
-
-    /// A spool that ends in failure turns into a read error before the last byte.
-    #[tokio::test]
-    async fn spool_follower_errors_on_failed_spool() {
-        let data = b"0123456789";
-        let pending = super::SpoolStatus {
-            written: data.len() as u64,
-            done: None,
-        };
-        let (mut follower, tx, _dir) = follower_over(data, pending).await;
-        let first = follower.next().await.unwrap().unwrap();
-        assert_eq!(first.len(), data.len() - 1);
-
-        tx.send_modify(|s| s.done = Some(Err("SHA-256 mismatch".to_string())));
-        let err = follower.next().await.unwrap().unwrap_err();
-        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
-    }
-
-    /// Bytes flushed between a short read and the status check are picked up without
-    /// waiting for a further update.
-    #[tokio::test]
-    async fn spool_follower_reads_bytes_published_before_it_waited() {
-        let data = b"abcdef";
-        let empty = super::SpoolStatus {
-            written: 0,
-            done: None,
-        };
-        let (mut follower, tx, _dir) = follower_over(data, empty).await;
-        let pending = tokio::time::timeout(Duration::from_millis(100), follower.next());
-        assert!(
-            pending.await.is_err(),
-            "nothing is released before any flush"
-        );
-        tx.send_modify(|s| s.written = data.len() as u64);
-        let chunk = tokio::time::timeout(Duration::from_secs(1), follower.next())
-            .await
-            .expect("published bytes must be delivered")
-            .unwrap()
-            .unwrap();
-        assert_eq!(chunk.as_ref(), &data[..data.len() - 1]);
-    }
-
     async fn serve_ctx(ctx: &TestContext) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -15832,6 +15885,9 @@ mod upstream_resume_tests {
         pub(super) delay: Duration,
         /// Pause before the response headers.
         pub(super) header_delay: Duration,
+        /// Answer 302 to `http://localhost:<port>/inside` instead of the blob (a name no
+        /// one named, which the guard refuses).
+        pub(super) redirect_to_localhost: Option<u16>,
     }
 
     impl Plan {
@@ -15842,6 +15898,7 @@ mod upstream_resume_tests {
                 piece: 64 * 1024,
                 delay: Duration::ZERO,
                 header_delay: Duration::ZERO,
+                redirect_to_localhost: None,
             }
         }
         pub(super) fn cut(after: usize) -> Self {
@@ -15930,6 +15987,13 @@ mod upstream_resume_tests {
                             .map(String::from);
                         let _ = ranges.send(range.clone());
                         tokio::time::sleep(plan.header_delay).await;
+                        if let Some(port) = plan.redirect_to_localhost {
+                            return Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(header::LOCATION, format!("http://localhost:{port}/inside"))
+                                .body(Body::empty())
+                                .unwrap();
+                        }
                         let from = range
                             .as_deref()
                             .filter(|_| plan.honor_range)
@@ -16122,6 +16186,55 @@ mod upstream_resume_tests {
         );
         assert!(cached(&ctx, &digest).await, "resumed blob must be cached");
         assert_eq!(proxy_temp_count(&ctx), 0);
+    }
+
+    /// A resume the upstream redirects to an inside address the guard refuses ends the
+    /// fill there — no further resume, nothing stored, no temp file left; the 200 already went
+    /// out, so the client's stream ends cut (accepted: a late refusal cannot become a 502).
+    #[tokio::test]
+    async fn a_refused_resume_ends_the_fill_without_storing() {
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in inside.incoming() {
+                if stream.is_ok() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let (blob, digest) = layer(256 * 1024 + 7);
+        let half = blob.len() / 2;
+        let upstream = scripted_upstream(
+            blob.clone(),
+            vec![
+                Plan::cut(half),
+                Plan {
+                    redirect_to_localhost: Some(port),
+                    ..Plan::fast()
+                },
+            ],
+            None,
+        )
+        .await;
+        let ctx = ctx_for(&upstream, 5);
+
+        let response = pull(&ctx, &digest).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        assert!(
+            body.as_ref().map_or(true, |b| b.len() < blob.len()),
+            "a refused resume still delivered the whole blob"
+        );
+        assert_eq!(
+            upstream.hits.load(Ordering::SeqCst),
+            2,
+            "the fill resumed again after the refusal"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "NORA connected inside");
+        assert!(!cached(&ctx, &digest).await, "a refused fill was stored");
+        assert_eq!(proxy_temp_count(&ctx), 0, "a refused fill left its spool");
     }
 
     /// An upstream that ignores `Range` on the resume and answers 200 with the whole
@@ -16772,7 +16885,7 @@ mod blob_single_flight_tests {
             let done = if ok {
                 Ok(())
             } else {
-                Err("fill failed".to_string())
+                Err(super::SpoolFailure::Failed("fill failed".to_string()))
             };
             let (tx, status) = tokio::sync::watch::channel(super::SpoolStatus {
                 written: blob.len() as u64,
@@ -16785,7 +16898,9 @@ mod blob_single_flight_tests {
                 content_length: Some(blob.len() as u64),
             }
         };
+        let rc = ctx.state.curation_snapshot();
         let target = super::BlobTarget {
+            rc: &rc,
             name: &c.name,
             upstream_name: "library/test",
             digest: &digest,
@@ -16820,6 +16935,167 @@ mod blob_single_flight_tests {
         assert!(cached(&ctx, &digest).await);
         assert_eq!(body_of(pull(&ctx, &digest).await).await.unwrap(), blob);
         assert_eq!(upstream.hits.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- a leader's refusal is the answer of every request waiting on it ----
+
+    /// A listener on loopback that only counts the connections it accepts: the inside service.
+    fn inside_counter() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in inside.incoming() {
+                if stream.is_ok() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        (port, accepted)
+    }
+
+    /// A cold pull of `digest` on its own task: the status and the body as it ended.
+    fn spawn_pull(
+        ctx: &crate::test_helpers::TestContext,
+        digest: &str,
+    ) -> tokio::task::JoinHandle<(StatusCode, Result<Vec<u8>, axum::Error>)> {
+        let app = ctx.app.clone();
+        let uri = format!("/v2/library/test/blobs/{digest}");
+        let pull = tokio::spawn(async move {
+            let response = crate::test_helpers::send(&app, Method::GET, &uri, Body::empty()).await;
+            (response.status(), body_of(response).await)
+        });
+        pull
+    }
+
+    /// Four cold pulls of one layer while its upstream answers a redirect inside: the leader
+    /// asks once and is refused, and the three waiting on it take that refusal as their answer —
+    /// 502 for every client, the upstream asked once, nothing stored, no spool left.
+    #[tokio::test]
+    async fn waiters_share_the_leaders_refusal() {
+        let (port, accepted) = inside_counter();
+        let (blob, digest) = layer(64 * 1024);
+        let refusing = Plan {
+            header_delay: Duration::from_millis(800),
+            redirect_to_localhost: Some(port),
+            ..Plan::fast()
+        };
+        let upstream = scripted_upstream(blob, vec![refusing], None).await;
+        let ctx = ctx_for(&upstream, 5);
+
+        let pulls: Vec<_> = (0..4).map(|_| spawn_pull(&ctx, &digest)).collect();
+        for pull in pulls {
+            let (status, _) = pull.await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::BAD_GATEWAY,
+                "every client gets the refusal"
+            );
+        }
+        assert_eq!(
+            upstream.hits.load(Ordering::SeqCst),
+            1,
+            "a waiter asked the upstream again instead of taking the leader's refusal"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "NORA connected inside");
+        assert!(!cached(&ctx, &digest).await, "a refused blob was stored");
+        assert_eq!(proxy_temp_count(&ctx), 0, "a refused fill left its spool");
+    }
+
+    /// A leader whose client goes away before upstream answers is cancelled, not refused: the
+    /// request waiting on it leads a fill of its own and gets the blob.
+    #[tokio::test]
+    async fn a_cancelled_leader_is_not_a_refusal() {
+        let (blob, digest) = layer(64 * 1024);
+        let slow_headers = Plan {
+            header_delay: Duration::from_millis(800),
+            ..Plan::fast()
+        };
+        let upstream =
+            scripted_upstream(blob.clone(), vec![slow_headers, Plan::fast()], None).await;
+        let ctx = ctx_for(&upstream, 5);
+
+        let leader = spawn_pull(&ctx, &digest);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let waiter = spawn_pull(&ctx, &digest);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        leader.abort();
+
+        let (status, body) = waiter.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "a cancelled leader is no refusal");
+        assert_eq!(body.expect("clean body"), blob);
+        assert_eq!(
+            upstream.hits.load(Ordering::SeqCst),
+            2,
+            "the waiter led a fill of its own"
+        );
+    }
+
+    /// A fill refused late (its resume led inside) reports that on its spool before it lets go
+    /// of its flight. A request that joined it in between takes the refusal as its answer: 502,
+    /// and no next upstream asked — a refusal is final for the request, as for the leader.
+    #[tokio::test]
+    async fn a_waiter_of_a_fill_refused_late_takes_the_refusal() {
+        let (blob, digest) = layer(32 * 1024);
+        let first = scripted_upstream(blob.clone(), vec![Plan::fast()], None).await;
+        let second = scripted_upstream(blob.clone(), vec![Plan::fast()], None).await;
+        let (url_a, url_b) = (first.url.clone(), second.url.clone());
+        let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
+            let upstream = |url: String| crate::config::DockerUpstream {
+                metadata_ttl: None,
+                url,
+                auth: None,
+                namespace: None,
+                prefix: None,
+                namespaces: Vec::new(),
+            };
+            cfg.docker.proxy_timeout = 5;
+            cfg.docker.upstreams = vec![upstream(url_a), upstream(url_b)];
+        });
+        let c = canonicalize("library/test", &ctx.state.config.docker);
+        let key = blob_key(c.namespace.as_deref(), &c.name, &digest);
+        // The flight of the first upstream, as its spool task leaves it after a late refusal:
+        // the refusal reported, the lease still held.
+        let (tx, status) = tokio::sync::watch::channel(super::SpoolStatus {
+            written: 1024,
+            done: Some(Err(super::SpoolFailure::Refused)),
+        });
+        let share = super::SpoolShare {
+            path: std::path::PathBuf::from("/nonexistent/spool-of-a-refused-fill"),
+            status,
+            content_length: Some(blob.len() as u64),
+        };
+        let flight_key = format!("{key}\nlibrary/test\n{}", first.url);
+        let Some(crate::proxy_coalesce::Flight::Leader { lease, .. }) = ctx
+            .state
+            .blob_flights
+            .leased(&flight_key, "docker", Duration::from_secs(5), || async {
+                Some((super::BlobShare::Fill(share), ()))
+            })
+            .await
+        else {
+            panic!("the test's flight leads");
+        };
+
+        let (status, _) = spawn_pull(&ctx, &digest).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "the waiter takes the refusal"
+        );
+        assert_eq!(
+            first.hits.load(Ordering::SeqCst),
+            0,
+            "the refused fill is not refetched"
+        );
+        assert_eq!(
+            second.hits.load(Ordering::SeqCst),
+            0,
+            "the next upstream was asked after a refusal"
+        );
+        drop(lease);
+        drop(tx);
     }
 }
 
@@ -16891,7 +17167,7 @@ mod breaker_probe_tests {
         let (cb, key) = half_open_cb(&server.uri());
         let auth = DockerAuth::default();
         let opened = open_blob_from_upstream(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &server.uri(),
             NAME,
             DIGEST,
@@ -16915,7 +17191,7 @@ mod breaker_probe_tests {
         let (cb, key) = half_open_cb(&server.uri());
         let auth = DockerAuth::default();
         let fetched = fetch_manifest_from_upstream(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &server.uri(),
             NAME,
             "latest",
@@ -16961,7 +17237,7 @@ mod breaker_probe_tests {
         let fill = async {
             let auth = DockerAuth::default();
             let blob = open_blob_from_upstream(
-                &reqwest::Client::new(),
+                &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
                 &upstream,
                 NAME,
                 DIGEST,
@@ -17034,7 +17310,7 @@ mod breaker_probe_tests {
         let missing = tempfile::TempDir::new().unwrap().path().join("no-such-dir");
         let auth = DockerAuth::default();
         let fetched = fetch_blob_from_upstream(
-            &reqwest::Client::new(),
+            &crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
             &server.uri(),
             NAME,
             DIGEST,

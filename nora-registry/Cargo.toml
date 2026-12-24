@@ -74,6 +74,8 @@ subtle = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 arc-swap = "1"
 memchr = "2"
+# The boundary of a NuGet push form, parsed as the multipart parser behind axum parses it (#1210).
+multer = "3"
 quick-xml = "0.41"
 # Dual-stack TCP bind: clear IPV6_V6ONLY so a `::` listener also accepts IPv4 (#574).
 socket2 = "0.6"

@@ -47,12 +47,19 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
     println!("Creating backup to: {}", output.display());
     println!("Storage backend: {}", storage.backend_name());
 
+    // The whole store must be there: a missing one is not an empty one, and an archive of it
+    // would replace the last good one with nothing.
+    storage
+        .require_present()
+        .await
+        .map_err(|e| format!("storage: {}", e.operator_detail()))?;
+
     // List all keys
     println!("Scanning storage...");
     let mut keys = storage
         .list("")
         .await
-        .map_err(|e| format!("storage list failed: {}", e))?;
+        .map_err(|e| format!("storage list failed: {}", e.operator_detail()))?;
     // npm cache provenance (#1055) and first-seen times sit under internal prefixes that
     // list() hides. Without them a restored owned scope is not trusted — refetched from
     // its owner, and served by no one while that owner is down — and every npm release
@@ -62,7 +69,7 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
             storage
                 .list_internal(prefix)
                 .await
-                .map_err(|e| format!("storage list failed: {}", e))?,
+                .map_err(|e| format!("storage list failed: {}", e.operator_detail()))?,
         );
     }
 
@@ -378,6 +385,9 @@ mod tests {
     #[tokio::test]
     async fn test_create_backup_empty_storage() {
         let dir = tempfile::tempdir().unwrap();
+        // An empty store is one that is there with nothing in it: a missing store directory
+        // is refused (the test backup_and_migrate_refuse_a_store_that_is_not_there).
+        std::fs::create_dir(dir.path().join("data")).unwrap();
         let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
         let output = dir.path().join("backup.tar.gz");
 

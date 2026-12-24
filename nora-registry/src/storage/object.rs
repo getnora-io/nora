@@ -185,6 +185,41 @@ pub struct ObjectStorage {
     /// task stalls or dies, the stale flag would otherwise pin readiness forever. A refresh
     /// older than `HEALTH_MAX_STALE_SECS` is treated as unreachable (#872).
     last_refresh_unix: std::sync::atomic::AtomicU64,
+    /// Whether this store's conditional create is known to hold, decided by what the store is
+    /// (AWS S3 by its endpoint), never by a probe (#1210).
+    conditional_create: super::ConditionalCreate,
+}
+
+/// Whether `endpoint` is AWS S3 itself, whose `If-None-Match: *` create is atomic and answers an
+/// error when it cannot be decided: an `https` endpoint under `amazonaws.com` (or
+/// `amazonaws.com.cn`) naming the `s3` service. Any other S3-compatible store is not known to
+/// hold under a fault — MinIO before its fix of quorum-less conditional writes replaced an object,
+/// and its version cannot be told reliably from outside — however well a probe goes.
+fn is_aws_s3_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str().filter(|_| url.scheme() == "https") else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let aws = host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn");
+    aws && host
+        .split('.')
+        .any(|label| label == "s3" || label.starts_with("s3-"))
+}
+
+/// What an S3 endpoint's conditional create is known to be ([`is_aws_s3_endpoint`]).
+fn s3_conditional_create(endpoint: &str) -> super::ConditionalCreate {
+    if is_aws_s3_endpoint(endpoint) {
+        super::ConditionalCreate::Known
+    } else {
+        super::ConditionalCreate::Unknown(
+            "an S3-compatible store other than AWS S3: its create-if-absent is not known to hold \
+             when the store cannot reach its quorum"
+                .to_string(),
+        )
+    }
 }
 
 impl ObjectStorage {
@@ -239,6 +274,7 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
+            conditional_create: s3_conditional_create(url),
         }
     }
 
@@ -297,6 +333,11 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
+            conditional_create: super::ConditionalCreate::Unknown(
+                "Google Cloud Storage: not on the list of stores whose create-if-absent NORA \
+                 relies on"
+                    .to_string(),
+            ),
         }
     }
 
@@ -311,6 +352,7 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(true),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
+            conditional_create: s3_conditional_create("http://127.0.0.1:9000"),
         }
     }
 
@@ -331,7 +373,15 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
+            conditional_create: s3_conditional_create("http://127.0.0.1:9000"),
         }
+    }
+
+    /// Test-only: the store taken for one whose conditional create is `verdict`, as AWS S3 is.
+    #[cfg(test)]
+    pub(crate) fn with_conditional_create(mut self, verdict: super::ConditionalCreate) -> Self {
+        self.conditional_create = verdict;
+        self
     }
 
     /// Test-only handle on the answer policy of the store (#1182).
@@ -459,6 +509,30 @@ fn read_pin(attributes: &Attributes) -> Option<String> {
         .map(|v| v.as_ref().to_string())
 }
 
+/// A listing of `prefix` that stopped before its last page: incomplete, as a local listing that
+/// cannot read a directory is, with what the store answered. Nothing listed before the
+/// failure is returned.
+fn list_err(prefix: &str, e: object_store::Error) -> StorageError {
+    let kind = match &e {
+        object_store::Error::NotFound { .. } => std::io::ErrorKind::NotFound,
+        _ => std::io::ErrorKind::Other,
+    };
+    let answered = map_err(e);
+    let kind = match answered {
+        StorageError::Unavailable(_) => std::io::ErrorKind::TimedOut,
+        _ => kind,
+    };
+    StorageError::ListIncomplete {
+        dir: if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix.to_string()
+        },
+        kind,
+        cause: Some(answered.to_string()),
+    }
+}
+
 /// Map object_store errors to StorageError.
 fn map_err(e: object_store::Error) -> StorageError {
     match e {
@@ -485,6 +559,36 @@ impl StorageBackend for ObjectStorage {
             .await
             .map_err(map_err)?;
         Ok(())
+    }
+
+    fn conditional_create(&self) -> super::ConditionalCreate {
+        self.conditional_create.clone()
+    }
+
+    /// `PutMode::Create`: `If-None-Match: *` on S3, `ifGenerationMatch=0` on GCS. The store
+    /// answers that an object is there with a failed precondition; that is `Existing`.
+    async fn put_if_absent(&self, key: &str, data: &[u8], sha256: &str) -> Result<super::Created> {
+        if let super::ConditionalCreate::Unknown(why) = &self.conditional_create {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("{key}: {why}"),
+            )));
+        }
+        let path = Path::from(encode_object_key(key));
+        let opts = PutOptions {
+            mode: object_store::PutMode::Create,
+            attributes: pin_attributes(sha256),
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&path, PutPayload::from(data.to_vec()), opts)
+            .await
+        {
+            Ok(_) => Ok(super::Created::New),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(super::Created::Existing),
+            Err(e) => Err(map_err(e)),
+        }
     }
 
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
@@ -557,7 +661,7 @@ impl StorageBackend for ObjectStorage {
             .list(list_prefix)
             .try_collect()
             .await
-            .map_err(map_err)?;
+            .map_err(|e| list_err(prefix, e))?;
 
         Ok(objects
             .into_iter()
@@ -582,7 +686,7 @@ impl StorageBackend for ObjectStorage {
             .list(list_prefix)
             .try_collect()
             .await
-            .map_err(map_err)?;
+            .map_err(|e| list_err(prefix, e))?;
 
         // The LIST response already carries size/last_modified — reuse it
         // instead of issuing a HEAD per key (#738).
@@ -611,7 +715,7 @@ impl StorageBackend for ObjectStorage {
             .list((!prefix.is_empty()).then_some(&current_prefix))
             .try_collect::<Vec<_>>()
             .await
-            .map_err(map_err)?
+            .map_err(|e| list_err(prefix, e))?
             .into_iter()
             .filter_map(|meta| {
                 let name = key_as_read(meta.location.as_ref())?;
@@ -638,7 +742,7 @@ impl StorageBackend for ObjectStorage {
             .list(Some(&older_prefix))
             .try_collect()
             .await
-            .map_err(map_err)?;
+            .map_err(|e| list_err(prefix, e))?;
 
         // Named as a read finds them: the prefix as asked, then the rest of the stored key
         // decoded. `stat`/`get` of that name miss the current form and fall back to this
@@ -689,6 +793,21 @@ impl StorageBackend for ObjectStorage {
         Some(FileMeta {
             size: meta.size,
             modified,
+        })
+    }
+
+    async fn stat_exact(&self, key: &str) -> Option<FileMeta> {
+        // A listed key is the object under its current encoding: a pre-#534 `_at_` copy lists
+        // under its own name (`decode_object_key` leaves `_at_` alone), so a failed HEAD here
+        // says nothing about it, and reading the copy's age instead would date another object.
+        let meta = self
+            .store
+            .head(&Path::from(encode_object_key(key)))
+            .await
+            .ok()?;
+        Some(FileMeta {
+            size: meta.size,
+            modified: meta.last_modified.timestamp().try_into().unwrap_or(0u64),
         })
     }
 
@@ -1675,6 +1794,8 @@ mod ca_cert_tests {
 
     /// A GCS key file for a store that takes no token (`disable_oauth`): the client asks for
     /// one on every request, and the fields must be there though nothing reads them.
+    // the macOS verifier refuses a server certificate valid for more than 825 days
+    #[cfg(not(target_vendor = "apple"))]
     fn no_oauth_key() -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         write!(
@@ -1704,6 +1825,7 @@ mod ca_cert_tests {
         }
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     #[tokio::test]
     async fn an_s3_store_signed_by_a_private_ca_is_trusted_through_ca_cert() {
         let (address, seen) = private_ca_store();
@@ -1729,6 +1851,7 @@ mod ca_cert_tests {
         assert!(seen.refused.load(Ordering::SeqCst) >= 1);
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn a_gcs_store_signed_by_a_private_ca_is_trusted_through_ca_cert() {
         // The GCS client reads the environment while it is built.
@@ -1864,5 +1987,194 @@ mod proptests {
         fn object_key_roundtrip(key in "[a-z0-9@_./-]{1,100}") {
             prop_assert_eq!(decode_object_key(&encode_object_key(&key)), key);
         }
+    }
+}
+
+#[cfg(test)]
+mod listing_fails_on_a_later_page {
+    //! An object store whose listing answers its first page and fails on the second: `list` and
+    //! `list_with_meta` fail, for S3 and for GCS, rather than answer with the first page.
+    use super::*;
+    use std::io::Write;
+
+    const FIRST_PAGE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>page2</NextContinuationToken><Contents><Key>raw/a.txt</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size></Contents></ListBucketResult>"#;
+    const DENIED: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>denied</Message></Error>"#;
+
+    async fn store_failing_on_page_two() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::query_param(
+                "continuation-token",
+                "page2",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(403).set_body_raw(DENIED, "application/xml"),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(FIRST_PAGE, "application/xml"),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A listing that failed part way: incomplete, naming what it listed and the store's answer,
+    /// with nothing about the directories of a local store.
+    fn incomplete<T: std::fmt::Debug>(got: Result<T>, name: &str, method: &str) {
+        match got {
+            Err(e @ StorageError::ListIncomplete { .. }) => {
+                let detail = e.operator_detail();
+                assert!(
+                    detail.contains("raw/") && !detail.contains("lost+found"),
+                    "{name} {method}: {detail}"
+                );
+            }
+            other => panic!("{name} {method}: expected ListIncomplete, got {other:?}"),
+        }
+    }
+
+    /// Every listing method fails as incomplete, and the second page was asked for.
+    async fn both_methods_fail(storage: &ObjectStorage, server: &wiremock::MockServer, name: &str) {
+        incomplete(storage.list("raw/").await, name, "list");
+        incomplete(storage.list_with_meta("raw/").await, name, "list_with_meta");
+        incomplete(
+            storage.list_with_meta_as_read("raw/").await,
+            name,
+            "list_with_meta_as_read",
+        );
+        let asked = server.received_requests().await.unwrap();
+        assert!(
+            asked
+                .iter()
+                .filter(|r| r
+                    .url
+                    .query()
+                    .unwrap_or("")
+                    .contains("continuation-token=page2"))
+                .count()
+                >= 3,
+            "{name}: the second page was asked for by every method: {asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3() {
+        let server = store_failing_on_page_two().await;
+        let storage = ObjectStorage::new(
+            &server.uri(),
+            "b",
+            "us-east-1",
+            Some("access"),
+            Some("secret"),
+            false,
+            &[],
+        );
+        both_methods_fail(&storage, &server, "s3").await;
+    }
+
+    #[test]
+    fn gcs() {
+        // The GCS client reads the environment while it is built.
+        let _lock = crate::test_env::env_lock();
+        let mut key = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            key,
+            r#"{{"disable_oauth": true, "private_key": "unused", "private_key_id": "unused", "client_email": "nora@test"}}"#
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let server = store_failing_on_page_two().await;
+            let storage = ObjectStorage::new_gcs(
+                "b",
+                Some(key.path().to_str().unwrap()),
+                Some(&server.uri()),
+                &[],
+            );
+            both_methods_fail(&storage, &server, "gcs").await;
+        });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod conditional_create {
+    //! Which object stores NORA takes for ones whose create-if-absent holds (#1210), and what
+    //! `put_if_absent` does on each side of that list.
+    use super::*;
+    use crate::storage::{ConditionalCreate, Created};
+
+    /// AWS S3 endpoints over https are on the list; any other address — a self-hosted S3, AWS
+    /// over plain http, a host that only looks like AWS — is not.
+    #[test]
+    fn only_aws_s3_over_https_is_on_the_list() {
+        for endpoint in [
+            "https://s3.amazonaws.com",
+            "https://s3.eu-central-1.amazonaws.com",
+            "https://bucket.s3.us-east-1.amazonaws.com/",
+            "https://s3-eu-west-1.amazonaws.com",
+            "https://s3.cn-north-1.amazonaws.com.cn",
+            "https://S3.EU-WEST-1.AMAZONAWS.COM",
+            " https://s3.amazonaws.com ",
+        ] {
+            assert!(is_aws_s3_endpoint(endpoint), "{endpoint}");
+            assert_eq!(s3_conditional_create(endpoint), ConditionalCreate::Known);
+        }
+        for endpoint in [
+            "http://127.0.0.1:9000",
+            "http://minio:9000",
+            "https://minio.example.com",
+            "http://s3.amazonaws.com",
+            "https://storage.googleapis.com",
+            "https://s3.amazonaws.com.evil.example",
+            "https://amazonaws.com",
+            "https://ec2.us-east-1.amazonaws.com",
+            "https://s3.amazonaws.com@minio.example.com",
+            "s3.amazonaws.com",
+            "",
+        ] {
+            assert!(!is_aws_s3_endpoint(endpoint), "{endpoint}");
+            assert!(
+                matches!(
+                    s3_conditional_create(endpoint),
+                    ConditionalCreate::Unknown(_)
+                ),
+                "{endpoint}"
+            );
+        }
+    }
+
+    /// A store off the list refuses a conditional create and writes nothing; one on it creates a
+    /// key once and tells a later writer the key is there, leaving the first bytes.
+    #[tokio::test]
+    async fn a_conditional_create_is_made_only_on_a_store_on_the_list() {
+        use sha2::Digest as _;
+        let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+        let off = ObjectStorage::in_memory();
+        assert!(matches!(
+            off.conditional_create(),
+            ConditionalCreate::Unknown(_)
+        ));
+        assert!(off.put_if_absent("raw/k", b"a", &sha(b"a")).await.is_err());
+        assert!(off.list("").await.unwrap().is_empty());
+
+        let on = ObjectStorage::in_memory().with_conditional_create(ConditionalCreate::Known);
+        assert_eq!(
+            on.put_if_absent("raw/k", b"a", &sha(b"a")).await.unwrap(),
+            Created::New
+        );
+        assert_eq!(
+            on.put_if_absent("raw/k", b"b", &sha(b"b")).await.unwrap(),
+            Created::Existing
+        );
+        assert_eq!(&on.get("raw/k").await.unwrap().0[..], b"a");
     }
 }

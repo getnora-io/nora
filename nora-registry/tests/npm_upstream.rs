@@ -179,6 +179,9 @@ fn a_tarball_redirected_to_another_origin_is_fetched_without_the_credential() {
         }
     });
     *registry.lock().unwrap() = registry_upstream.port;
+    // The storage host is GitHub's in production, public; here it is on loopback, which NORA
+    // reaches only when the operator names it.
+    let storage = format!("http://127.0.0.1:{to}");
     let server = serve(&[
         (
             "NORA_NPM_PROXY",
@@ -187,6 +190,7 @@ fn a_tarball_redirected_to_another_origin_is_fetched_without_the_credential() {
                 registry_upstream.port
             ),
         ),
+        ("NORA_UPSTREAM_INSIDE_HOSTS", &storage),
         ("RUST_LOG", "debug"),
     ]);
     let status = status_of(server.port, "/npm/pkg/-/pkg-1.0.0.tgz");

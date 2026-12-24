@@ -333,3 +333,21 @@ fn refused_without_userinfo(config_text: &str, why: &str) {
         );
     }
 }
+
+/// #1210: NuGet push needs authentication. With push on and authentication off NORA does not
+/// start: it stops with EX_CONFIG and names the setting, rather than take packages from anyone.
+#[test]
+fn nuget_push_without_authentication_stops_with_ex_config() {
+    match serve(&[("NORA_NUGET_ENABLED", "true"), ("NORA_NUGET_PUSH", "true")]) {
+        Outcome::Exited(code, stderr) => {
+            assert_eq!(code, Some(78), "{stderr}");
+            assert!(stderr.contains("nuget.push"), "{stderr}");
+        }
+        Outcome::Serving => panic!("served NuGet push without authentication"),
+    }
+    // Push off, authentication off: NuGet starts as before.
+    match serve(&[("NORA_NUGET_ENABLED", "true"), ("NORA_NUGET_PUSH", "false")]) {
+        Outcome::Serving => {}
+        Outcome::Exited(code, stderr) => panic!("exited with {code:?}: {stderr}"),
+    }
+}

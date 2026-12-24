@@ -88,6 +88,21 @@ impl NamespaceAuthority {
     pub fn is_scoped(&self) -> bool {
         matches!(self, NamespaceAuthority::Scoped { .. })
     }
+
+    /// The same scopes, enforced whatever mode the provider gives them: for a write that cannot
+    /// be undone, such as a NuGet version, which is never replaced once pushed (#1210).
+    pub fn enforced(&self) -> Self {
+        match self {
+            NamespaceAuthority::Unrestricted => NamespaceAuthority::Unrestricted,
+            NamespaceAuthority::Scoped {
+                scopes, provider, ..
+            } => NamespaceAuthority::Scoped {
+                scopes: Arc::clone(scopes),
+                provider: Arc::clone(provider),
+                mode: ScopeEnforcement::Enforce,
+            },
+        }
+    }
 }
 
 /// A write was denied because its artifact coordinate fell outside the

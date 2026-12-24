@@ -123,6 +123,15 @@ pub fn create_test_context_with_auth_and_config(
     build_context(true, users, false, customize)
 }
 
+/// [`create_test_context_with_auth_and_config`] over `storage`.
+pub fn create_test_context_with_auth_storage_and_config(
+    users: &[(&str, &str)],
+    storage: Storage,
+    customize: impl FnOnce(&mut Config),
+) -> TestContext {
+    build_context_with(true, users, false, customize, Some(storage))
+}
+
 pub fn create_test_context_with_anonymous_read_and_config(
     users: &[(&str, &str)],
     customize: impl FnOnce(&mut Config),
@@ -192,6 +201,10 @@ fn build_context_full(
             max_connections: 4096,
             maintenance_stall_secs: 300,
             trust_upstream_dates: true,
+            upstream_inside: "refuse".to_string(),
+            upstream_connect_timeout: 5,
+            upstream_inside_hosts: Vec::new(),
+            nat64_prefixes: Vec::new(),
         },
         storage: StorageConfig {
             mode: StorageMode::Local,
@@ -325,6 +338,22 @@ fn build_context_full(
     customize(&mut config);
 
     let storage = storage.unwrap_or_else(|| Storage::new_local(&storage_path));
+    // NuGet push as the server settles it at startup, on a runtime of its own: the probe of the
+    // store is async, and this builder is not.
+    if config.nuget.push {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("probe runtime")
+                    .block_on(crate::registry::nuget::settle_push(&mut config, &storage))
+            })
+            .join()
+            .expect("push settled")
+        });
+    }
+    let nuget_push_slots = config.nuget.push_limits.slots;
 
     let auth = if auth_enabled && !users.is_empty() {
         let htpasswd_path = tempdir.path().join("users.htpasswd");
@@ -353,9 +382,6 @@ fn build_context_full(
                 .expect("docker token key"),
         )
     });
-
-    let docker_auth =
-        registry::DockerAuth::new(reqwest::Client::new(), config.docker.proxy_timeout);
 
     // The curation engine is the one the server builds (main.rs `build_curation_engine`), so a
     // test sees exactly the filters production installs. A list that does not parse fails the
@@ -395,37 +421,38 @@ fn build_context_full(
     } else {
         None
     };
-    let (http_client, http_client_no_redirect, http_client_same_origin) = match egress_proxy {
-        Some(url) => {
-            let proxy = || reqwest::Proxy::all(url).expect("egress proxy url");
-            (
-                // No idle connections: every request opens its own, so the recorder sees each one.
-                reqwest::Client::builder()
-                    .proxy(proxy())
-                    .pool_max_idle_per_host(0)
-                    .build()
-                    .expect("egress client"),
-                reqwest::Client::builder()
-                    .proxy(proxy())
-                    .pool_max_idle_per_host(0)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .expect("egress client"),
-                reqwest::Client::builder()
-                    .proxy(proxy())
-                    .pool_max_idle_per_host(0)
-                    .redirect(crate::same_origin_redirects())
-                    .build()
-                    .expect("egress client"),
-            )
-        }
-        None => (
-            reqwest::Client::new(),
-            crate::build_no_redirect_client(&config.tls),
-            crate::build_same_origin_client(&config.tls),
-        ),
-    };
+    // The very clients `nora serve` builds: the guard on, and the test servers on loopback
+    // literals named as the operator's own, as a test's upstream is.
+    let egress = egress_proxy.is_some();
+    let clients = crate::upstream_client::upstream_clients(
+        &config,
+        match egress_proxy {
+            Some(url) => crate::upstream_client::ProxySource::All(url.to_string()),
+            None => crate::upstream_client::ProxySource::Env,
+        },
+        &["127.0.0.0/8", "::1/128"],
+        |redirect| {
+            let builder = crate::serve_upstream_builder(&config, redirect);
+            // No idle connections: every request opens its own, so the recorder sees each one.
+            if egress {
+                builder.pool_max_idle_per_host(0)
+            } else {
+                builder
+            }
+        },
+    )
+    .expect("test upstream clients");
+    let (http_client, http_client_no_redirect, http_client_same_origin) =
+        (clients.follow, clients.no_redirect, clients.same_origin);
+    let docker_auth = registry::DockerAuth::new(http_client.clone(), config.docker.proxy_timeout);
     let (tasks, maintenance) = crate::supervision(&config.server);
+    // As `nora serve` builds it: a validator only when OIDC is on, over the same client.
+    let oidc = config.auth.oidc.enabled.then(|| {
+        Arc::new(crate::auth::OidcValidator::new(
+            config.auth.oidc.clone(),
+            http_client.clone(),
+        ))
+    });
     let state = AppState {
         storage,
         config: Arc::new(config),
@@ -452,12 +479,13 @@ fn build_context_full(
         publish_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         reloadable,
         auth_failures: Arc::new(crate::auth::AuthFailureTracker::new(5, 900)),
-        oidc: None,
+        oidc,
         circuit_breaker: Arc::new(crate::circuit_breaker::CircuitBreakerRegistry::new(
             cb_config,
         )),
         proxy_coalesce: crate::proxy_coalesce::InflightMap::new(),
         blob_flights: crate::proxy_coalesce::InflightMap::new(),
+        package_fills: crate::proxy_coalesce::InflightMap::new(),
         manifest_flights: crate::proxy_coalesce::InflightMap::new(),
         manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
         digest_store: Arc::new(crate::digest_quarantine::DigestStore::empty(&storage_path)),
@@ -468,12 +496,13 @@ fn build_context_full(
         tasks,
         maintenance,
         cache_writes: crate::cache_writes::CacheWrites::default(),
+        nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
     };
 
     // Build router identical to run_server() but without TcpListener / rate-limiting
     // Dynamic route merging based on enabled registries
     // The server's own assembly of the registry routes (main.rs `registry_routes`).
-    let registry_routes = crate::registry_routes(&enabled_registries);
+    let registry_routes = crate::registry_routes(&enabled_registries, state.config.nuget.push);
 
     let public_routes = Router::new()
         .merge(crate::health::routes())
@@ -654,8 +683,10 @@ pub struct OpCountingBackend {
 /// number of round-trips whether it lists 1 item or 100.
 pub fn op_counting_storage() -> (Storage, Arc<OpCounts>) {
     let counts = Arc::new(OpCounts::default());
+    // As a store whose conditional create holds, as the in-memory one's does.
     let backend = OpCountingBackend {
-        inner: crate::storage::ObjectStorage::in_memory(),
+        inner: crate::storage::ObjectStorage::in_memory()
+            .with_conditional_create(crate::storage::ConditionalCreate::Known),
         counts: Arc::clone(&counts),
     };
     (Storage::from_backend(Arc::new(backend)), counts)
@@ -663,6 +694,21 @@ pub fn op_counting_storage() -> (Storage, Arc<OpCounts>) {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for OpCountingBackend {
+    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
+        self.inner.conditional_create()
+    }
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+    ) -> crate::storage::Result<crate::storage::Created> {
+        self.counts.hit("put");
+        self.inner.put_if_absent(key, data, sha256).await
+    }
+    async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
+        self.inner.sync_key(key).await
+    }
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
         self.counts.hit("put");
         self.inner.put(key, data, sha256).await
@@ -812,6 +858,9 @@ struct Faults {
     held: Vec<WriteHold>,
     /// Reads watched until they have been answered, each once.
     watched_reads: Vec<ReadWatch>,
+    /// Keys opened for streaming once already ([`ReadFault::ChangedOnReopen`],
+    /// [`ReadFault::BreaksOnReopen`]).
+    opened: std::collections::HashSet<String>,
 }
 
 /// Reads of a key [`StorageOutage::watch_reads_of`] reports once the store has answered so many
@@ -870,6 +919,28 @@ pub enum ReadFault {
     /// pin of the bytes written, so the read fails its integrity check as a tampered copy does.
     /// Applies to the buffered read the integrity gate checks; streamed reads are left alone.
     Tampered,
+    /// The first streamed open of the key reads the bytes written; every later one streams other
+    /// bytes of the same length, with no pin, as an object replaced between two reads does.
+    ChangedOnReopen,
+    /// The first streamed open of the key reads the bytes written; every later one breaks off
+    /// half-way with a network error, as a read the store drops does.
+    BreaksOnReopen,
+}
+
+/// A stream that fails on its first read: the tail of a read the store drops.
+struct BrokenRead;
+
+impl tokio::io::AsyncRead for BrokenRead {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        )))
+    }
 }
 
 const STORE_UP: u8 = 0;
@@ -1008,6 +1079,11 @@ impl StorageOutage {
         self.1.lock().unwrap()
     }
 
+    /// Whether this is the first streamed open of `key`; records it.
+    fn first_open(&self, key: &str) -> bool {
+        self.faults().opened.insert(key.to_string())
+    }
+
     fn mode(&self) -> u8 {
         self.0.load(Ordering::SeqCst)
     }
@@ -1074,8 +1150,12 @@ pub struct OutageBackend {
 /// An in-memory [`Storage`] to seed while it is up, and its outage switch.
 pub fn outage_storage() -> (Storage, StorageOutage) {
     let outage = StorageOutage(Arc::default(), Arc::default());
+    // As a store whose conditional create holds, as the in-memory one's does.
     let backend = OutageBackend {
-        inner: Arc::new(crate::storage::ObjectStorage::in_memory()),
+        inner: Arc::new(
+            crate::storage::ObjectStorage::in_memory()
+                .with_conditional_create(crate::storage::ConditionalCreate::Known),
+        ),
         outage: outage.clone(),
     };
     (Storage::from_backend(Arc::new(backend)), outage)
@@ -1111,13 +1191,38 @@ impl OutageBackend {
     fn check_read(&self, key: &str) -> crate::storage::Result<()> {
         match self.outage.read_fault(key) {
             Some(ReadFault::Network) => Err(network_error()),
-            Some(ReadFault::Tampered) | None => Ok(()),
+            Some(ReadFault::Tampered | ReadFault::ChangedOnReopen | ReadFault::BreaksOnReopen)
+            | None => Ok(()),
         }
     }
 }
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for OutageBackend {
+    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
+        self.inner.conditional_create()
+    }
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+    ) -> crate::storage::Result<crate::storage::Created> {
+        self.outage.wait_answer().await;
+        self.check()?;
+        if let Some(hold) = self.outage.take_hold(key, data) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+        if self.outage.write_fails(key) {
+            return Err(network_error());
+        }
+        self.inner.put_if_absent(key, data, sha256).await
+    }
+    async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
+        self.check()?;
+        self.inner.sync_key(key).await
+    }
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
@@ -1255,6 +1360,9 @@ impl crate::storage::StorageBackend for OutageBackend {
     ) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
+        if self.outage.write_fails(key) {
+            return Err(network_error());
+        }
         self.inner.put_from_path(key, src, sha256).await
     }
 
@@ -1274,7 +1382,38 @@ impl crate::storage::StorageBackend for OutageBackend {
     )> {
         self.outage.wait_answer().await;
         self.check_read(key)?;
-        self.inner.get_reader(key).await
+        let fault = self.outage.read_fault(key);
+        if matches!(
+            fault,
+            Some(ReadFault::ChangedOnReopen | ReadFault::BreaksOnReopen)
+        ) {
+            let opened = self.inner.get_reader(key).await?;
+            if self.outage.first_open(key) {
+                return Ok(opened);
+            }
+            let (data, _) = self.inner.get(key).await?;
+            let len = data.len() as u64;
+            let mut data = data.to_vec();
+            let reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>> =
+                if fault == Some(ReadFault::ChangedOnReopen) {
+                    data.iter_mut().for_each(|b| *b ^= 0x5a);
+                    Box::pin(std::io::Cursor::new(data))
+                } else {
+                    data.truncate(data.len() / 2);
+                    Box::pin(tokio::io::AsyncReadExt::chain(
+                        std::io::Cursor::new(data),
+                        BrokenRead,
+                    ))
+                };
+            return Ok((len, None, reader));
+        }
+        if fault != Some(ReadFault::Tampered) {
+            return self.inner.get_reader(key).await;
+        }
+        // A tampered copy streams other bytes under the pin of the bytes written, as `get` does.
+        let (data, pin) = self.get(key).await?;
+        let len = data.len() as u64;
+        Ok((len, pin, Box::pin(std::io::Cursor::new(data.to_vec()))))
     }
 
     async fn get_range(
@@ -1559,13 +1698,31 @@ impl Listings {
 pub fn list_counting_storage(
     backend: &'static str,
 ) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
+    list_counting(backend, None)
+}
+
+/// [`list_counting_storage`] whose conditional create is taken to be `verdict`.
+pub fn list_counting_storage_with(
+    backend: &'static str,
+    verdict: crate::storage::ConditionalCreate,
+) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
+    list_counting(backend, Some(verdict))
+}
+
+fn list_counting(
+    backend: &'static str,
+    verdict: Option<crate::storage::ConditionalCreate>,
+) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
     let inner = Arc::new(object_store::memory::InMemory::new());
     let listings = Arc::new(Listings::default());
     let store = ListCounting {
         inner: Arc::clone(&inner),
         listings: Arc::clone(&listings),
     };
-    let backend = crate::storage::ObjectStorage::over_named(Box::new(store), backend);
+    let mut backend = crate::storage::ObjectStorage::over_named(Box::new(store), backend);
+    if let Some(verdict) = verdict {
+        backend = backend.with_conditional_create(verdict);
+    }
     (Storage::from_backend(Arc::new(backend)), inner, listings)
 }
 
@@ -1786,6 +1943,76 @@ pub fn quarantine_7d(cfg: &mut Config) {
     cfg.curation.mode = crate::config::CurationMode::Enforce;
     cfg.curation.quarantine = Some(crate::digest_quarantine::QuarantineMode::Enforce);
     cfg.curation.quarantine_ttl = Some("7d".to_string());
+}
+
+/// An upstream that sends `body` in one chunk with no `Content-Length`.
+pub async fn chunked_upstream(body: &'static [u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let chunk = format!("{:x}\r\n", body.len());
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(chunk.as_bytes()).await;
+            let _ = socket.write_all(body).await;
+            let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// An upstream that declares `body` whole with `Content-Length`, then closes the first connection
+/// after half of it; later connections get it whole.
+pub async fn breaking_upstream(body: &'static [u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut sent = body.len() / 2;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body[..sent]).await;
+            sent = body.len();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// An upstream that declares `length` body bytes for one request and sends them until the
+/// connection fails; the receiver gets the count of bytes it sent.
+pub async fn counting_upstream(length: u64) -> (String, tokio::sync::oneshot::Receiver<u64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (count, counted) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let _ = socket.read(&mut request).await;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+        socket.write_all(head.as_bytes()).await.unwrap();
+        let chunk = [0u8; 64 * 1024];
+        let mut sent = 0u64;
+        while sent < length {
+            let n = chunk.len().min(usize::try_from(length - sent).unwrap());
+            if socket.write_all(&chunk[..n]).await.is_err() {
+                break;
+            }
+            sent += n as u64;
+        }
+        let _ = count.send(sent);
+    });
+    (format!("http://{addr}"), counted)
 }
 
 /// The path of every request an upstream mock has received, in order.
@@ -2193,4 +2420,196 @@ pub async fn assert_served_upstream(label: &str, uri: &str, configure: impl Fn(&
         !upstream_paths(&up).await.is_empty(),
         "{label}: {uri} never reached upstream"
     );
+}
+
+/// A listing fault of a [`MutationProbe`]: listings of exactly `prefix` fail — every one when
+/// `nth` is 0, else only the `nth` (counting from 1).
+struct ListingFault {
+    prefix: String,
+    nth: usize,
+    seen: usize,
+}
+
+/// What a [`MutationProbe`] store records and fails, shared with the test.
+#[derive(Clone, Default)]
+pub struct ProbeHandle {
+    mutations: Arc<tokio::sync::Mutex<Vec<(&'static str, String)>>>,
+    faults: Arc<tokio::sync::Mutex<Vec<ListingFault>>>,
+}
+
+impl ProbeHandle {
+    /// Fail every listing of exactly `prefix` with an I/O error.
+    pub async fn fail_listings_of(&self, prefix: &str) {
+        self.fail_nth_listing_of(prefix, 0).await;
+    }
+
+    /// Fail only the `nth` listing (from 1) of exactly `prefix`; the others answer.
+    pub async fn fail_nth_listing_of(&self, prefix: &str, nth: usize) {
+        self.faults.lock().await.push(ListingFault {
+            prefix: prefix.to_string(),
+            nth,
+            seen: 0,
+        });
+    }
+
+    /// How many listings of exactly `prefix` the faults set on it have met so far: a test that
+    /// fails the `nth` sees here whether a request listed it that many times at all.
+    pub async fn listings_of(&self, prefix: &str) -> usize {
+        let faults = self.faults.lock().await;
+        let seen = faults.iter().filter(|f| f.prefix == prefix).map(|f| f.seen);
+        seen.max().unwrap_or(0)
+    }
+
+    /// Clear every fault: the store answers again.
+    pub async fn heal(&self) {
+        self.faults.lock().await.clear();
+    }
+
+    /// Every change asked of the store so far (`put`, `delete`, `copy`, `put_from_path`), with
+    /// its key, in order — attempts, whether or not they succeeded.
+    pub async fn mutations(&self) -> Vec<(&'static str, String)> {
+        self.mutations.lock().await.clone()
+    }
+
+    /// Forget the changes recorded so far (call it after seeding).
+    pub async fn forget_mutations(&self) {
+        self.mutations.lock().await.clear();
+    }
+
+    async fn mutated(&self, op: &'static str, key: &str) {
+        self.mutations.lock().await.push((op, key.to_string()));
+    }
+
+    async fn listing(&self, prefix: &str) -> crate::storage::Result<()> {
+        let mut faults = self.faults.lock().await;
+        for fault in faults.iter_mut().filter(|f| f.prefix == prefix) {
+            fault.seen += 1;
+            if fault.nth == 0 || fault.nth == fault.seen {
+                return Err(crate::storage::StorageError::Io(std::io::Error::other(
+                    "injected listing failure",
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A local store that records every change asked of it and fails the listings a test names:
+/// for proving that an operation whose input listing failed attempts no change at all.
+pub struct MutationProbe {
+    inner: Arc<dyn crate::storage::StorageBackend>,
+    probe: ProbeHandle,
+}
+
+/// A local [`Storage`] at `path` behind a [`MutationProbe`].
+pub fn mutation_probe(path: &str) -> (Storage, ProbeHandle) {
+    let probe = ProbeHandle::default();
+    let backend = MutationProbe {
+        inner: Arc::new(crate::storage::LocalStorage::new(path)),
+        probe: probe.clone(),
+    };
+    (Storage::from_backend(Arc::new(backend)), probe)
+}
+
+#[async_trait::async_trait]
+impl crate::storage::StorageBackend for MutationProbe {
+    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
+        self.inner.conditional_create()
+    }
+    async fn put_if_absent(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+    ) -> crate::storage::Result<crate::storage::Created> {
+        self.inner.put_if_absent(key, data, sha256).await
+    }
+    async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
+        self.inner.sync_key(key).await
+    }
+    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+        self.probe.mutated("put", key).await;
+        self.inner.put(key, data, sha256).await
+    }
+    async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn pin(&self, key: &str) -> Option<String> {
+        self.inner.pin(key).await
+    }
+    async fn delete(&self, key: &str) -> crate::storage::Result<()> {
+        self.probe.mutated("delete", key).await;
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
+        self.probe.listing(prefix).await?;
+        self.inner.list(prefix).await
+    }
+    async fn stat(&self, key: &str) -> Option<crate::storage::FileMeta> {
+        self.inner.stat(key).await
+    }
+    async fn list_with_meta(
+        &self,
+        prefix: &str,
+    ) -> crate::storage::Result<Vec<(String, crate::storage::FileMeta)>> {
+        self.probe.listing(prefix).await?;
+        self.inner.list_with_meta(prefix).await
+    }
+    async fn list_with_meta_as_read(
+        &self,
+        prefix: &str,
+    ) -> crate::storage::Result<crate::storage::ListedAsRead> {
+        self.probe.listing(prefix).await?;
+        self.inner.list_with_meta_as_read(prefix).await
+    }
+    async fn health_check(&self) -> bool {
+        self.inner.health_check().await
+    }
+    async fn require_present(&self) -> crate::storage::Result<()> {
+        self.inner.require_present().await
+    }
+    async fn total_size(&self) -> u64 {
+        self.inner.total_size().await
+    }
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+    async fn prepare(&self) {
+        self.inner.prepare().await
+    }
+    async fn put_from_path(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        sha256: Option<&str>,
+    ) -> crate::storage::Result<()> {
+        self.probe.mutated("put_from_path", key).await;
+        self.inner.put_from_path(key, src, sha256).await
+    }
+    async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
+        self.probe.mutated("copy", dst).await;
+        self.inner.copy(src, dst, sha256).await
+    }
+    async fn get_reader(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(
+        u64,
+        Option<String>,
+        std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    )> {
+        self.inner.get_reader(key).await
+    }
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> crate::storage::Result<(
+        u64,
+        Option<String>,
+        std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    )> {
+        self.inner.get_range(key, start, end).await
+    }
 }

@@ -98,6 +98,8 @@ fn deleting_commands_warn_while_a_server_runs_on_the_local_store() {
 fn no_warning_on_a_local_store_without_a_server() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
+    // A store that is there: a missing one is no longer an empty one (GC exits 1 on it).
+    std::fs::create_dir(&data).unwrap();
     let envs = [("NORA_STORAGE_PATH", data.to_str().unwrap())];
     assert_no_warning(dir.path(), &envs, &DELETING);
 }
