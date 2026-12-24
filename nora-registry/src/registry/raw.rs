@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::activity_log::{ActionType, ActivityEntry};
+use crate::annotations::Annotations;
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
@@ -11,6 +12,7 @@ use crate::registry::{
     sha256_of_file, spool, stream_body_to_file, stream_temp_dir, On429, ProxyError, StreamOutcome,
     TempFileGuard, UpstreamMiss,
 };
+use crate::storage::PinRecord;
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
@@ -235,14 +237,14 @@ async fn download(
         Some(_) => Pull::CacheHit,
         None => Pull::Local,
     };
-    match state.storage.get_reader(&key).await {
+    match state.storage.get_reader_annotated(&key).await {
         Ok(stored) => serve(&state, &key, path, &headers, stored, pull).await,
         Err(crate::storage::StorageError::NotFound) => match upstream {
             Some((entry, rest)) if !internal => {
                 if let Err(response) = shared_fill(&state, &key, &path, entry, rest).await {
                     return response;
                 }
-                match state.storage.get_reader(&key).await {
+                match state.storage.get_reader_annotated(&key).await {
                     Ok(stored) => {
                         serve(&state, &key, path, &headers, stored, Pull::ProxyFetch).await
                     }
@@ -457,9 +459,9 @@ async fn serve(
     key: &str,
     path: String,
     headers: &axum::http::HeaderMap,
-    (len, pin, reader): (
+    (len, record, reader): (
         u64,
-        Option<String>,
+        Option<PinRecord>,
         std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     ),
     pull: Pull,
@@ -475,6 +477,7 @@ async fn serve(
     //
     // The pin comes back with the reader, so bytes and pin are one object
     // version and one backend round-trip.
+    let (pin, annotations) = PinRecord::split(record);
 
     // Conditional GET — If-None-Match
     if let (Some(inm), Some(stored_hash)) = (
@@ -514,6 +517,9 @@ async fn serve(
         }
         if let Some(tag) = etag {
             extra.push((header::ETAG, tag));
+        }
+        for (name, value) in annotations.headers() {
+            extra.push((name.clone(), value.to_string()));
         }
         // A raw client checks no digest of its own, so a range of a pinned file is sent only
         // once the whole file passed its pin (GHSA-x5jx-6r5j-hjj9).
@@ -564,6 +570,9 @@ async fn serve(
     }
     if let Some(ref hash) = pin {
         builder = builder.header(header::ETAG, format!("\"{}\"", hash));
+    }
+    for (name, value) in annotations.headers() {
+        builder = builder.header(name, value);
     }
     builder
         .body(nora_registry::verified::stream_body(
@@ -656,6 +665,11 @@ async fn upload(
             .into_response();
     }
 
+    let annotations = match Annotations::from_headers(&headers) {
+        Ok(annotations) => annotations,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+
     let too_large = || {
         (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -711,6 +725,10 @@ async fn upload(
     if let Some(resp) = verify_repr_digest(&headers, &sha256) {
         return resp;
     }
+    let record = PinRecord {
+        sha256,
+        annotations,
+    };
 
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
@@ -733,19 +751,17 @@ async fn upload(
         // bytes must not be a hard failure); 409 otherwise (backward compat,
         // immutability preserved for genuinely different content).
         (true, None, None) => {
-            if let Some(hash) = state.storage.pin(&key).await {
-                if hash == sha256 {
-                    return do_overwrite(
-                        &state,
-                        &key,
-                        &path,
-                        &temp_path,
-                        &sha256,
-                        &mut temp_guard,
-                        crate::auth::audit_actor(&user),
-                    )
-                    .await;
-                }
+            if state.storage.pin_record(&key).await.as_ref() == Some(&record) {
+                return do_overwrite(
+                    &state,
+                    &key,
+                    &path,
+                    &temp_path,
+                    &record,
+                    &mut temp_guard,
+                    crate::auth::audit_actor(&user),
+                )
+                .await;
             }
             return (
                 StatusCode::CONFLICT,
@@ -784,7 +800,7 @@ async fn upload(
                 &key,
                 &path,
                 &temp_path,
-                &sha256,
+                &record,
                 &mut temp_guard,
                 crate::auth::audit_actor(&user),
             )
@@ -805,7 +821,7 @@ async fn upload(
                             &key,
                             &path,
                             &temp_path,
-                            &sha256,
+                            &record,
                             &mut temp_guard,
                             crate::auth::audit_actor(&user),
                         )
@@ -838,7 +854,7 @@ async fn upload(
     // what such a client expects and simpler to document.
     match state
         .storage
-        .put_from_path(&key, &temp_path, Some(&sha256))
+        .put_from_path_annotated(&key, &temp_path, &record)
         .await
     {
         Ok(()) => {
@@ -889,7 +905,7 @@ async fn do_overwrite(
     key: &str,
     path: &str,
     temp_path: &std::path::Path,
-    sha256: &str,
+    record: &PinRecord,
     temp_guard: &mut TempFileGuard,
     actor: &str,
 ) -> Response {
@@ -897,7 +913,7 @@ async fn do_overwrite(
     // window that delete-then-put created for concurrent readers.
     match state
         .storage
-        .put_from_path(key, temp_path, Some(sha256))
+        .put_from_path_annotated(key, temp_path, record)
         .await
     {
         Ok(()) => {
@@ -991,8 +1007,12 @@ async fn check_exists(
                 .header(header::CONTENT_LENGTH, meta.size.to_string())
                 .header(header::CONTENT_TYPE, guess_content_type(&key))
                 .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
-            if let Some(hash) = state.storage.pin(&key).await {
+            let (pin, annotations) = PinRecord::split(state.storage.pin_record(&key).await);
+            if let Some(hash) = pin {
                 builder = builder.header(header::ETAG, format!("\"{}\"", hash));
+            }
+            for (name, value) in annotations.headers() {
+                builder = builder.header(name, value);
             }
             if meta.modified > 0 {
                 builder = builder.header(header::LAST_MODIFIED, format_http_date(meta.modified));
@@ -2753,6 +2773,116 @@ mod integration_tests {
             resp.status()
         );
         assert!(ctx.state.storage.get("raw/releases/x.bin").await.is_err());
+    }
+
+    fn annotation_headers(resp: &axum::response::Response) -> Vec<(&str, &str)> {
+        let mut found: Vec<_> = resp
+            .headers()
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with("x-nora-meta-"))
+            .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    #[tokio::test]
+    async fn annotations_come_back_on_head_get_and_a_range_but_not_on_a_304() {
+        let dir = tempfile::tempdir().unwrap();
+        for (backend, storage) in crate::test_helpers::storage_on_each_backend(dir.path()) {
+            let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+            let request = |method: Method, headers: Vec<(&'static str, String)>| {
+                let app = ctx.app.clone();
+                async move {
+                    let headers = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                    let body = if method == Method::PUT {
+                        "0123456789"
+                    } else {
+                        ""
+                    };
+                    send_with_headers(&app, method, "/raw/a/1.bin", headers, body).await
+                }
+            };
+            let sent = vec![
+                ("X-Nora-Meta-Commit", "abc 123".to_string()),
+                ("x-nora-meta-build-id", "42".to_string()),
+            ];
+            let stored = [
+                ("x-nora-meta-build-id", "42"),
+                ("x-nora-meta-commit", "abc 123"),
+            ];
+            let put = request(Method::PUT, sent).await;
+            assert_eq!(put.status(), StatusCode::OK, "{backend}");
+
+            let head = request(Method::HEAD, vec![]).await;
+            assert_eq!(annotation_headers(&head), stored, "{backend} HEAD");
+            let etag = head.headers()["etag"].to_str().unwrap().to_string();
+
+            let get = request(Method::GET, vec![]).await;
+            assert_eq!(annotation_headers(&get), stored, "{backend} GET");
+            assert_eq!(&body_bytes(get).await[..], b"0123456789", "{backend}");
+
+            let range = request(Method::GET, vec![("range", "bytes=2-5".into())]).await;
+            assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT, "{backend}");
+            assert_eq!(annotation_headers(&range), stored, "{backend} range");
+
+            let cached = request(Method::GET, vec![("if-none-match", etag)]).await;
+            assert_eq!(cached.status(), StatusCode::NOT_MODIFIED, "{backend}");
+            assert!(annotation_headers(&cached).is_empty(), "{backend} 304");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_annotation_outside_the_rules_is_a_400_and_nothing_is_stored() {
+        let ctx = create_test_context();
+        let numbered = |count: usize, value: &str| -> Vec<(String, String)> {
+            (0..count)
+                .map(|i| (format!("x-nora-meta-k{i}"), value.to_string()))
+                .collect()
+        };
+        let one = |key: &str| vec![(format!("x-nora-meta-{key}"), "v".to_string())];
+        for (headers, problem) in [
+            (one("bad_key"), "\"bad_key\" must be 1 to 64 characters"),
+            (one("sha256"), "reserved for the integrity pin"),
+            (numbered(1, "caf\u{e9}"), "printable ASCII"),
+            (numbered(33, "v"), "at most 32 annotations"),
+            (numbered(3, &"v".repeat(1000)), "at most 1978 bytes"),
+        ] {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            let resp = send_with_headers(&ctx.app, Method::PUT, "/raw/bad", headers, "x").await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{problem}");
+            let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+            assert!(body.contains(problem), "{problem}: {body}");
+            assert!(ctx.state.storage.stat("raw/bad").await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_put_replaces_bytes_and_annotations_together() {
+        let ctx = create_test_context();
+        let put = |headers: Vec<(&'static str, &'static str)>, body: &'static str| {
+            send_with_headers(&ctx.app, Method::PUT, "/raw/re.bin", headers, body)
+        };
+        let commit = |value: &'static str| ("x-nora-meta-commit", value);
+        let any = ("if-match", "*");
+        for (headers, body, status, kept) in [
+            (vec![commit("a")], "v1", StatusCode::OK, Some("a")),
+            (vec![commit("a")], "v1", StatusCode::OK, Some("a")),
+            (vec![commit("b")], "v1", StatusCode::CONFLICT, Some("a")),
+            (vec![], "v1", StatusCode::CONFLICT, Some("a")),
+            (vec![any, commit("b")], "v1", StatusCode::OK, Some("b")),
+            (vec![any, commit("c")], "v2", StatusCode::OK, Some("c")),
+            (vec![any], "v3", StatusCode::OK, None),
+        ] {
+            let case = format!("{headers:?} {body}");
+            assert_eq!(put(headers, body).await.status(), status, "{case}");
+            let head = send(&ctx.app, Method::HEAD, "/raw/re.bin", "").await;
+            let expected: Vec<_> = kept.into_iter().map(commit).collect();
+            assert_eq!(annotation_headers(&head), expected, "{case}");
+        }
     }
 }
 
