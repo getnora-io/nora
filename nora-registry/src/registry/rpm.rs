@@ -1614,7 +1614,7 @@ mod integration_tests {
 
     /// Build a real .rpm in memory with a known dependency, config file,
     /// binary, and changelog — exercises the same parse path dnf publishes hit.
-    fn build_test_rpm(name: &str, version: &str) -> Vec<u8> {
+    pub(super) fn build_test_rpm(name: &str, version: &str) -> Vec<u8> {
         let pkg = rpm::PackageBuilder::new(name, version, "MIT", "x86_64", "A test package")
             .release("1")
             .description("Test package for the NORA rpm registry")
@@ -3875,5 +3875,148 @@ mod repodata_proxy_tests {
             .await
             .unwrap();
         assert!(stored.is_empty(), "{stored:?}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod object_store_names_tests {
+    use axum::http::{Method, StatusCode};
+
+    use super::{integration_tests::build_test_rpm, location_hrefs, package_key};
+    use crate::test_helpers::{body_bytes, create_test_context_in_memory, send, TestContext};
+
+    const ENCODED_VERSIONS: [&str; 2] = ["1.0~rc1", "1.0^git1"];
+
+    fn package(version: &str) -> String {
+        format!("pkg-{version}.rpm")
+    }
+
+    async fn upload(ctx: &TestContext, repo: &str, version: &str) -> StatusCode {
+        let uri = format!("/rpm/{repo}/{}", package(version));
+
+        send(&ctx.app, Method::PUT, &uri, build_test_rpm("pkg", version))
+            .await
+            .status()
+    }
+
+    async fn repodata(ctx: &TestContext, repo: &str) -> Vec<String> {
+        let uri = format!("/rpm/{repo}/repodata/repomd.xml");
+
+        let repomd = body_bytes(send(&ctx.app, Method::GET, &uri, "").await).await;
+
+        location_hrefs(std::str::from_utf8(&repomd).unwrap())
+    }
+
+    async fn indexed(ctx: &TestContext, repo: &str) -> Vec<String> {
+        let files = repodata(ctx, repo).await;
+
+        let Some(primary) = files.first() else {
+            return Vec::new();
+        };
+
+        let uri = format!("/rpm/{repo}/{primary}");
+
+        let gz = body_bytes(send(&ctx.app, Method::GET, &uri, "").await).await;
+
+        let xml = std::io::read_to_string(flate2::read::GzDecoder::new(&gz[..])).unwrap();
+
+        location_hrefs(&xml)
+    }
+
+    #[tokio::test]
+    async fn an_upload_of_an_encoded_name_and_the_next_upload_are_created() {
+        let mut answers = Vec::new();
+
+        for version in ENCODED_VERSIONS {
+            let ctx = create_test_context_in_memory(|_| {});
+
+            answers.push(upload(&ctx, "hosted", version).await);
+
+            answers.push(upload(&ctx, "hosted", "2.0").await);
+        }
+
+        assert_eq!(answers, [StatusCode::CREATED; 4]);
+    }
+
+    #[tokio::test]
+    async fn the_index_names_a_package_with_an_encoded_name_and_the_next_one() {
+        let mut names = Vec::new();
+
+        for version in ENCODED_VERSIONS {
+            let ctx = create_test_context_in_memory(|_| {});
+
+            upload(&ctx, "hosted", version).await;
+
+            upload(&ctx, "hosted", "2.0").await;
+
+            names.push(indexed(&ctx, "hosted").await);
+        }
+
+        assert_eq!(
+            names,
+            ENCODED_VERSIONS.map(|version| vec![package(version), package("2.0")])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reindex_adopts_a_package_under_an_encoded_name() {
+        let cases = [
+            ("hosted", "1.0~rc1"),
+            ("hosted", "1.0^git1"),
+            ("ci~run", "1.0"),
+        ];
+
+        let mut names = Vec::new();
+
+        for (repo, version) in cases {
+            let ctx = create_test_context_in_memory(|_| {});
+
+            let key = package_key(repo, &package(version));
+
+            let body = build_test_rpm("pkg", version);
+
+            ctx.state.storage.put(&key, &body).await.unwrap();
+
+            send(
+                &ctx.app,
+                Method::POST,
+                &format!("/rpm/{repo}/-/reindex"),
+                "",
+            )
+            .await;
+
+            names.push(indexed(&ctx, repo).await);
+        }
+
+        assert_eq!(names, cases.map(|(_, version)| vec![package(version)]));
+    }
+
+    #[tokio::test]
+    async fn an_upload_keeps_only_the_live_repodata_of_a_repository_with_an_encoded_name() {
+        let ctx = create_test_context_in_memory(|_| {});
+
+        upload(&ctx, "ci~run", "1.0").await;
+
+        upload(&ctx, "ci~run", "2.0").await;
+
+        let mut live = repodata(&ctx, "ci~run").await;
+
+        live.sort_unstable();
+
+        let mut stored: Vec<String> = ctx
+            .state
+            .storage
+            .list("rpm/ci~run/repodata/")
+            .await
+            .unwrap()
+            .iter()
+            .filter(|key| key.ends_with(".gz"))
+            .filter_map(|key| key.splitn(3, '/').nth(2).map(String::from))
+            .collect();
+
+        stored.sort_unstable();
+
+        assert_eq!((stored.len(), stored), (3, live));
     }
 }

@@ -602,4 +602,44 @@ mod tests {
             }
         }
     }
+
+    const ENCODED_VERSIONS: [&str; 2] = ["1.0~rc1", "1.0^git1"];
+
+    #[tokio::test]
+    async fn a_package_whose_name_an_object_store_encodes_is_planned() {
+        let mut planned = Vec::new();
+
+        for layout in LAYOUTS {
+            for version in ENCODED_VERSIONS {
+                let ctx = create_test_context_in_memory(|_| {});
+
+                layout.upload(&ctx, REPO, version).await;
+
+                let result = retain(&ctx, hosted(&[layout.rule(Some(0))], true)).await;
+
+                planned.push(result.planned);
+            }
+        }
+
+        assert_eq!(planned, [1; 6]);
+    }
+
+    #[tokio::test]
+    async fn a_repository_whose_last_package_name_an_object_store_encodes_is_removed() {
+        let mut left = Vec::new();
+
+        for layout in LAYOUTS {
+            for version in ENCODED_VERSIONS {
+                let ctx = create_test_context_in_memory(|_| {});
+
+                layout.upload(&ctx, REPO, version).await;
+
+                retain(&ctx, hosted(&[layout.rule(Some(0))], false)).await;
+
+                left.extend(layout.keys(&ctx, REPO).await);
+            }
+        }
+
+        assert_eq!(left, [""; 0]);
+    }
 }
