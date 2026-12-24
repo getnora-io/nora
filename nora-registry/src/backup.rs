@@ -5,6 +5,7 @@
 //!
 //! Exports all artifacts to a tar.gz file and restores from backups.
 
+use crate::annotations::Annotations;
 use crate::datetime::UtcTime;
 use crate::storage::Storage;
 use flate2::read::GzDecoder;
@@ -12,6 +13,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,8 @@ pub struct BackupMetadata {
     pub artifact_count: usize,
     pub total_bytes: u64,
     pub storage_backend: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, Annotations>,
 }
 
 /// Statistics returned after backup
@@ -107,11 +111,12 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
 
     let mut total_bytes: u64 = 0;
     let mut artifact_count = 0;
+    let mut annotations = BTreeMap::new();
 
     for key in &keys {
         // Get file data
-        let data = match storage.get(key).await {
-            Ok(data) => data,
+        let (data, file_annotations) = match storage.get_annotated(key).await {
+            Ok(read) => read,
             Err(e) => {
                 pb.println(format!("Warning: Failed to read {}: {}", key, e));
                 continue;
@@ -135,6 +140,9 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
             .append_data(&mut header, key, &*data)
             .map_err(|e| format!("Failed to add {} to archive: {}", key, e))?;
 
+        if !file_annotations.is_empty() {
+            annotations.insert(key.clone(), file_annotations);
+        }
         total_bytes += data.len() as u64;
         artifact_count += 1;
         pb.inc(1);
@@ -147,6 +155,7 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
         artifact_count,
         total_bytes,
         storage_backend: storage.backend_name().to_string(),
+        annotations,
     };
 
     let metadata_json = serde_json::to_vec_pretty(&metadata)
@@ -253,7 +262,13 @@ pub async fn restore_backup(storage: &Storage, input: &Path) -> Result<RestoreSt
             entry
                 .read_to_end(&mut data)
                 .map_err(|e| format!("Failed to read metadata: {}", e))?;
-            metadata = serde_json::from_slice(&data).ok();
+            metadata = serde_json::from_slice(&data)
+                .inspect_err(|e| {
+                    println!(
+                        "Warning: metadata.json is not readable ({e}): no annotations restored"
+                    )
+                })
+                .ok();
         } else {
             entry_count += 1;
         }
@@ -267,6 +282,7 @@ pub async fn restore_backup(storage: &Storage, input: &Path) -> Result<RestoreSt
         println!("  Original size: {} bytes", meta.total_bytes);
         println!();
     }
+    let annotations = metadata.map(|meta| meta.annotations).unwrap_or_default();
 
     // Progress bar
     let pb = ProgressBar::new(entry_count as u64);
@@ -306,10 +322,11 @@ pub async fn restore_backup(storage: &Storage, input: &Path) -> Result<RestoreSt
             .map_err(|e| format!("Failed to read {}: {}", path, e))?;
 
         // Put to storage
-        storage
-            .put(&path, &data)
-            .await
-            .map_err(|e| format!("Failed to store {}: {}", path, e))?;
+        match annotations.get(&path) {
+            Some(annotations) => storage.put_annotated(&path, &data, annotations).await,
+            None => storage.put(&path, &data).await,
+        }
+        .map_err(|e| format!("Failed to store {}: {}", path, e))?;
 
         total_bytes += data.len() as u64;
         artifact_count += 1;
@@ -344,6 +361,7 @@ mod tests {
             artifact_count: 42,
             total_bytes: 1024000,
             storage_backend: "local".to_string(),
+            annotations: BTreeMap::new(),
         };
         let json = serde_json::to_string(&meta).unwrap();
         assert!(json.contains("\"version\":\"0.3.0\""));
@@ -365,6 +383,7 @@ mod tests {
         assert_eq!(meta.artifact_count, 10);
         assert_eq!(meta.total_bytes, 5000);
         assert_eq!(meta.storage_backend, "s3");
+        assert!(meta.annotations.is_empty());
     }
 
     #[test]
@@ -375,6 +394,7 @@ mod tests {
             artifact_count: 100,
             total_bytes: 999999,
             storage_backend: "local".to_string(),
+            annotations: BTreeMap::new(),
         };
         let json = serde_json::to_value(&meta).unwrap();
         let restored: BackupMetadata = serde_json::from_value(json).unwrap();
@@ -464,6 +484,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&data[..], b"test-content");
+    }
+
+    #[tokio::test]
+    async fn a_restore_brings_the_annotations_back_on_each_backend() {
+        use crate::test_helpers::storage_on_each_backend;
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("backup.tar.gz");
+        let annotations = Annotations::from_stored([("commit", "abc"), ("build-id", "42")]);
+        for (from, source) in storage_on_each_backend(&dir.path().join("source")) {
+            source
+                .put_annotated("raw/a/1.bin", b"release", &annotations)
+                .await
+                .unwrap();
+            source.put("raw/a/plain.bin", b"plain").await.unwrap();
+            create_backup(&source, &archive).await.unwrap();
+
+            for (to, restored) in storage_on_each_backend(&dir.path().join(from)) {
+                restore_backup(&restored, &archive).await.unwrap();
+                for key in ["raw/a/1.bin", "raw/a/plain.bin"] {
+                    let record = restored.pin_record(key).await;
+                    assert!(record.is_some(), "{from} to {to}: {key}");
+                    assert_eq!(
+                        record,
+                        source.pin_record(key).await,
+                        "{from} to {to}: {key}"
+                    );
+                }
+            }
+        }
     }
 
     /// npm cache provenance (#1055) is hidden from list() but must survive a backup,

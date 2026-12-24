@@ -200,6 +200,7 @@ fn the_logs_and_metadata_nora_writes_keep_their_json() {
         artifact_count: 2,
         total_bytes: 10,
         storage_backend: "local".to_string(),
+        annotations: std::collections::BTreeMap::new(),
     };
     assert_eq!(
         serde_json::to_string(&backup).unwrap(),
