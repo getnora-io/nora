@@ -173,6 +173,17 @@ pub(crate) fn method_not_allowed(allow: &'static str) -> Response {
 /// ~1.7k packages on GCS).
 const SIDECAR_READ_CONCURRENCY: usize = 32;
 
+/// The keys under `prefix`, each named as a read finds it. The older `_at_` form is left out: only
+/// a prefix with `@` lists it, and for rpm and deb those objects belong to another repository.
+pub(crate) async fn keys_as_read(
+    storage: &crate::storage::Storage,
+    prefix: &str,
+) -> Result<Vec<String>, crate::storage::StorageError> {
+    let listed = storage.list_with_meta_as_read(prefix).await?;
+
+    Ok(listed.current.into_iter().map(|(key, _)| key).collect())
+}
+
 /// Read and parse every JSON sidecar under `prefix`, fetching concurrently.
 ///
 /// Returns records in arbitrary order — callers sort for deterministic
@@ -182,8 +193,7 @@ pub(crate) async fn read_json_sidecars<T: serde::de::DeserializeOwned>(
     prefix: &str,
 ) -> Result<Vec<T>, String> {
     use futures::TryStreamExt;
-    let keys = storage
-        .list(prefix)
+    let keys = keys_as_read(storage, prefix)
         .await
         .map_err(|e| format!("list sidecars: {}", e.operator_detail()))?;
     futures::stream::iter(keys)

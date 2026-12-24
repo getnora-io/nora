@@ -622,8 +622,7 @@ pub(crate) async fn regenerate_indexes(
                 .map_err(|e| format!("delete stale {name}: {e}"))?;
         }
     }
-    let existing = storage
-        .list(&format!("{repo_prefix}dists/"))
+    let existing = super::keys_as_read(storage, &format!("{repo_prefix}dists/"))
         .await
         .map_err(|e| format!("list dists: {}", e.operator_detail()))?;
     for key in existing {
@@ -1360,7 +1359,7 @@ async fn reindex(
     let _guard = lock.lock().await;
 
     let prefix = format!("deb/{repo}/");
-    let keys = match state.storage.list(&prefix).await {
+    let keys = match super::keys_as_read(&state.storage, &prefix).await {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e.operator_detail(), repo = %repo, "deb reindex: list failed");
@@ -3268,8 +3267,15 @@ mod inrelease_proxy_tests {
             older_than_days: None,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            remove_empty: false,
         }];
-        crate::retention::run_retention(storage, &locks, None, &rules, false).await;
+        crate::retention::run_retention(
+            storage,
+            &locks,
+            None,
+            crate::retention::hosted(&rules, false),
+        )
+        .await;
 
         assert_eq!(&storage.get(&key).await.unwrap()[..], b"Suite: bookworm");
         assert_eq!(stored(&ctx, &file).await.as_deref(), Some(&b"packages"[..]));
@@ -3835,5 +3841,126 @@ mod inrelease_proxy_tests {
             send(&ctx.app, Method::HEAD, &file, "").await.status(),
             StatusCode::NOT_FOUND
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod object_store_names_tests {
+    use axum::http::{Method, StatusCode};
+
+    use super::{package_key, test_fixtures::build_deb};
+    use crate::test_helpers::{body_bytes, create_test_context_in_memory, send, TestContext};
+
+    const ENCODED_VERSIONS: [&str; 2] = ["1.0~rc1", "1.0^git1"];
+
+    fn package(version: &str) -> String {
+        format!("pool/pkg_{version}.deb")
+    }
+
+    async fn upload(ctx: &TestContext, repo: &str, version: &str, query: &str) -> StatusCode {
+        let uri = format!("/deb/{repo}/{}{query}", package(version));
+
+        send(&ctx.app, Method::PUT, &uri, build_deb("pkg", version))
+            .await
+            .status()
+    }
+
+    async fn indexed(ctx: &TestContext, uri: &str) -> Vec<String> {
+        let packages = body_bytes(send(&ctx.app, Method::GET, uri, "").await).await;
+
+        std::str::from_utf8(&packages)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("Filename: "))
+            .map(String::from)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_upload_of_an_encoded_name_and_the_next_upload_are_created() {
+        let mut answers = Vec::new();
+
+        for version in ENCODED_VERSIONS {
+            let ctx = create_test_context_in_memory(|_| {});
+
+            answers.push(upload(&ctx, "hosted", version, "").await);
+
+            answers.push(upload(&ctx, "hosted", "2.0", "").await);
+        }
+
+        assert_eq!(answers, [StatusCode::CREATED; 4]);
+    }
+
+    #[tokio::test]
+    async fn the_index_names_a_package_with_an_encoded_name_and_the_next_one() {
+        let mut names = Vec::new();
+
+        for version in ENCODED_VERSIONS {
+            let ctx = create_test_context_in_memory(|_| {});
+
+            upload(&ctx, "hosted", version, "").await;
+
+            upload(&ctx, "hosted", "2.0", "").await;
+
+            names.push(indexed(&ctx, "/deb/hosted/Packages").await);
+        }
+
+        assert_eq!(
+            names,
+            ENCODED_VERSIONS.map(|version| vec![package(version), package("2.0")])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reindex_adopts_a_package_under_an_encoded_name() {
+        let cases = [
+            ("hosted", "1.0~rc1"),
+            ("hosted", "1.0^git1"),
+            ("ci~run", "1.0"),
+        ];
+
+        let mut names = Vec::new();
+
+        for (repo, version) in cases {
+            let ctx = create_test_context_in_memory(|_| {});
+
+            let key = package_key(repo, &package(version));
+
+            let body = build_deb("pkg", version);
+
+            ctx.state.storage.put(&key, &body).await.unwrap();
+
+            send(
+                &ctx.app,
+                Method::POST,
+                &format!("/deb/{repo}/-/reindex"),
+                "",
+            )
+            .await;
+
+            names.push(indexed(&ctx, &format!("/deb/{repo}/Packages")).await);
+        }
+
+        assert_eq!(names, cases.map(|(_, version)| vec![package(version)]));
+    }
+
+    #[tokio::test]
+    async fn a_delete_drops_the_dists_of_a_repository_with_an_encoded_name() {
+        let ctx = create_test_context_in_memory(|_| {});
+
+        let release = "/deb/ci~run/dists/stable/Release";
+
+        upload(&ctx, "ci~run", "1.0", "?distribution=stable").await;
+
+        let before = send(&ctx.app, Method::GET, release, "").await.status();
+
+        let uri = format!("/deb/ci~run/{}", package("1.0"));
+
+        send(&ctx.app, Method::DELETE, &uri, "").await;
+
+        let after = send(&ctx.app, Method::GET, release, "").await.status();
+
+        assert_eq!((before, after), (StatusCode::OK, StatusCode::NOT_FOUND));
     }
 }
