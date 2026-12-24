@@ -3353,7 +3353,13 @@ mod repodata_proxy_tests {
             exclude_tags: Vec::new(),
             remove_empty: false,
         }];
-        crate::retention::run_retention(storage, &locks, None, &rules, false).await;
+        crate::retention::run_retention(
+            storage,
+            &locks,
+            None,
+            crate::retention::hosted(&rules, false),
+        )
+        .await;
 
         assert_eq!(&storage.get(&key).await.unwrap()[..], b"<repomd/>");
     }
