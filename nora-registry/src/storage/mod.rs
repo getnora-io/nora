@@ -741,6 +741,33 @@ impl Storage {
     /// [`StorageBackend::list_with_meta_as_read`], with the `.nora-` filter of
     /// [`list`](Self::list). Each listing the store does counts as one `list_with_meta`.
     pub async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        let listed = self.every_key_as_read(prefix).await?;
+
+        let visible = |entries: Vec<(String, FileMeta)>| -> Vec<(String, FileMeta)> {
+            entries
+                .into_iter()
+                .filter(|(k, _)| !k.starts_with(".nora-"))
+                .collect()
+        };
+
+        Ok(ListedAsRead {
+            current: visible(listed.current),
+            older: listed.older.map(visible),
+        })
+    }
+
+    pub async fn list_internal_as_read(&self, prefix: &str) -> Result<Vec<String>> {
+        let listed = self.every_key_as_read(prefix).await?;
+
+        Ok(listed
+            .current
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| key.starts_with(".nora-"))
+            .collect())
+    }
+
+    async fn every_key_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
         if !prefix.is_empty() {
             validate_storage_key(listing_key(prefix))?;
         }
@@ -757,16 +784,8 @@ impl Storage {
         STORAGE_OPERATIONS
             .with_label_values(&["list_with_meta", "ok"])
             .inc_by(listings);
-        let visible = |entries: Vec<(String, FileMeta)>| -> Vec<(String, FileMeta)> {
-            entries
-                .into_iter()
-                .filter(|(k, _)| !k.starts_with(".nora-"))
-                .collect()
-        };
-        Ok(ListedAsRead {
-            current: visible(listed.current),
-            older: listed.older.map(visible),
-        })
+
+        Ok(listed)
     }
 
     pub async fn stat(&self, key: &str) -> Option<FileMeta> {
@@ -2038,6 +2057,7 @@ mod tests {
         "get_verified",
         "list",
         "list_internal",
+        "list_internal_as_read",
         "list_with_meta",
         "list_with_meta_as_read",
         "pin",
@@ -2107,6 +2127,10 @@ mod tests {
                 let checks = [
                     ("list", s.list(prefix).await.is_err()),
                     ("list_internal", s.list_internal(prefix).await.is_err()),
+                    (
+                        "list_internal_as_read",
+                        s.list_internal_as_read(prefix).await.is_err(),
+                    ),
                     ("list_with_meta", s.list_with_meta(prefix).await.is_err()),
                     (
                         "list_with_meta_as_read",
