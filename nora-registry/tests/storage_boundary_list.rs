@@ -9,8 +9,10 @@ use std::path::Path;
 /// The reads, as the `clippy.toml` comment names them.
 const READS: &[&str] = &[
     "get",
+    "get_annotated",
     "get_verified",
     "get_reader",
+    "get_reader_annotated",
     "get_range",
     "list",
     "list_internal",
@@ -21,6 +23,7 @@ const READS: &[&str] = &[
     "total_size",
     "backend_name",
     "pin",
+    "pin_record",
     "conditional_create",
 ];
 
