@@ -39,6 +39,13 @@ pub struct ServerConfig {
     /// `refuse` (default) or `allow` (the transport before the guard, for a rollback).
     #[serde(default = "default_upstream_inside")]
     pub upstream_inside: String,
+    /// Seconds an upstream connection of `nora serve` may take to become ready (name lookup,
+    /// TCP, TLS, the CONNECT of an outbound proxy) before the attempt fails and the one
+    /// retry opens a new one (#1361). `0` sets no limit of its own: the attempt then ends
+    /// only with the format's `proxy_timeout`, as before. Default 5. A format whose
+    /// `proxy_timeout` is shorter ends the attempt at its own timeout first.
+    #[serde(default = "default_upstream_connect_timeout")]
+    pub upstream_connect_timeout: u64,
     /// Inside origins (`scheme://host:port`) and CIDRs (literals only) the operator names as
     /// its own, beyond the upstream URLs it configured.
     #[serde(default)]
@@ -105,6 +112,10 @@ pub(super) fn default_upstream_inside() -> String {
     "refuse".to_string()
 }
 
+pub(super) fn default_upstream_connect_timeout() -> u64 {
+    5
+}
+
 pub(super) fn default_trust_upstream_dates() -> bool {
     false
 }
@@ -154,6 +165,7 @@ impl Default for ServerConfig {
             maintenance_stall_secs: default_maintenance_stall_secs(),
             trust_upstream_dates: default_trust_upstream_dates(),
             upstream_inside: default_upstream_inside(),
+            upstream_connect_timeout: default_upstream_connect_timeout(),
             upstream_inside_hosts: Vec::new(),
             nat64_prefixes: Vec::new(),
         }
@@ -289,6 +301,13 @@ impl ServerConfig {
                 &mut self.maintenance_stall_secs,
             );
         }
+        if let Ok(val) = env::var("NORA_UPSTREAM_CONNECT_TIMEOUT") {
+            super::parse_env_warn(
+                "NORA_UPSTREAM_CONNECT_TIMEOUT",
+                &val,
+                &mut self.upstream_connect_timeout,
+            );
+        }
         if let Ok(val) = env::var("NORA_TRUST_UPSTREAM_DATES") {
             super::parse_env_warn(
                 "NORA_TRUST_UPSTREAM_DATES",
@@ -314,6 +333,23 @@ mod tests {
         config.apply_env_overrides();
         std::env::remove_var("NORA_SHUTDOWN_TIMEOUT");
         assert_eq!(config.shutdown_timeout, 4);
+    }
+
+    /// An upstream connection gets 5 s to become ready by default; the env sets it, `0`
+    /// included, and a value that is not a number of seconds keeps what was there (#1361).
+    #[test]
+    fn upstream_connect_timeout_default_and_env_override() {
+        let _lock = crate::test_env::env_lock();
+        assert_eq!(ServerConfig::default().upstream_connect_timeout, 5);
+        for (val, want) in [("12", 12), ("0", 0), ("abc", 5), ("-1", 5), ("2.5", 5)] {
+            let mut config = ServerConfig::default();
+            std::env::set_var("NORA_UPSTREAM_CONNECT_TIMEOUT", val);
+            config.apply_env_overrides();
+            std::env::remove_var("NORA_UPSTREAM_CONNECT_TIMEOUT");
+            assert_eq!(config.upstream_connect_timeout, want, "env {val:?}");
+        }
+        let from_toml: ServerConfig = toml::from_str("upstream_connect_timeout = 9").unwrap();
+        assert_eq!(from_toml.upstream_connect_timeout, 9);
     }
 
     /// The connection limits default to a 30 s head, a 120 s idle keep-alive (above

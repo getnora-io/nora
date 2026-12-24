@@ -1324,6 +1324,9 @@ fn is_index_file(key: &str) -> bool {
     if key.contains("/repodata/") {
         return true;
     }
+    if key.starts_with("deb/") && crate::registry::deb::ByHash::of(key).is_some() {
+        return true;
+    }
     // deb: Packages, Packages.gz, Release, InRelease, etc.
     let filename = key.rsplit('/').next().unwrap_or(key);
     matches!(
@@ -3606,6 +3609,42 @@ mod tests {
             .is_ok());
         assert!(storage.get("deb/repo/dists/stable/Release").await.is_ok());
         assert!(storage.get("deb/repo/dists/stable/InRelease").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_evict_proxy_cache_skips_deb_by_hash_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let payload = vec![0u8; 100];
+        let by_hash = [
+            "deb/repo/dists/stable/main/binary-amd64/by-hash/SHA256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rpm/repo/by-hash/MD5Sum/0123456789abcdef0123456789abcdef",
+        ];
+        for key in by_hash {
+            storage.put(key, &payload).await.unwrap();
+        }
+        storage
+            .put("deb/repo/pool/main/e/evictme_1.0_amd64.deb", &payload)
+            .await
+            .unwrap();
+
+        let result = evict_proxy_cache(&storage, &test_publish_locks(), 1, false).await;
+        // Only deb has by-hash files: an rpm key that looks like one is evicted like any other.
+        assert_eq!(result.evicted_files, 2);
+        assert!(storage.get(by_hash[0]).await.is_ok(), "deb by-hash evicted");
+        assert!(storage.get(by_hash[1]).await.is_err(), "rpm key kept");
+    }
+
+    #[tokio::test]
+    async fn test_evict_proxy_cache_counts_hf_files_named_by_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let key = "hf/models/org/by-hash/SHA256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        storage.put(key, &[0u8; 100]).await.unwrap();
+
+        let result = evict_proxy_cache(&storage, &test_publish_locks(), 1, false).await;
+        assert_eq!(result.evicted_files, 1);
+        assert!(storage.get(key).await.is_err());
     }
 
     /// Hugging Face files (#579) count toward the same cap as rpm/deb, oldest first across

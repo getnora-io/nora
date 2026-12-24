@@ -311,14 +311,14 @@ jobs:
           retention-days: 1
 
   # ── Promote public tags — the only job that moves one (#992). It waits for every
-  #    release gate (arm64 image, deb/rpm packages, SLSA provenance), so a failure
+  #    release gate (arm64 image, deb/rpm packages, verified SLSA provenance), so a failure
   #    upstream leaves alpine, RED OS and Astra on the last complete release. Every
   #    variant is smoke-tested from its digest before a tag moves; re-running this
   #    job re-points the same digests. ────────────────────────────────────────────
   merge-image:
     name: Promote images (alpine + RED OS + Astra) + sign + smoke
     runs-on: [self-hosted, nora]
-    needs: [build, build-image-arm64, package, provenance, sbom]
+    needs: [build, build-image-arm64, package, provenance, verify-provenance, sbom]
     permissions:
       contents: read
       packages: write
@@ -677,6 +677,10 @@ jobs:
           sarif_file: trivy-image-${{ matrix.name }}.sarif
           category: trivy-image-${{ matrix.name }}
 
+  # The generator is called by its version tag, not by commit hash: slsa-verifier
+  # accepts provenance only from a generator called by tag, and the provenance of
+  # every release up to 1.4.15, made with a hash call, does not verify (#1402).
+  # renovate.json keeps this reference on a tag.
   provenance:
     name: SLSA Provenance
     needs: build
@@ -684,11 +688,54 @@ jobs:
       actions: read
       id-token: write
       contents: write
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@f7dd8c54c2067bafc12ca7a55595d5ee9b75204a # v2.1.0
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
       base64-subjects: "${{ needs.build.outputs.hash }}"
       upload-assets: true
       compile-generator: true
+
+  # Both binaries are checked against the provenance before anything is promoted:
+  # merge-image waits for this job, so a release whose provenance does not verify
+  # moves no image tag and publishes no binary, package or crate (#1402).
+  verify-provenance:
+    name: Verify SLSA provenance
+    runs-on: ubuntu-latest
+    needs: [build, provenance]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Download binary artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nora-binary-${{ github.run_id }}
+          path: ./bin
+
+      - name: Download provenance
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.provenance.outputs.provenance-name }}
+          path: ./provenance
+
+      - name: Install slsa-verifier 2.7.0
+        run: |
+          set -euo pipefail
+          curl -sSfL -o slsa-verifier \
+            https://github.com/slsa-framework/slsa-verifier/releases/download/v2.7.0/slsa-verifier-linux-amd64
+          echo "499befb675efcca9001afe6e5156891b91e71f9c07ab120a8943979f85cc82e6  slsa-verifier" | sha256sum -c -
+          chmod +x slsa-verifier
+
+      - name: Verify both binaries
+        env:
+          PROVENANCE_NAME: ${{ needs.provenance.outputs.provenance-name }}
+        run: |
+          set -euo pipefail
+          # The artifact holds the amd64 binary as `nora`; the release publishes it as
+          # nora-linux-amd64, under the name the provenance was made for.
+          mv ./bin/nora ./bin/nora-linux-amd64
+          SLSA_VERIFIER=./slsa-verifier ./scripts/verify-provenance.sh \
+            "$GITHUB_REF_NAME" "provenance/$PROVENANCE_NAME" bin "github.com/$GITHUB_REPOSITORY"
 
   # The SBOM describes what is compiled into each release binary: cargo's resolver for
   # that target, checksums from Cargo.lock, licenses from crate metadata (#1313). The

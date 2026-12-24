@@ -528,6 +528,12 @@ fn odd_documents() -> Vec<Vec<u8>> {
         r#"{"$serde_json::private::RawValue":"{\"name\":\"n\",\"versions\":{\"1\":{\"name\":\"n\"}}}"}"#.into(),
         r#"{"$serde_json::private::RawValue":"[]"}"#.into(),
         r#"{"$serde_json::private::RawValue":"{}","name":"n"}"#.into(),
+        r#"{"name":"n","readme":{"$serde_json::private::RawValue":" 1"},"versions":{}}"#.into(),
+        r#"{"name":"n","readme":{"$serde_json::private::RawValue":"1\n"},"versions":{}}"#.into(),
+        r#"{"name":"n","readme":{"$serde_json::private::RawValue":"{\"$serde_json::private::RawValue\":\"1\"}"},"versions":{}}"#.into(),
+        r#"{"name":"n","versions":{"$serde_json::private::RawValue":"{\"1\":{\"$serde_json::private::RawValue\":\"{}\"}}"}}"#.into(),
+        r#"{"name":"n","versions":{"1":{"$serde_json::private::RawValue":"{\"$serde_json::private::RawValue\":\"{}\"}"}}}"#.into(),
+        r#"{"$serde_json::private::RawValue":"{\"name\":\"n\",\"readme\":{\"$serde_json::private::RawValue\":\"1\"}}"}"#.into(),
     ];
     // Nesting just below and past the parser's depth limit, in a kept and a dropped field.
     for depth in [120, 127, 128, 129, 200] {

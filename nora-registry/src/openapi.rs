@@ -24,7 +24,7 @@ use crate::AppState;
 #[openapi(
     info(
         title = "Nora",
-        version = "1.4.13",
+        version = "1.4.15",
         description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, CPAN, and Composer",
         license(name = "MIT"),
         contact(name = "The NORA Authors", url = "https://getnora.dev")
@@ -114,6 +114,7 @@ use crate::AppState;
         // NuGet
         crate::openapi::nuget_service_index,
         crate::openapi::nuget_download,
+        crate::openapi::nuget_push,
         // Pub (Dart/Flutter)
         crate::openapi::pub_package_list,
         crate::openapi::pub_archive_download,
@@ -122,6 +123,8 @@ use crate::AppState;
         crate::openapi::conan_recipe_file,
         // RPM (yum/dnf)
         crate::openapi::rpm_repomd,
+        crate::openapi::rpm_pinned_repomd,
+        crate::openapi::rpm_pinned_download,
         crate::openapi::rpm_upload,
         crate::openapi::rpm_download,
         crate::openapi::rpm_delete,
@@ -130,6 +133,8 @@ use crate::AppState;
         // Debian (APT)
         crate::openapi::deb_release,
         crate::openapi::deb_dist_release,
+        crate::openapi::deb_pinned_inrelease,
+        crate::openapi::deb_pinned_download,
         crate::openapi::deb_upload,
         crate::openapi::deb_download,
         crate::openapi::deb_delete,
@@ -1009,6 +1014,31 @@ pub async fn nuget_service_index() {}
 )]
 pub async fn nuget_download() {}
 
+/// Push a NuGet package
+///
+/// `dotnet nuget push`: a multipart form whose one field is the `.nupkg`. Served only with
+/// `nuget.push = true`; the key of `-k` is read from `X-NuGet-ApiKey`, and without one the answer
+/// is 401 with a Basic challenge. The id and version are the package's `.nuspec`'s, and the id
+/// must be one NORA already hosts. `DELETE` and `POST` answer 405.
+#[utoipa::path(
+    put,
+    path = "/nuget/api/v2/package/",
+    tag = "nuget",
+    responses(
+        (status = 201, description = "Version recorded as these bytes"),
+        (status = 200, description = "Version already recorded as these same bytes"),
+        (status = 400, description = "Not a NuGet package, or not a multipart form"),
+        (status = 401, description = "No credentials, or a key NORA does not know"),
+        (status = 403, description = "No role that writes, an id NORA does not host, or one outside the caller's namespace scope"),
+        (status = 405, description = "DELETE or POST: a pushed version is never removed or replaced"),
+        (status = 408, description = "The package was not sent within `nuget.push_limits`"),
+        (status = 409, description = "Version already recorded as other bytes, which stay"),
+        (status = 413, description = "Package larger than `nuget.push_limits.max_size`"),
+        (status = 503, description = "Every push slot is taken (Retry-After), or the store failed")
+    )
+)]
+pub async fn nuget_push() {}
+
 // -------------------- Pub (Dart/Flutter) --------------------
 
 /// List or search pub packages
@@ -1093,12 +1123,54 @@ pub async fn conan_recipe_file() {}
         ("repo" = String, Path, description = "Repository name")
     ),
     responses(
-        (status = 200, description = "repomd.xml referencing primary/filelists/other metadata"),
+        (status = 200, description = "repomd.xml referencing primary/filelists/other metadata. For a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml (proxied repo only)")
+        )),
         (status = 404, description = "Repository not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
 pub async fn rpm_repomd() {}
+
+/// Proxied repo: repomd.xml as it was when its sha256 was served
+#[utoipa::path(
+    get,
+    path = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of a repomd.xml NORA served, 64 lowercase hex")
+    ),
+    responses(
+        (status = 200, description = "The kept repomd.xml, unchanged; every file it names is stored. Cache-Control: max-age=31536000, immutable"),
+        (status = 400, description = "Malformed digest"),
+        (status = 404, description = "NORA kept no repomd.xml with this sha256"),
+        (status = 500, description = "The kept copy does not match its sha256"),
+        (status = 502, description = "A file the index names could not be fetched or stored; the files stored so far stay, so a retry goes on from there"),
+        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_pinned_repomd() {}
+
+/// Proxied repo: any other path under a pinned repomd.xml
+#[utoipa::path(
+    get,
+    path = "/rpm/{repo}/@sha256:{digest}/{path}",
+    tag = "rpm",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of a repomd.xml, 64 lowercase hex"),
+        ("path" = String, Path, description = "Package or repodata path")
+    ),
+    responses(
+        (status = 200, description = "The answer of GET /rpm/{repo}/{path}"),
+        (status = 400, description = "Malformed digest or empty path"),
+        (status = 404, description = "File not found; repodata/repomd.xml.asc is always 404, no signature is kept by digest"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn rpm_pinned_download() {}
 
 /// Publish an .rpm package (repodata is regenerated server-side)
 #[utoipa::path(
@@ -1221,6 +1293,48 @@ pub async fn deb_release() {}
 )]
 pub async fn deb_dist_release() {}
 
+/// Proxied repo: InRelease as it was when its sha256 was served
+#[utoipa::path(
+    get,
+    path = "/deb/{repo}/@sha256:{digest}/dists/{distribution}/InRelease",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of an InRelease NORA served at this path, 64 lowercase hex"),
+        ("distribution" = String, Path, description = "Distribution (suite) name")
+    ),
+    responses(
+        (status = 200, description = "The kept InRelease, unchanged; no upstream request. Cache-Control: max-age=31536000, immutable"),
+        (status = 400, description = "Malformed digest"),
+        (status = 404, description = "NORA kept no InRelease with this sha256 at this path"),
+        (status = 500, description = "The kept copy does not match its sha256"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_pinned_inrelease() {}
+
+/// Proxied repo: any other path under a pinned InRelease
+#[utoipa::path(
+    get,
+    path = "/deb/{repo}/@sha256:{digest}/{path}",
+    tag = "deb",
+    params(
+        ("repo" = String, Path, description = "Proxied repository name"),
+        ("digest" = String, Path, description = "sha256 of an InRelease, 64 lowercase hex"),
+        ("path" = String, Path, description = "Package or index path")
+    ),
+    responses(
+        (status = 200, description = "An index file the kept InRelease lists in its SHA256 section: the bytes with that sha256, Cache-Control: max-age=31536000, immutable. Any other path: the answer of GET /deb/{repo}/{path}"),
+        (status = 400, description = "Malformed digest or empty path"),
+        (status = 404, description = "File not found; Release and Release.gpg are always 404, apt uses InRelease"),
+        (status = 500, description = "The kept InRelease does not match its sha256"),
+        (status = 502, description = "A listed index file could not be fetched, did not match its sha256, or could not be stored"),
+        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
+    )
+)]
+pub async fn deb_pinned_download() {}
+
 /// Publish a .deb package (indexes are regenerated server-side)
 #[utoipa::path(
     put,
@@ -1251,7 +1365,9 @@ pub async fn deb_upload() {}
         ("path" = String, Path, description = "Package or index path")
     ),
     responses(
-        (status = 200, description = "File content"),
+        (status = 200, description = "File content. For an InRelease of a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/deb/{repo}/@sha256:{digest}/{path} (InRelease of a proxied repo only)")
+        )),
         (status = 404, description = "File not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
