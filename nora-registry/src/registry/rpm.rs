@@ -314,6 +314,15 @@ fn is_primary_file(path: &str) -> bool {
     path.starts_with("/etc/") || path == "/usr/lib/sendmail" || path.contains("bin/")
 }
 
+/// rpm and createrepo_c tell a source package by its missing SOURCERPM tag: its header names the arch it was built on.
+pub(crate) fn listed_arch<'a>(header_arch: &'a str, sourcerpm: &str) -> &'a str {
+    if sourcerpm.is_empty() {
+        "src"
+    } else {
+        header_arch
+    }
+}
+
 fn extract_record(
     md: &PackageMetadata,
     body: &[u8],
@@ -356,12 +365,14 @@ fn extract_record(
         changelogs.drain(..changelogs.len() - changelog_limit);
     }
 
+    let sourcerpm = md.get_source_rpm().unwrap_or_default();
+
     Ok(PkgRecord {
         name: md.get_name()?.to_string(),
         epoch: md.get_epoch().unwrap_or(0),
         version: md.get_version()?.to_string(),
         release: md.get_release()?.to_string(),
-        arch: md.get_arch().unwrap_or("noarch").to_string(),
+        arch: listed_arch(md.get_arch().unwrap_or("noarch"), sourcerpm).to_string(),
         summary: md.get_summary().unwrap_or_default().to_string(),
         description: md.get_description().unwrap_or_default().to_string(),
         packager: md.get_packager().unwrap_or_default().to_string(),
@@ -370,7 +381,7 @@ fn extract_record(
         vendor: md.get_vendor().unwrap_or_default().to_string(),
         group: md.get_group().unwrap_or_default().to_string(),
         buildhost: md.get_build_host().unwrap_or_default().to_string(),
-        sourcerpm: md.get_source_rpm().unwrap_or_default().to_string(),
+        sourcerpm: sourcerpm.to_string(),
         build_time: md.get_build_time().unwrap_or(0),
         file_time,
         size_package: body.len() as u64,
@@ -663,6 +674,9 @@ pub(crate) async fn regenerate_repodata(
 ) -> Result<(), String> {
     let meta_prefix = format!("rpm/{repo}/{META_DIR}/");
     let mut pkgs: Vec<PkgRecord> = super::read_json_sidecars(storage, &meta_prefix).await?;
+    for p in &mut pkgs {
+        p.arch = listed_arch(&p.arch, &p.sourcerpm).to_string();
+    }
     // Deterministic output: same package set → byte-identical repodata.
     pkgs.sort_by(|a, b| {
         (&a.name, a.epoch, &a.version, &a.release, &a.arch)
@@ -3868,5 +3882,143 @@ mod repodata_proxy_tests {
             .await
             .unwrap();
         assert!(stored.is_empty(), "{stored:?}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod source_package_tests {
+    use super::*;
+    use crate::test_helpers::{body_bytes, create_test_context, send, TestContext};
+    use axum::http::Method;
+    use std::io::Read;
+
+    fn binary_rpm(arch: &str) -> Vec<u8> {
+        let pkg = rpm::PackageBuilder::new("hello", "1.0", "MIT", arch, "t")
+            .release("1")
+            .build()
+            .unwrap();
+        let mut buf = Vec::new();
+        pkg.write(&mut buf).unwrap();
+        buf
+    }
+
+    fn source_rpm(build_arch: &str) -> Vec<u8> {
+        without_header_entry(binary_rpm(build_arch), rpm::IndexTag::RPMTAG_SOURCERPM)
+    }
+
+    fn without_header_entry(mut rpm: Vec<u8>, tag: rpm::IndexTag) -> Vec<u8> {
+        const INTRO: usize = 16;
+        const ENTRY: usize = 16;
+        let header = PackageMetadata::parse(&mut &rpm[..])
+            .unwrap()
+            .get_package_segment_offsets()
+            .header as usize;
+        let count_at = header + 8..header + 12;
+        let count = u32::from_be_bytes(rpm[count_at.clone()].try_into().unwrap());
+        let tag = (tag as u32).to_be_bytes();
+        let entry = (0..count as usize)
+            .map(|i| header + INTRO + i * ENTRY)
+            .find(|at| rpm[*at..].starts_with(&tag))
+            .unwrap();
+        rpm.drain(entry..entry + ENTRY);
+        rpm[count_at].copy_from_slice(&(count - 1).to_be_bytes());
+        rpm
+    }
+
+    async fn put(ctx: &TestContext, file: &str, body: Vec<u8>) {
+        let resp = send(&ctx.app, Method::PUT, &format!("/rpm/myrepo/{file}"), body).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    async fn sidecar(ctx: &TestContext, file: &str) -> serde_json::Value {
+        let stored = ctx.state.storage.get(&sidecar_key("myrepo", file)).await;
+        serde_json::from_slice(&stored.unwrap()).unwrap()
+    }
+
+    async fn listed(ctx: &TestContext, kind: &str) -> Vec<String> {
+        let keys = ctx
+            .state
+            .storage
+            .list("rpm/myrepo/repodata/")
+            .await
+            .unwrap();
+        let suffix = format!("-{kind}.xml.gz");
+        let key = keys.iter().find(|key| key.ends_with(&suffix)).unwrap();
+        let resp = send(&ctx.app, Method::GET, &format!("/{key}"), "").await;
+        let mut xml = String::new();
+        flate2::read::GzDecoder::new(&body_bytes(resp).await[..])
+            .read_to_string(&mut xml)
+            .unwrap();
+        xml.split("<package ").skip(1).map(String::from).collect()
+    }
+
+    async fn assert_listed(ctx: &TestContext, arches: &[&str]) {
+        for (kind, open, close) in [
+            ("primary", "<arch>", "</arch>"),
+            ("filelists", "arch=\"", "\""),
+            ("other", "arch=\"", "\""),
+        ] {
+            let packages = listed(ctx, kind).await;
+            assert_eq!(packages.len(), arches.len(), "{kind}: {packages:?}");
+            for (package, arch) in packages.iter().zip(arches) {
+                let arch = format!("{open}{arch}{close}");
+                assert!(package.contains(&arch), "{kind}: no {arch} in {package}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_uploaded_source_package_is_listed_as_src() {
+        let ctx = create_test_context();
+        let body = source_rpm("x86_64");
+        let md = PackageMetadata::parse(&mut &body[..]).unwrap();
+        assert_eq!(md.get_arch().unwrap(), "x86_64");
+        assert!(md.get_source_rpm().is_err());
+
+        put(&ctx, "hello-1.0-1.src.rpm", body).await;
+        put(&ctx, "hello-1.0-1.x86_64.rpm", binary_rpm("x86_64")).await;
+
+        let pushed: Vec<String> = ctx
+            .state
+            .activity
+            .all()
+            .into_iter()
+            .map(|e| e.artifact)
+            .collect();
+        assert_eq!(
+            pushed,
+            ["myrepo/hello-1.0-1.x86_64", "myrepo/hello-1.0-1.src"]
+        );
+        assert_listed(&ctx, &["src", "x86_64"]).await;
+        assert_eq!(sidecar(&ctx, "hello-1.0-1.src.rpm").await["arch"], "src");
+    }
+
+    #[tokio::test]
+    async fn a_source_record_stored_with_its_header_arch_is_listed_as_src() {
+        let ctx = create_test_context();
+        for (file, sourcerpm) in [
+            ("hello-1.0-1.noarch.rpm", "hello-1.0-1.src.rpm"),
+            ("hello-1.0-1.src.rpm", ""),
+        ] {
+            put(&ctx, file, binary_rpm("noarch")).await;
+            let mut record = sidecar(&ctx, file).await;
+            assert_eq!(record["sourcerpm"], "(none)");
+            record["sourcerpm"] = sourcerpm.into();
+            let stored = serde_json::to_vec(&record).unwrap();
+            let key = sidecar_key("myrepo", file);
+            ctx.state.storage.put(&key, &stored).await.unwrap();
+        }
+
+        let resp = send(&ctx.app, Method::POST, "/rpm/myrepo/-/reindex", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        assert_listed(&ctx, &["noarch", "src"]).await;
+        assert_eq!(sidecar(&ctx, "hello-1.0-1.src.rpm").await["arch"], "noarch");
+        let page =
+            crate::ui::api::get_generic_detail(&ctx.state.storage, "rpm", "myrepo", false, true)
+                .await;
+        let rows: Vec<&str> = page.versions.iter().map(|v| v.version.as_str()).collect();
+        assert_eq!(rows, ["hello-1.0-1.src", "hello-1.0-1.noarch"]);
     }
 }
