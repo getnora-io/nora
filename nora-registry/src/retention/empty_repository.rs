@@ -3,13 +3,16 @@ use std::collections::{BTreeMap, HashSet};
 use tracing::info;
 
 use super::{
-    find_matching_rule, listed_as_read, rule_may_cover, DeletionPlan, ListingFailed, RetentionRun,
+    find_matching_rule, listing_failed, rule_may_cover, DeletionPlan, ListingFailed, RetentionRun,
     Skipped,
 };
-use crate::config::{RepoProxyEntry, RetentionRule};
-use crate::registry_type::RegistryType;
-use crate::storage::{Storage, StorageError};
-use crate::PublishLocks;
+use crate::{
+    config::{RepoProxyEntry, RetentionRule},
+    registry::keys_as_read,
+    registry_type::RegistryType,
+    storage::{Storage, StorageError},
+    PublishLocks,
+};
 
 #[derive(Default)]
 pub(super) struct EmptyRepositories {
@@ -132,7 +135,11 @@ impl Hosting<'_> {
     ) -> Result<Vec<String>, ListingFailed> {
         let root = format!("{}/", self.registry.as_str());
         let mut holds_package: BTreeMap<String, bool> = BTreeMap::new();
-        for key in listed_as_read(storage, &root).await? {
+        let keys = keys_as_read(storage, &root)
+            .await
+            .map_err(|e| listing_failed(&root, &e))?;
+
+        for key in keys {
             let Some((repo, path)) = key
                 .strip_prefix(&root)
                 .and_then(|rest| rest.split_once('/'))
@@ -158,7 +165,10 @@ impl Hosting<'_> {
         let lock = crate::acquire_publish_lock(publish_locks, &(self.lock_key)(repo));
         let _guard = lock.lock().await;
         let prefix = format!("{}/{repo}/", self.registry.as_str());
-        let keys = listed_as_read(storage, &prefix).await?;
+        let keys = keys_as_read(storage, &prefix)
+            .await
+            .map_err(|e| listing_failed(&prefix, &e))?;
+
         if keys
             .iter()
             .filter_map(|key| key.strip_prefix(&prefix))
