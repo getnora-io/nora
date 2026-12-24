@@ -564,4 +564,113 @@ mod tests {
             "backup tar must contain the real artifact: {names:?}"
         );
     }
+
+    async fn object_store_with(keys: &[&str]) -> Storage {
+        let storage = Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+
+        for key in keys {
+            storage.put(key, key.as_bytes()).await.unwrap();
+        }
+
+        storage
+    }
+
+    async fn archived(storage: &Storage) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+
+        let output = dir.path().join("backup.tar.gz");
+
+        create_backup(storage, &output).await.unwrap();
+
+        let mut archive = Archive::new(GzDecoder::new(File::open(&output).unwrap()));
+
+        let mut names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().to_str().unwrap().to_string())
+            .filter(|name| name != "metadata.json")
+            .collect();
+
+        names.sort_unstable();
+
+        names
+    }
+
+    const ENCODED_KEYS: [&str; 2] = ["rpm/hosted/pkg-1.0^git1.rpm", "rpm/hosted/pkg-1.0~rc1.rpm"];
+
+    #[tokio::test]
+    async fn a_backup_has_the_objects_whose_names_the_store_encodes() {
+        let storage = object_store_with(&ENCODED_KEYS).await;
+
+        assert_eq!(archived(&storage).await, ENCODED_KEYS);
+    }
+
+    #[tokio::test]
+    async fn a_backup_has_the_internal_records_whose_names_the_store_encodes() {
+        let record = format!(
+            "{}composer/p2/vendor/pkg~dev.json",
+            crate::registry::npm::FIRST_SEEN_PREFIX
+        );
+
+        let storage = object_store_with(&[&record]).await;
+
+        assert_eq!(archived(&storage).await, [record]);
+    }
+
+    #[tokio::test]
+    async fn a_backup_has_an_object_of_the_old_key_form_one_time() {
+        let keys = [
+            "npm/@scope/pkg/tarballs/pkg-2.0.0.tgz",
+            "npm/_at_scope/pkg/tarballs/pkg-1.0.0.tgz",
+            "npm/_at_scope/pkg/tarballs/pkg-2.0.0.tgz",
+        ];
+
+        let storage = object_store_with(&keys).await;
+
+        assert_eq!(archived(&storage).await, keys);
+    }
+
+    #[tokio::test]
+    async fn a_backup_has_one_entry_for_two_objects_that_read_as_one_key() {
+        let object = crate::storage::ObjectStorage::in_memory();
+
+        let foreign = object_store::path::Path::parse("raw/a~b").unwrap();
+
+        object
+            .store()
+            .put_opts(&foreign, "foreign".into(), Default::default())
+            .await
+            .unwrap();
+
+        let storage = Storage::from_backend(std::sync::Arc::new(object));
+
+        storage.put("raw/a~b", b"written").await.unwrap();
+
+        assert_eq!(archived(&storage).await, ["raw/a~b"]);
+    }
+
+    #[tokio::test]
+    async fn a_restore_writes_an_encoded_name_under_the_key_it_had() {
+        let source = object_store_with(&ENCODED_KEYS).await;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let output = dir.path().join("backup.tar.gz");
+
+        create_backup(&source, &output).await.unwrap();
+
+        let restored = object_store_with(&[]).await;
+
+        restore_backup(&restored, &output).await.unwrap();
+
+        let mut read = Vec::new();
+
+        for key in ENCODED_KEYS {
+            read.push(restored.get(key).await.ok());
+        }
+
+        assert_eq!(read, ENCODED_KEYS.map(|key| Some(key.into())));
+    }
 }
