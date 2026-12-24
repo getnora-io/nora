@@ -327,6 +327,12 @@ fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
     line
 }
 
+fn print_empty_repositories(result: &retention::RetentionResult) {
+    for repository in &result.empty_repositories {
+        println!("  {repository} — empty repository");
+    }
+}
+
 /// What a retention pass left alone because its age was unknown: the count, even when it is
 /// nothing, and per rule a few of the versions by name.
 fn print_retention_skipped(result: &retention::RetentionResult) {
@@ -340,8 +346,11 @@ fn print_retention_skipped(result: &retention::RetentionResult) {
 /// its age was unknown, or when a step failed, all named.
 fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
     let totals = format!(
-        "{:.1}s — {} versions, {} keys, {} bytes freed",
-        result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
+        "{:.1}s — {}, {} keys, {} bytes freed",
+        result.duration_secs,
+        result.summary(),
+        result.deleted_keys,
+        result.bytes_freed
     );
     if result.is_complete() {
         return (true, format!("Retention scheduler: complete in {totals}"));
@@ -430,7 +439,7 @@ async fn retention_pass(
     if !dry_run && result.deleted_keys > 0 {
         repo_index.invalidate_all();
     }
-    if result.planned > 0 || !result.failures.is_empty() {
+    if !result.is_empty() || !result.failures.is_empty() {
         audit.log(audit::AuditEntry::new(
             if dry_run {
                 "retention-dry-run"
@@ -438,7 +447,7 @@ async fn retention_pass(
                 "retention-apply"
             },
             "scheduler",
-            &format!("{} versions", result.planned),
+            &result.summary(),
             "*",
             &if dry_run {
                 // Nothing was deleted: the bytes are what an applied pass would free.
@@ -2544,6 +2553,8 @@ async fn run(
                     rules: &config.retention.rules,
                     dry_run: true,
                     raw_proxies: &config.raw.proxies,
+                    rpm_proxies: &config.rpm.proxies,
+                    deb_proxies: &config.deb.proxies,
                 },
             )
             .await;
@@ -2558,7 +2569,8 @@ async fn run(
                     );
                 }
             }
-            if result.planned == 0 {
+            print_empty_repositories(&result);
+            if result.is_empty() {
                 println!("\nNothing to delete.");
             } else {
                 println!("\nRun `nora retention-apply` to execute.");
@@ -2583,6 +2595,8 @@ async fn run(
                         rules: &config.retention.rules,
                         dry_run: true,
                         raw_proxies: &config.raw.proxies,
+                        rpm_proxies: &config.rpm.proxies,
+                        deb_proxies: &config.deb.proxies,
                     },
                 )
                 .await;
@@ -2597,10 +2611,11 @@ async fn run(
                         );
                     }
                 }
-                if result.planned > 0 {
+                print_empty_repositories(&result);
+                if !result.is_empty() {
                     println!(
-                        "\nThis will delete {} versions. Run with --yes to confirm.",
-                        result.planned
+                        "\nThis will delete {}. Run with --yes to confirm.",
+                        result.summary()
                     );
                 } else {
                     println!("\nNothing to delete.");
@@ -2631,6 +2646,8 @@ async fn run(
                         rules: &config.retention.rules,
                         dry_run: false,
                         raw_proxies: &config.raw.proxies,
+                        rpm_proxies: &config.rpm.proxies,
+                        deb_proxies: &config.deb.proxies,
                     },
                 )
                 .await;
@@ -2638,13 +2655,14 @@ async fn run(
                 println!("  Versions deleted:   {}", result.planned);
                 println!("  Keys deleted:       {}", result.deleted_keys);
                 println!("  Bytes freed:        {}", result.bytes_freed);
-                if result.planned > 0 || !result.failures.is_empty() {
+                print_empty_repositories(&result);
+                if !result.is_empty() || !result.failures.is_empty() {
                     let audit =
                         AuditLog::new(&config.storage.path, config.audit.mode.clone(), exit_hook);
                     audit.log(audit::AuditEntry::new(
                         "retention-apply",
                         "cli",
-                        &format!("{} versions", result.planned),
+                        &result.summary(),
                         "*",
                         &retention_applied_detail(&result),
                     ));
@@ -3993,6 +4011,8 @@ async fn run_server(
         let signer = state.signer.clone();
         let rules = state.config.retention.rules.clone();
         let raw_proxies = state.config.raw.proxies.clone();
+        let rpm_proxies = state.config.rpm.proxies.clone();
+        let deb_proxies = state.config.deb.proxies.clone();
         let dry_run = state.config.retention.dry_run;
         let audit = state.audit.clone();
         let repo_index = state.repo_index.clone();
@@ -4005,6 +4025,8 @@ async fn run_server(
                 let signer = signer.clone();
                 let rules = rules.clone();
                 let raw_proxies = raw_proxies.clone();
+                let rpm_proxies = rpm_proxies.clone();
+                let deb_proxies = deb_proxies.clone();
                 let audit = audit.clone();
                 let repo_index = repo_index.clone();
                 async move {
@@ -4021,6 +4043,8 @@ async fn run_server(
                             rules: &rules,
                             dry_run,
                             raw_proxies: &raw_proxies,
+                            rpm_proxies: &rpm_proxies,
+                            deb_proxies: &deb_proxies,
                         },
                         &audit,
                     )
@@ -6496,11 +6520,7 @@ mod cleanup_pass_tests {
             &locks(),
             &index,
             None,
-            retention::RetentionRun {
-                rules: &rules,
-                dry_run: false,
-                raw_proxies: &std::collections::BTreeMap::new(),
-            },
+            retention::hosted(&rules, false),
             &audit,
         )
         .await;
@@ -6551,11 +6571,7 @@ mod cleanup_pass_tests {
             &locks(),
             &RepoIndex::new(),
             None,
-            retention::RetentionRun {
-                rules,
-                dry_run,
-                raw_proxies: &std::collections::BTreeMap::new(),
-            },
+            retention::hosted(rules, dry_run),
             &audit,
         )
         .await;
@@ -6615,6 +6631,51 @@ mod cleanup_pass_tests {
             .get("go/github.com/user/repo/@v/v1.0.0.zip")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_only_removes_an_empty_repository_is_audited() {
+        let data = tempfile::tempdir().unwrap();
+        let audit_dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(data.path().to_str().unwrap());
+        storage
+            .put("rpm/myrepo/repodata/repomd.xml", b"x")
+            .await
+            .unwrap();
+        let rules = [config::RetentionRule {
+            registry: "rpm".to_string(),
+            name_glob: None,
+            keep_last: None,
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            remove_empty: true,
+        }];
+        let audit = AuditLog::new(
+            audit_dir.path().to_str().unwrap(),
+            audit::AuditMode::File,
+            supervise::recorded_exit(),
+        );
+        let result = retention_pass(
+            &storage,
+            &locks(),
+            &RepoIndex::new(),
+            None,
+            retention::hosted(&rules, false),
+            &audit,
+        )
+        .await;
+        let (_, line) = retention_done_line(&result);
+        assert!(
+            line.contains("0 versions, 1 empty repositories, 1 keys"),
+            "{line}"
+        );
+        let path = audit.path().clone();
+        audit.shutdown().await;
+        let entry: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        assert_eq!(entry["action"], "retention-apply");
+        assert_eq!(entry["artifact"], "0 versions, 1 empty repositories");
     }
 
     #[test]
@@ -6727,6 +6788,7 @@ mod cleanup_pass_tests {
             bytes_freed: 10,
             duration_secs: 0.1,
             plans: Vec::new(),
+            empty_repositories: Vec::new(),
             skipped: vec![retention::Skipped::Registry(
                 registry_type::RegistryType::Maven,
                 retention::ListingFailed {
@@ -6752,6 +6814,7 @@ mod cleanup_pass_tests {
             bytes_freed: 40,
             duration_secs: 0.5,
             plans: Vec::new(),
+            empty_repositories: Vec::new(),
             skipped: Vec::new(),
             failures: Vec::new(),
         };
@@ -6815,6 +6878,7 @@ mod cleanup_pass_tests {
             bytes_freed: 10,
             duration_secs: 0.1,
             plans: Vec::new(),
+            empty_repositories: Vec::new(),
             skipped: Vec::new(),
             failures: vec![
                 retention::Failure {

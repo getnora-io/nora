@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod empty_repository;
+
 use prometheus::{
     register_histogram, register_int_counter, register_int_gauge, Histogram, IntCounter, IntGauge,
 };
@@ -1037,6 +1039,7 @@ pub struct RetentionResult {
     pub bytes_freed: u64,
     pub duration_secs: f64,
     pub plans: Vec<(String, Vec<DeletionPlan>)>,
+    pub empty_repositories: Vec<String>,
     /// What the run left alone, and why: a registry a listing of which failed, or a version
     /// a rule covers whose age could not be read.
     pub skipped: Vec<Skipped>,
@@ -1103,6 +1106,17 @@ pub struct SkippedVersion {
 }
 
 impl RetentionResult {
+    pub fn is_empty(&self) -> bool {
+        self.planned == 0 && self.empty_repositories.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        match self.empty_repositories.len() {
+            0 => format!("{} versions", self.planned),
+            n => format!("{} versions, {n} empty repositories", self.planned),
+        }
+    }
+
     pub fn is_complete(&self) -> bool {
         self.skipped.is_empty() && self.failures.is_empty()
     }
@@ -1210,6 +1224,8 @@ pub struct RetentionRun<'a> {
     pub rules: &'a [RetentionRule],
     pub dry_run: bool,
     pub raw_proxies: &'a BTreeMap<String, RepoProxyEntry>,
+    pub rpm_proxies: &'a BTreeMap<String, RepoProxyEntry>,
+    pub deb_proxies: &'a BTreeMap<String, RepoProxyEntry>,
 }
 
 #[cfg(test)]
@@ -1219,6 +1235,8 @@ pub(crate) fn hosted(rules: &[RetentionRule], dry_run: bool) -> RetentionRun<'_>
         rules,
         dry_run,
         raw_proxies: NO_PROXIES,
+        rpm_proxies: NO_PROXIES,
+        deb_proxies: NO_PROXIES,
     }
 }
 
@@ -1231,13 +1249,15 @@ pub async fn run_retention(
     storage: &Storage,
     publish_locks: &PublishLocks,
     signer: Option<&crate::signing::RepoSigner>,
-    RetentionRun {
+    run: RetentionRun<'_>,
+) -> RetentionResult {
+    use crate::registry_type::RegistryType;
+    let RetentionRun {
         rules,
         dry_run,
         raw_proxies,
-    }: RetentionRun<'_>,
-) -> RetentionResult {
-    use crate::registry_type::RegistryType;
+        ..
+    } = run;
     let start = Instant::now();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1488,6 +1508,11 @@ pub async fn run_retention(
 
     reconcile_maven_metadata(storage, publish_locks, &maven_regen).await;
 
+    let empty =
+        empty_repository::remove_empty(storage, publish_locks, run, &all_plans, &mut skipped).await;
+    total_deleted_keys += empty.deleted_keys;
+    regen.retain(|(fmt, repo)| !empty.names.contains(&format!("{fmt}:{repo}")));
+
     // Rebuild + re-sign the indexes of every rpm/deb repo retention touched,
     // under the same per-repo publish lock the handlers use. Fail-open per
     // repo: a failed rebuild logs loudly and the next publish/reindex heals
@@ -1561,6 +1586,7 @@ pub async fn run_retention(
         bytes_freed: total_bytes,
         duration_secs: duration,
         plans: all_plans,
+        empty_repositories: empty.names,
         skipped,
         failures,
     }
@@ -3058,7 +3084,7 @@ mod format_retention_tests {
         );
     }
 
-    fn build_rpm(name: &str, version: &str) -> Vec<u8> {
+    pub(super) fn build_rpm(name: &str, version: &str) -> Vec<u8> {
         build_rpm_arch(name, version, "x86_64")
     }
 
@@ -4522,9 +4548,8 @@ mod format_retention_tests {
             &ctx.state.publish_locks,
             None,
             RetentionRun {
-                rules: &rules,
-                dry_run: false,
                 raw_proxies: &raw_proxies,
+                ..hosted(&rules, false)
             },
         )
         .await;
@@ -8092,6 +8117,7 @@ mod stat_error_is_not_age_zero {
             bytes_freed: 0,
             duration_secs: 0.0,
             plans: Vec::new(),
+            empty_repositories: Vec::new(),
             skipped: Vec::new(),
             failures: Vec::new(),
         };
