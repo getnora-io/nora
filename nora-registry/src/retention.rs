@@ -480,10 +480,7 @@ async fn collect_sidecar_versions(
     parse: fn(&serde_json::Value) -> SidecarVersion,
 ) -> std::result::Result<Vec<(String, Vec<VersionEntry>)>, ListingFailed> {
     let prefix = format!("{registry}/");
-    let all_keys = storage
-        .list(&prefix)
-        .await
-        .map_err(|e| listing_failed(&prefix, &e))?;
+    let all_keys = listed_as_read(storage, &prefix).await?;
 
     let mut groups: std::collections::HashMap<String, Vec<VersionEntry>> =
         std::collections::HashMap::new();
