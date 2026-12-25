@@ -152,20 +152,20 @@ fn a_failed_index_rebuild_is_named_and_fails_the_run() {
     let (code, stdout) = apply(dir.path(), &data);
     for says in [
         "Versions deleted:   3",
-        "Rebuilds failed:    2",
-        "rpm/broken: write repomd.xml",
-        "deb/broken: write Release",
+        "Failed steps:       2",
+        "index rebuild of rpm/broken (run -/reindex): write repomd.xml",
+        "index rebuild of deb/broken (run -/reindex): write Release",
     ] {
         assert!(stdout.contains(says), "stdout lacks {says:?}:\n{stdout}");
     }
-    assert!(!stdout.contains("rpm/sound:"), "{stdout}");
+    assert!(!stdout.contains("rpm/sound"), "{stdout}");
     assert!(
         data.join("rpm/sound/repodata/repomd.xml").is_file(),
         "the other repository was not rebuilt; stdout:\n{stdout}"
     );
     let audit = std::fs::read_to_string(data.join("audit.jsonl")).unwrap();
     assert!(
-        audit.contains("rebuild_failed=deb/broken,rpm/broken"),
+        audit.contains("rebuild_failed=deb/broken rebuild_failed=rpm/broken"),
         "{audit}"
     );
     assert_eq!(code, Some(1), "stdout:\n{stdout}");
@@ -177,8 +177,38 @@ fn the_same_packages_with_writable_indexes_are_a_clean_run() {
     let data = package_store(dir.path(), &[]);
     let (code, stdout) = apply(dir.path(), &data);
     assert!(stdout.contains("Versions deleted:   3"), "{stdout}");
-    assert!(stdout.contains("Rebuilds failed:    0"), "{stdout}");
+    assert!(stdout.contains("Failed steps:       0"), "{stdout}");
     assert_eq!(code, Some(0), "stdout:\n{stdout}");
+}
+
+#[test]
+fn a_failed_delete_is_named_and_fails_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let old = put(&data, "raw/tree/v1/a.txt", Some(10 * DAY));
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[retention]\nenabled = true\n\n\
+         [[retention.rules]]\nregistry = \"raw\"\nolder_than_days = 1\n",
+    )
+    .unwrap();
+    let closed = old.parent().unwrap();
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (code, stdout) = apply(dir.path(), &data);
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(old.exists(), "stdout:\n{stdout}");
+    for says in [
+        "Versions deleted:   0",
+        "Bytes freed:        0",
+        "Failed steps:       1",
+        "delete of raw:tree v1 at raw/tree/v1/a.txt: IO error",
+    ] {
+        assert!(stdout.contains(says), "stdout lacks {says:?}:\n{stdout}");
+    }
+    let audit = std::fs::read_to_string(data.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("delete_failed=raw:tree@v1"), "{audit}");
+    assert_eq!(code, Some(1), "stdout:\n{stdout}");
 }
 
 /// Every key the store started with is still there.
