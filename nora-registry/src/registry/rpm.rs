@@ -19,7 +19,7 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
-use crate::config::registry::RepoProxyEntry;
+use crate::config::registry::{repo_upstream, RepoUpstream};
 use crate::config::UpstreamAuth;
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
@@ -764,7 +764,7 @@ async fn upload(
     if !state.config.rpm.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if state.config.rpm.proxies.contains_key(&repo) {
+    if repo_upstream(&state.config.rpm.proxies, &repo).is_some() {
         return proxied_repo_conflict();
     }
     if let Err(msg) = validate_package_path(&repo, &path) {
@@ -874,7 +874,12 @@ async fn upload(
     StatusCode::CREATED.into_response()
 }
 
-async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path: &str) -> Response {
+async fn proxied_get(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoUpstream<'_>,
+    path: &str,
+) -> Response {
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -901,7 +906,7 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
 fn proxy_file<'a>(
     state: &'a AppState,
     repo: &str,
-    entry: &'a RepoProxyEntry,
+    entry: &'a RepoUpstream<'a>,
     path: &str,
 ) -> Option<crate::registry::RepoProxyFile<'a>> {
     let key = package_key(repo, path);
@@ -921,7 +926,11 @@ fn proxy_file<'a>(
         auth: entry.auth().map(UpstreamAuth::Basic),
         timeout_secs: state.config.rpm.proxy_timeout,
         content_type: content_type(path),
-        rate_limited_upstream: state.config.rpm.upstream_429_retryable.then(|| entry.url()),
+        rate_limited_upstream: state
+            .config
+            .rpm
+            .upstream_429_retryable
+            .then(|| entry.configured_url()),
     })
 }
 
@@ -1023,7 +1032,7 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
 async fn pinned_index(
     state: &AppState,
     repo: &str,
-    entry: &RepoProxyEntry,
+    entry: &RepoUpstream<'_>,
     digest: &Sha256Hex,
 ) -> Response {
     let body = match repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await {
@@ -1064,7 +1073,7 @@ async fn download(
     if !state.config.rpm.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(entry) = state.config.rpm.proxies.get(&repo) {
+    if let Some(entry) = &repo_upstream(&state.config.rpm.proxies, &repo) {
         return match ProxiedRequest::parse(&path) {
             Some(ProxiedRequest::Live(path)) => proxied_get(&state, &repo, entry, path).await,
             Some(ProxiedRequest::PinnedIndex(digest)) => {
@@ -1167,7 +1176,7 @@ async fn check_exists(
     if !state.config.rpm.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let path = if state.config.rpm.proxies.contains_key(&repo) {
+    let path = if repo_upstream(&state.config.rpm.proxies, &repo).is_some() {
         match ProxiedRequest::parse(&path) {
             Some(ProxiedRequest::Live(path)) => path,
             Some(ProxiedRequest::PinnedIndex(digest)) => {
@@ -1189,7 +1198,7 @@ async fn check_exists(
     // A package of a proxied repo under an active quarantine: the decision GET takes on a cache
     // hit, on the same checked path and verified bytes (#1368). Otherwise — quarantine off,
     // mutable path, hosted repo — HEAD answers from `stat` as it always did.
-    if state.config.rpm.proxies.contains_key(&repo) {
+    if repo_upstream(&state.config.rpm.proxies, &repo).is_some() {
         let policy = crate::registry::repo_quarantine_policy(&state, "rpm");
         if matches!(ProxiedFile::of(path), ProxiedFile::Package)
             && policy.0 != crate::digest_quarantine::QuarantineMode::Off
@@ -1228,7 +1237,7 @@ async fn delete_package(
     if !state.config.rpm.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if state.config.rpm.proxies.contains_key(&repo) {
+    if repo_upstream(&state.config.rpm.proxies, &repo).is_some() {
         return proxied_repo_conflict();
     }
     if let Err(msg) = validate_package_path(&repo, &path) {
@@ -1296,7 +1305,7 @@ async fn reindex(
     if repo.is_empty() || !repo.is_ascii() || repo.contains('/') || repo.starts_with('.') {
         return (StatusCode::BAD_REQUEST, "Invalid repository name").into_response();
     }
-    if state.config.rpm.proxies.contains_key(&repo) {
+    if repo_upstream(&state.config.rpm.proxies, &repo).is_some() {
         return proxied_repo_conflict();
     }
     if enforce_namespace_scope(&authority, &repo).is_err() {

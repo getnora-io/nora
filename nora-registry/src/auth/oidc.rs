@@ -571,7 +571,7 @@ impl OidcValidator {
 /// Simple glob matching: supports `*` (any chars within segment) and `**` is not needed
 /// since sub claims use `:` as separator, not `/`.
 /// Patterns: "repo:org/*" matches "repo:org/myrepo:ref:refs/heads/main"
-fn glob_match(pattern: &str, value: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, value: &str) -> bool {
     if pattern == "*" {
         return true;
     }

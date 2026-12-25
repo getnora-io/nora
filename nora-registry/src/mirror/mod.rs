@@ -57,7 +57,7 @@ pub enum MirrorFormat {
     },
     /// Warm a pull-through RPM repo for offline use (fetch every package through NORA)
     Rpm {
-        /// Proxied repo name (an entry in `[rpm.proxies]`)
+        /// Proxied repo name (an entry in `[rpm.proxies]`, or a name one of its patterns matches)
         #[arg(long)]
         repo: String,
         /// Only these arches (e.g. x86_64,noarch); default: all
@@ -66,7 +66,7 @@ pub enum MirrorFormat {
     },
     /// Warm a pull-through DEB repo for offline use (fetch every package through NORA)
     Deb {
-        /// Proxied repo name (an entry in `[deb.proxies]`)
+        /// Proxied repo name (an entry in `[deb.proxies]`, or a name one of its patterns matches)
         #[arg(long)]
         repo: String,
         /// Distribution under dists/ (omit for a flat repo)
