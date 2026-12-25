@@ -469,18 +469,18 @@ When NORA kept no copy, it asks the upstream at the same pinned path
 
 An index file that the kept `InRelease` lists in its `SHA256` section is served with the
 listed sha256, never other bytes: from the stored `by-hash/SHA256/{sha256}` copy, else from the
-stored current copy when it still matches, else from the upstream (at `by-hash/SHA256/{sha256}`
-when the `InRelease` says `Acquire-By-Hash: yes`, else at its fixed name). Bytes that do not
-match are `502` and not stored. Every other path under the pin is the answer of the same path
+stored current copy when it still matches, else from the upstream. When the `InRelease` says
+`Acquire-By-Hash: yes`, NORA asks for `by-hash/SHA256/{sha256}`, then for the same pinned path
+(`{upstream}/@sha256:{digest}/…`); else for the pinned path, then for the fixed name. The second
+is asked only when the first gives no matching bytes. So an upstream NORA that holds the pinned
+state serves the file after it moved on, and an upstream that is not a NORA still serves it from
+the path it has. When neither gives bytes that match, the answer is `502` and nothing is stored. Every other path under the pin is the answer of the same path
 without it. `HEAD` of the pinned `InRelease` answers as `GET` does; `HEAD` of a listed file
 answers from the store and fetches nothing. Limits:
 
 - Only a read of the pinned `InRelease` itself asks the upstream for it. Until NORA holds that
   copy, an index file under the pin is the answer of the same path without it; apt reads the
   `InRelease` first.
-- An index file NORA has not stored is fetched from the upstream's current path when the
-  `InRelease` does not say `Acquire-By-Hash: yes`: once the upstream has moved on, that is `502`,
-  also when the upstream is a NORA that holds the pinned state.
 - No detached signature is kept by digest: `Release` and `Release.gpg` beside the `InRelease`
   are `404` under a pin;
   apt uses `InRelease`.

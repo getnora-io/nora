@@ -989,7 +989,7 @@ async fn pinned_get(
             Err(response) => response,
         },
         Ok(Pinned::Detached) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Pinned::Listed(listed)) => listed_get(state, repo, entry, path, listed).await,
+        Ok(Pinned::Listed(listed)) => listed_get(state, repo, entry, digest, path, listed).await,
         Ok(Pinned::Live) => proxied_get(state, repo, entry, path).await,
         Err(response) => response,
     }
@@ -999,6 +999,7 @@ async fn listed_get(
     state: &AppState,
     repo: &str,
     entry: &RepoProxyEntry,
+    digest: &Sha256Hex,
     path: &str,
     listed: Listed,
 ) -> Response {
@@ -1017,10 +1018,19 @@ async fn listed_get(
             return repo_pin::immutable_response(content_type(path), body);
         }
     }
-    if !listed.acquire_by_hash {
-        file.url = upstream_url(entry, path);
+    let pinned = format!("@sha256:{digest}/{path}");
+    let [first, second] = if listed.acquire_by_hash {
+        [&listed.by_hash, pinned.as_str()]
+    } else {
+        [pinned.as_str(), path]
+    };
+    file.url = upstream_url(entry, first);
+    let mut fetched = file.store(Some(&listed.sha256)).await;
+    if fetched.is_err() {
+        file.url = upstream_url(entry, second);
+        fetched = file.store(Some(&listed.sha256)).await;
     }
-    match file.store(Some(&listed.sha256)).await {
+    match fetched {
         Ok(body) => repo_pin::immutable_response(content_type(path), body),
         Err(response) => response,
     }
@@ -3635,6 +3645,7 @@ mod inrelease_proxy_tests {
         serving(&up, PACKAGES, b"packages", 0).await;
         let (ctx, _) = context(&up, |_| {});
         let body = in_release(true, &[(LISTED, b"packages")]);
+        serving(&up, &pinned(&body, PACKAGES), b"packages", 0).await;
         keep(&ctx, &body, IN_RELEASE).await;
         store(&ctx, PACKAGES, b"newer packages").await;
 
@@ -3648,11 +3659,42 @@ mod inrelease_proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_listed_file_is_fetched_at_its_fixed_name_without_acquire_by_hash() {
+    async fn a_listed_file_comes_from_the_pinned_path_of_an_upstream_that_moved_on() {
+        for (acquire_by_hash, by_hash_asked) in [(true, 1), (false, 0)] {
+            let up = MockServer::start().await;
+            let body = in_release(acquire_by_hash, &[(LISTED, b"packages")]);
+            let file = by_hash(INDEX_DIR, b"packages");
+            serving(&up, &pinned(&body, PACKAGES), b"packages", 1).await;
+            serving(&up, PACKAGES, b"newer packages", 0).await;
+            Mock::given(path(format!("/{file}")))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(by_hash_asked)
+                .mount(&up)
+                .await;
+            let (ctx, _) = context(&up, |_| {});
+            keep(&ctx, &body, IN_RELEASE).await;
+
+            for _ in 0..2 {
+                assert_eq!(
+                    get(&ctx, &pinned(&body, PACKAGES)).await,
+                    (StatusCode::OK, b"packages".to_vec())
+                );
+            }
+            assert_eq!(stored(&ctx, &file).await.as_deref(), Some(&b"packages"[..]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_is_fetched_at_its_fixed_name_when_the_upstream_has_no_pinned_path() {
         let up = MockServer::start().await;
         serving(&up, PACKAGES, b"packages", 1).await;
         let (ctx, _) = context(&up, |_| {});
         let body = in_release(false, &[(LISTED, b"packages")]);
+        Mock::given(path(format!("/{}", pinned(&body, PACKAGES))))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&up)
+            .await;
         keep(&ctx, &body, IN_RELEASE).await;
 
         for _ in 0..2 {
@@ -3677,6 +3719,7 @@ mod inrelease_proxy_tests {
             serving(&up, &asked, b"changed", 1).await;
             let (ctx, _) = context(&up, |_| {});
             let body = in_release(acquire_by_hash, &[(LISTED, b"packages")]);
+            serving(&up, &pinned(&body, PACKAGES), b"changed", 1).await;
             keep(&ctx, &body, IN_RELEASE).await;
 
             assert_eq!(
