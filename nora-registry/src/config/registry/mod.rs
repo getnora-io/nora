@@ -115,13 +115,21 @@ fn is_pattern(name: &str) -> bool {
     name.contains('*')
 }
 
-pub fn repo_upstream<'a>(
+pub fn has_pattern(proxies: &BTreeMap<String, RepoProxyEntry>) -> bool {
+    proxies.keys().any(|name| is_pattern(name))
+}
+
+pub enum RepoMatch<'a> {
+    Exact(&'a RepoProxyEntry),
+    Pattern(&'a str, &'a RepoProxyEntry),
+}
+
+pub fn match_repo<'a>(
     proxies: &'a BTreeMap<String, RepoProxyEntry>,
     repo: &str,
-) -> Option<RepoUpstream<'a>> {
+) -> Option<RepoMatch<'a>> {
     if let Some(entry) = proxies.get(repo).filter(|_| !is_pattern(repo)) {
-        let url = Cow::Borrowed(entry.url());
-        return Some(RepoUpstream { entry, url });
+        return Some(RepoMatch::Exact(entry));
     }
     if !crate::registry::is_upstream_segment(repo) {
         return None;
@@ -129,10 +137,18 @@ pub fn repo_upstream<'a>(
     proxies
         .iter()
         .find(|(name, _)| is_pattern(name) && crate::auth::oidc::glob_match(name, repo))
-        .map(|(_, entry)| RepoUpstream {
-            entry,
-            url: Cow::Owned(entry.url().replace(REPO, repo)),
-        })
+        .map(|(name, entry)| RepoMatch::Pattern(name, entry))
+}
+
+pub fn repo_upstream<'a>(
+    proxies: &'a BTreeMap<String, RepoProxyEntry>,
+    repo: &str,
+) -> Option<RepoUpstream<'a>> {
+    let (entry, url) = match match_repo(proxies, repo)? {
+        RepoMatch::Exact(entry) => (entry, Cow::Borrowed(entry.url())),
+        RepoMatch::Pattern(_, entry) => (entry, Cow::Owned(entry.url().replace(REPO, repo))),
+    };
+    Some(RepoUpstream { entry, url })
 }
 
 pub(in crate::config) fn repo_pattern_problems(

@@ -17,6 +17,7 @@ pub(crate) mod hf;
 mod maven;
 pub(crate) mod npm;
 pub(crate) mod nuget;
+pub(crate) mod pattern_takeover;
 pub(crate) mod pub_dart;
 mod pypi;
 pub(crate) mod range;
