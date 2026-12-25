@@ -341,8 +341,13 @@ A name in `[rpm.proxies]` can be a pattern, for upstream repos whose names are n
 - An exact name wins. Else the first pattern that matches wins, in the sorted order of the
   patterns.
 - A pattern matches only a name of letters, digits and `- _ . + ~ :` with no `..`.
-- Each name a pattern matches is a proxied repo, so it is read-only: a hosted repo with such a
-  name can no longer be published to, and its stored files are served as the cache of the proxy.
+- Each name a pattern matches is a proxied repo, so it is read-only. NORA does not start (exit code
+  78) when a pattern matches a stored repo that holds uploaded packages, and names the table, the
+  pattern and the repos. Rename the pattern, or add an exact entry for each name that the proxy is
+  to take over: an exact entry is not checked, the repo becomes read-only, and its stored files are
+  served as the cache of the proxy.
+- For that check NORA lists the stored rpm or deb files once at start, only when the table has a
+  pattern. When the listing fails, NORA does not start (exit code 1).
 - All names of one pattern share one rate-limit window (an upstream `429`), and
   `nora mirror rpm --repo` takes a name that the pattern matches, not the pattern.
 
