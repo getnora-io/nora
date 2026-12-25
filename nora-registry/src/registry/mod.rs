@@ -1316,6 +1316,22 @@ impl RepoProxyFile<'_> {
                 StatusCode::BAD_GATEWAY.into_response()
             }
         })?;
+        self.store_fetched(data, sha256).await
+    }
+
+    pub(crate) async fn store_index(
+        &self,
+        sha256: &repo_pin::Sha256Hex,
+    ) -> Result<Bytes, Response> {
+        let data = self.fetch().await.map_err(|e| self.unfetched(e))?;
+        self.store_fetched(data, Some(sha256)).await
+    }
+
+    async fn store_fetched(
+        &self,
+        data: Bytes,
+        sha256: Option<&repo_pin::Sha256Hex>,
+    ) -> Result<Bytes, Response> {
         if sha256.is_some_and(|sha256| repo_pin::Sha256Hex::of(&data) != *sha256) {
             tracing::debug!(registry = self.registry, url = %self.url, "upstream bytes do not match the expected sha256");
             return Err(StatusCode::BAD_GATEWAY.into_response());
