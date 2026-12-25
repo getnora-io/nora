@@ -85,6 +85,16 @@ pub struct DeletionPlan {
     pub modified: u64,
 }
 
+impl DeletionPlan {
+    fn finding_key(&self) -> Option<&String> {
+        self.keys.first()
+    }
+
+    fn finding_key_last(&self) -> impl Iterator<Item = &String> {
+        self.keys.iter().rev()
+    }
+}
+
 /// Plan which versions to delete based on retention rules.
 ///
 /// This is a **pure function** — no I/O, no side effects. Easy to test.
@@ -534,7 +544,7 @@ async fn sidecar_version(
         group,
         VersionEntry {
             name: sv.version,
-            keys: vec![package_key, key.to_string()],
+            keys: vec![key.to_string(), package_key],
             modified,
             size: sv.size,
         },
@@ -1583,7 +1593,7 @@ impl Writers {
                 })
             }
             RegistryType::PyPI => Some(Self::PypiFile {
-                lock: plan.keys.first()?.clone(),
+                lock: plan.finding_key()?.clone(),
                 project: name.to_string(),
             }),
             RegistryType::Docker
@@ -1622,7 +1632,7 @@ async fn maven_version_unchanged(
     storage: &Storage,
     plan: &DeletionPlan,
 ) -> std::result::Result<bool, ListingFailed> {
-    let Some((dir, _)) = plan.keys.first().and_then(|key| key.rsplit_once('/')) else {
+    let Some((dir, _)) = plan.finding_key().and_then(|key| key.rsplit_once('/')) else {
         return Ok(false);
     };
     let version_dir = format!("{dir}/");
@@ -1656,7 +1666,7 @@ async fn pypi_file_unchanged(
     project: &str,
     plan: &DeletionPlan,
 ) -> std::result::Result<bool, ListingFailed> {
-    let Some(file_key) = plan.keys.first() else {
+    let Some(file_key) = plan.finding_key() else {
         return Ok(false);
     };
     let filename = file_key.rsplit('/').next().unwrap_or("");
@@ -1703,7 +1713,7 @@ async fn plan_still_current(
         Writers::Repository {
             registry, parse, ..
         } => {
-            let Some(sidecar) = plan.keys.iter().find(|key| key.contains("/.nora-meta/")) else {
+            let Some(sidecar) = plan.finding_key() else {
                 return Ok(false);
             };
             sidecar_version(storage, registry.as_str(), sidecar, *parse)
@@ -1753,7 +1763,7 @@ async fn delete_plan_keys(
     }
     let writer_lock_key = writers.as_ref().map(Writers::lock_key);
     let mut keys = 0;
-    for key in &plan.keys {
+    for key in plan.finding_key_last() {
         // Serialize with concurrent publish to prevent deleting
         // an artifact that is being referenced by a new publish. The writers' lock, when it is
         // a key's own (a PyPI file's), is held already.
@@ -1766,7 +1776,6 @@ async fn delete_plan_keys(
         match storage.delete(key).await {
             Ok(()) => keys += 1,
             Err(crate::storage::StorageError::NotFound) => {}
-            // The rest stays: a package whose sidecar went alone is planned by no later run.
             Err(e) => {
                 return Ok(Some(Deletion {
                     keys,
@@ -3268,8 +3277,8 @@ mod format_retention_tests {
                 storage.put(&key, b"x").await.unwrap();
             }
         }
-        outage.fail_deletes_of("rpm/prod/pkg-1.0.rpm");
-        outage.fail_deletes_of("raw/tree/1.0/b.txt");
+        outage.fail_delete_of("rpm/prod/pkg-1.0.rpm");
+        outage.fail_delete_of("raw/tree/1.0/a.txt");
         let rules = [
             rule("rpm", None, Some(1), None),
             rule("raw", None, Some(1), None),
@@ -3304,13 +3313,13 @@ mod format_retention_tests {
                 ),
                 (
                     RegistryType::Raw,
-                    delete("tree", "1.0", "raw/tree/1.0/b.txt")
+                    delete("tree", "1.0", "raw/tree/1.0/a.txt")
                 ),
             ]
         );
         assert!(!result.is_complete());
         assert_eq!(result.planned, 2, "version 2.0 of each");
-        assert_eq!(result.deleted_keys, 5, "two of each 2.0, and a.txt of 1.0");
+        assert_eq!(result.deleted_keys, 5, "two of each 2.0, and b.txt of 1.0");
         assert!(
             result
                 .plans
@@ -3333,6 +3342,111 @@ mod format_retention_tests {
         assert_eq!(again.planned, 2);
         assert_eq!(storage.list("raw/tree/1.0/").await.unwrap().len(), 0);
         assert!(storage.get("rpm/prod/pkg-1.0.rpm").await.is_err());
+    }
+
+    async fn two_versions_of(
+        registry: crate::registry_type::RegistryType,
+    ) -> (
+        crate::test_helpers::TestContext,
+        crate::test_helpers::StorageOutage,
+    ) {
+        use crate::registry_type::RegistryType;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ctx = crate::test_helpers::create_test_context_with_storage_and_config(storage, |_| {});
+        for v in ["1.0.0", "2.0.0"] {
+            let upload = match registry {
+                RegistryType::Rpm => Some((format!("/rpm/r/pkg-{v}.rpm"), build_rpm("pkg", v))),
+                RegistryType::Deb => Some((
+                    format!("/deb/r/pool/pkg_{v}.deb"),
+                    crate::registry::deb::test_fixtures::build_deb("pkg", v),
+                )),
+                _ => None,
+            };
+            if let Some((uri, body)) = upload {
+                let r = send(&ctx.app, Method::PUT, &uri, body).await;
+                assert_eq!(r.status(), StatusCode::CREATED, "{uri}");
+            }
+            let beside = match registry {
+                RegistryType::PyPI => {
+                    let file = format!("pkg-{v}.tar.gz");
+                    vec![
+                        format!("pypi/pkg/{file}"),
+                        format!("pypi/pkg/{file}.sha256"),
+                        format!("{}pkg/{file}/00", crate::registry::PYPI_HASH_MARKER_PREFIX),
+                        crate::registry::pypi_own_file_key("pkg", &file),
+                    ]
+                }
+                RegistryType::Npm => {
+                    publish_npm(&ctx, "pkg", v).await;
+                    let flat = format!("npm/pkg/tarballs/pkg-{v}.tgz");
+                    let nested = format!("npm/pkg/tarballs/{v}/pkg-{v}.tgz");
+                    vec![
+                        format!("{flat}.sha256"),
+                        crate::registry::npm::origin_key(&flat),
+                        format!("{nested}.sha256"),
+                        crate::registry::npm::origin_key(&nested),
+                        nested,
+                    ]
+                }
+                _ => Vec::new(),
+            };
+            for key in beside {
+                ctx.state.storage.put(&key, b"x").await.unwrap();
+            }
+        }
+        (ctx, outage)
+    }
+
+    #[tokio::test]
+    async fn whichever_delete_is_refused_the_next_run_leaves_no_key_behind() {
+        use crate::registry_type::RegistryType;
+        async fn run(
+            ctx: &crate::test_helpers::TestContext,
+            registry: RegistryType,
+            dry_run: bool,
+        ) -> RetentionResult {
+            run_retention(
+                &ctx.state.storage,
+                &ctx.state.publish_locks,
+                ctx.state.signer.as_deref(),
+                &[rule(registry.as_str(), None, Some(1), None)],
+                dry_run,
+            )
+            .await
+        }
+        for (registry, count) in [
+            (RegistryType::Rpm, 2),
+            (RegistryType::Deb, 2),
+            (RegistryType::PyPI, 4),
+            (RegistryType::Npm, 7),
+        ] {
+            let (ctx, _) = two_versions_of(registry).await;
+            let keys = run(&ctx, registry, true).await.plans[0].1[0].keys.clone();
+            assert_eq!(keys.len(), count, "{keys:?}");
+            for refused in &keys {
+                let (ctx, outage) = two_versions_of(registry).await;
+                outage.fail_delete_of(refused);
+                let first = run(&ctx, registry, false).await;
+                assert!(
+                    matches!(
+                        &first.failures[..],
+                        [Failure { step: FailedStep::Delete { key, .. }, .. }] if key == refused
+                    ),
+                    "{refused}: {:?}",
+                    first.failures
+                );
+                outage.end();
+                let next = run(&ctx, registry, false).await;
+                assert!(next.is_complete(), "{refused}: {:?}", next.failures);
+                assert_eq!(next.planned, 1, "{refused}: not planned again");
+                for key in &keys {
+                    assert!(
+                        ctx.state.storage.stat(key).await.is_none(),
+                        "{refused} was refused, and {key} was left behind"
+                    );
+                }
+            }
+        }
     }
 
     /// `keep_last` counts per architecture: each `binary-{arch}/Packages` is
@@ -5686,9 +5800,9 @@ mod upload_racing_retention {
 
     /// Maven: a deploy of a version's file holds its artifact's metadata lock while it stores the
     /// file, then the file's checksums. A SNAPSHOT deployed under its plain name rewrites the same
-    /// path. Retention deleting the old version is paused after the jar, before its checksums
-    /// (the test holds the lock of the `.md5` key, the one retention takes before deleting it),
-    /// while the redeploy runs: the redeploy must not end up as a jar without its checksums.
+    /// path. Retention deleting the old version is paused after the `.sha1`, before the `.md5`
+    /// and the jar (the test holds the lock of the `.md5` key, the one retention takes before
+    /// deleting it), while the redeploy runs: the redeploy must not lose its jar.
     async fn maven_redeploy_keeps_its_file(ctx: TestContext) {
         let base = "com/example/race";
         let jar = format!("{base}/1.0-SNAPSHOT/race-1.0-SNAPSHOT.jar");
@@ -5724,8 +5838,14 @@ mod upload_racing_retention {
             let retention = tokio::spawn(async move {
                 run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
             });
-            // Retention deletes the jar first, then waits for the `.md5` lock.
-            while ctx.state.storage.stat(&package).await.is_some() && !retention.is_finished() {
+            while ctx
+                .state
+                .storage
+                .stat(&format!("{package}.sha1"))
+                .await
+                .is_some()
+                && !retention.is_finished()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let app = ctx.app.clone();
@@ -5979,8 +6099,8 @@ mod upload_racing_retention {
     }
 
     /// Maven: a client uploads a file's checksum while retention deletes the file's version.
-    /// Retention is paused after the jar, before its checksums (the test holds the lock of the
-    /// `.md5` key, the one retention takes before deleting it), while the `.sha256` is uploaded:
+    /// Retention is paused after the `.sha256`, before the `.sha1` (the test holds the lock of the
+    /// `.sha1` key, the one retention takes before deleting it), while the `.md5` is uploaded:
     /// the upload must not answer 201 for a checksum the deletion then takes.
     async fn maven_checksum_upload_keeps_its_checksum(ctx: TestContext) {
         let base = "com/example/race";
@@ -5994,9 +6114,9 @@ mod upload_racing_retention {
         snapshots.include_tags = vec!["1.0-SNAPSHOT".to_string()];
         snapshots.keep_last = Some(0);
 
-        let md5_lock =
-            crate::acquire_publish_lock(&ctx.state.publish_locks, &format!("{package}.md5"));
-        let md5_guard = md5_lock.lock().await;
+        let sha1_lock =
+            crate::acquire_publish_lock(&ctx.state.publish_locks, &format!("{package}.sha1"));
+        let sha1_guard = sha1_lock.lock().await;
         // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
         // stalling the run; nothing is ordered by it.
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -6009,13 +6129,19 @@ mod upload_racing_retention {
             let retention = tokio::spawn(async move {
                 run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
             });
-            // Retention deletes the jar first, then waits for the `.md5` lock.
-            while ctx.state.storage.stat(&package).await.is_some() && !retention.is_finished() {
+            while ctx
+                .state
+                .storage
+                .stat(&format!("{package}.sha256"))
+                .await
+                .is_some()
+                && !retention.is_finished()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let app = ctx.app.clone();
-            let sum_uri = format!("{uri}.sha256");
-            let sum = hex::encode(sha2::Sha256::digest(&body));
+            let sum_uri = format!("{uri}.md5");
+            let sum = hex::encode(md5::Md5::digest(&body));
             let put = async move { send(&app, Method::PUT, &sum_uri, sum).await.status() };
             let upload = tokio::spawn(put);
             // Unserialized, the upload stores the checksum now; serialized with the deletion,
@@ -6024,7 +6150,7 @@ mod upload_racing_retention {
             while !upload.is_finished() && started.elapsed() < Duration::from_secs(2) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            drop(md5_guard);
+            drop(sha1_guard);
             assert_eq!(
                 upload.await.unwrap(),
                 StatusCode::CREATED,
@@ -6040,7 +6166,7 @@ mod upload_racing_retention {
         assert!(
             ctx.state
                 .storage
-                .stat(&format!("{package}.sha256"))
+                .stat(&format!("{package}.md5"))
                 .await
                 .is_some(),
             "the upload answered 201 and its checksum is gone"
@@ -6183,9 +6309,9 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
 
     /// PyPI: an upload stores the file, its `.sha256`, its hash marker and, last, the record that
     /// the file is the project's own, all under the lock of the file's key; a hosted project lists
-    /// a file only once it is recorded. Retention deleting the file is paused before the record
-    /// (the test holds the record key's lock, the one retention takes before deleting it) while an
-    /// upload of the same name runs: the upload must not end up unrecorded and unlisted.
+    /// a file only once it is recorded. Retention is paused after the record, before the `.sha256`
+    /// and the file (the test holds the `.sha256` key's lock, the one retention takes before
+    /// deleting it), while an upload of the same name runs: the upload must not lose its file.
     async fn pypi_reupload_keeps_its_record(ctx: TestContext) {
         let filename = "racepkg-1.0.0.tar.gz";
         let file_key = format!("pypi/racepkg/{filename}");
@@ -6193,8 +6319,9 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
         assert_eq!(pypi_upload(&ctx, filename, "first").await, StatusCode::OK);
         let rules = vec![rule("pypi", Some(0), None)];
 
-        let record_lock = crate::acquire_publish_lock(&ctx.state.publish_locks, &record_key);
-        let record_guard = record_lock.lock().await;
+        let hash_lock =
+            crate::acquire_publish_lock(&ctx.state.publish_locks, &format!("{file_key}.sha256"));
+        let hash_guard = hash_lock.lock().await;
         // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
         // stalling the run; nothing is ordered by it.
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -6206,8 +6333,7 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             let retention = tokio::spawn(async move {
                 run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
             });
-            // Retention deletes the file first, then waits for the record's lock.
-            while ctx.state.storage.stat(&file_key).await.is_some() && !retention.is_finished() {
+            while ctx.state.storage.stat(&record_key).await.is_some() && !retention.is_finished() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let upload = tokio::spawn({
@@ -6232,7 +6358,7 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             while !upload.is_finished() && started.elapsed() < Duration::from_secs(2) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            drop(record_guard);
+            drop(hash_guard);
             assert_eq!(upload.await.unwrap(), StatusCode::OK, "upload");
             let result = retention.await.unwrap();
             assert_eq!(result.planned, 1, "{:?}", result.plans);

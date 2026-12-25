@@ -1006,8 +1006,8 @@ impl StorageOutage {
         self.faults().writes.push(suffix.to_string());
     }
 
-    pub fn fail_deletes_of(&self, suffix: &str) {
-        self.faults().deletes.push(suffix.to_string());
+    pub fn fail_delete_of(&self, key: &str) {
+        self.faults().deletes.push(key.to_string());
     }
 
     /// Store the writes of the keys ending with `suffix`, then report a network error — as
@@ -1270,13 +1270,7 @@ impl crate::storage::StorageBackend for OutageBackend {
     async fn delete(&self, key: &str) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
-        let refused = self
-            .outage
-            .faults()
-            .deletes
-            .iter()
-            .any(|suffix| key.ends_with(suffix.as_str()));
-        if refused {
+        if self.outage.faults().deletes.iter().any(|k| k == key) {
             return Err(network_error());
         }
         self.inner.delete(key).await
