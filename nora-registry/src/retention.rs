@@ -1024,6 +1024,16 @@ pub struct RetentionResult {
     /// What the run left alone, and why: a registry a listing of which failed, or a version
     /// a rule covers whose age could not be read.
     pub skipped: Vec<Skipped>,
+    pub failed_rebuilds: Vec<FailedRebuild>,
+}
+
+/// An rpm or deb repository whose index still names packages the run deleted: a client gets a
+/// 404 for them until a reindex or the next publish rebuilds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedRebuild {
+    pub registry: crate::registry_type::RegistryType,
+    pub repo: String,
+    pub error: String,
 }
 
 /// Something a retention run left alone, and why.
@@ -1048,6 +1058,10 @@ pub struct SkippedVersion {
 }
 
 impl RetentionResult {
+    pub fn is_complete(&self) -> bool {
+        self.skipped.is_empty() && self.failed_rebuilds.is_empty()
+    }
+
     /// What an operator reads about the skipped versions: one line per rule with their number,
     /// and at most `examples` of them by name. Empty when nothing was skipped.
     pub fn skipped_report(&self, examples: usize) -> Vec<String> {
@@ -1378,15 +1392,22 @@ pub async fn run_retention(
     // under the same per-repo publish lock the handlers use. Fail-open per
     // repo: a failed rebuild logs loudly and the next publish/reindex heals
     // it; the deletions themselves are already durable.
+    let mut failed_rebuilds: Vec<FailedRebuild> = Vec::new();
     for (fmt, repo) in &regen {
         let is_rpm = matches!(
             crate::registry_type::RegistryType::from_str_opt(fmt),
             Some(crate::registry_type::RegistryType::Rpm)
         );
-        let lock_key = if is_rpm {
-            crate::registry::rpm::repo_publish_lock_key(repo)
+        let (registry, lock_key) = if is_rpm {
+            (
+                crate::registry_type::RegistryType::Rpm,
+                crate::registry::rpm::repo_publish_lock_key(repo),
+            )
         } else {
-            crate::registry::deb::repo_publish_lock_key(repo)
+            (
+                crate::registry_type::RegistryType::Deb,
+                crate::registry::deb::repo_publish_lock_key(repo),
+            )
         };
         let lock = crate::acquire_publish_lock(publish_locks, &lock_key);
         let _guard = lock.lock().await;
@@ -1397,6 +1418,11 @@ pub async fn run_retention(
         };
         if let Err(e) = result {
             tracing::error!(registry = %fmt, repo = %repo, error = %e, "retention: index regeneration failed — run -/reindex to heal");
+            failed_rebuilds.push(FailedRebuild {
+                registry,
+                repo: repo.clone(),
+                error: e,
+            });
         } else {
             info!(registry = %fmt, repo = %repo, "retention: indexes regenerated");
         }
@@ -1414,12 +1440,13 @@ pub async fn run_retention(
     if !dry_run {
         RETENTION_VERSIONS_DELETED.inc_by(total_planned as u64);
         RETENTION_BYTES_FREED.inc_by(total_bytes);
-        if !skipped.is_empty() {
+        if !skipped.is_empty() || !failed_rebuilds.is_empty() {
             tracing::warn!(
                 versions = total_planned,
                 keys = total_deleted_keys,
                 bytes_freed = total_bytes,
                 skipped = skipped.len(),
+                failed_rebuilds = failed_rebuilds.len(),
                 "Retention incomplete"
             );
         } else if total_planned > 0 {
@@ -1439,6 +1466,7 @@ pub async fn run_retention(
         duration_secs: duration,
         plans: all_plans,
         skipped,
+        failed_rebuilds,
     }
 }
 
@@ -3082,6 +3110,70 @@ mod format_retention_tests {
         assert_eq!(packages.matches("Package: pkg").count(), 1, "{packages}");
         let inrelease = send(&ctx.app, Method::GET, "/deb/prod/InRelease", "").await;
         assert_eq!(inrelease.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_is_reported_and_the_other_repos_are_rebuilt() {
+        use crate::registry_type::RegistryType;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ctx = crate::test_helpers::create_test_context_with_storage_and_config(storage, |_| {});
+        for repo in ["broken", "sound"] {
+            for v in ["1.0", "2.0"] {
+                for (uri, body) in [
+                    (format!("/rpm/{repo}/pkg-{v}.rpm"), build_rpm("pkg", v)),
+                    (
+                        format!("/deb/{repo}/pool/pkg_{v}.deb"),
+                        crate::registry::deb::test_fixtures::build_deb("pkg", v),
+                    ),
+                ] {
+                    let r = send(&ctx.app, Method::PUT, &uri, body).await;
+                    assert_eq!(r.status(), StatusCode::CREATED, "{uri}");
+                }
+            }
+        }
+        let broken = ["rpm/broken/repodata/repomd.xml", "deb/broken/Release"];
+        let sound = ["rpm/sound/repodata/repomd.xml", "deb/sound/Release"];
+        let storage = &ctx.state.storage;
+        let mut before = std::collections::BTreeMap::new();
+        for key in broken.into_iter().chain(sound) {
+            before.insert(key, storage.get(key).await.unwrap());
+        }
+        for key in broken {
+            outage.fail_writes_of(key);
+        }
+
+        let result = run_retention(
+            storage,
+            &ctx.state.publish_locks,
+            ctx.state.signer.as_deref(),
+            &[
+                rule("rpm", None, Some(1), None),
+                rule("deb", None, Some(1), None),
+            ],
+            false,
+        )
+        .await;
+
+        assert_eq!(result.planned, 4, "one version of each repository");
+        let failed: Vec<_> = result
+            .failed_rebuilds
+            .iter()
+            .map(|f| (f.registry, f.repo.as_str()))
+            .collect();
+        assert_eq!(
+            failed,
+            [(RegistryType::Deb, "broken"), (RegistryType::Rpm, "broken")]
+        );
+        for f in &result.failed_rebuilds {
+            assert!(f.error.starts_with("write "), "{f:?}");
+        }
+        assert!(!result.is_complete());
+        for key in broken {
+            assert_eq!(storage.get(key).await.unwrap(), before[key], "{key}");
+        }
+        for key in sound {
+            assert_ne!(storage.get(key).await.unwrap(), before[key], "{key}");
+        }
     }
 
     /// `keep_last` counts per architecture: each `binary-{arch}/Packages` is
@@ -7588,6 +7680,7 @@ mod stat_error_is_not_age_zero {
             duration_secs: 0.0,
             plans: Vec::new(),
             skipped: Vec::new(),
+            failed_rebuilds: Vec::new(),
         };
         assert!(result.skipped_report(5).is_empty());
         result.skipped = (1..=7)

@@ -337,15 +337,16 @@ fn print_retention_skipped(result: &retention::RetentionResult) {
 
 /// The line the retention scheduler logs when a pass ends, and whether the pass was complete:
 /// incomplete when it left a registry alone because a listing failed or a version because
-/// its age was unknown, both named.
+/// its age was unknown, or when an index was not rebuilt, all named.
 fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
     let totals = format!(
         "{:.1}s — {} versions, {} keys, {} bytes freed",
         result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
     );
-    if result.skipped.is_empty() {
+    if result.is_complete() {
         return (true, format!("Retention scheduler: complete in {totals}"));
     }
+    let mut line = format!("Retention scheduler: incomplete in {totals}");
     let skipped: Vec<String> = result
         .skipped
         .iter()
@@ -360,13 +361,51 @@ fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
             n => Some(format!("{n} versions (age unknown, kept by this pass)")),
         })
         .collect();
-    (
-        false,
-        format!(
-            "Retention scheduler: incomplete in {totals} — skipped: {}",
-            skipped.join("; ")
-        ),
-    )
+    if !skipped.is_empty() {
+        line.push_str(&format!(" — skipped: {}", skipped.join("; ")));
+    }
+    let failed: Vec<String> = result
+        .failed_rebuilds
+        .iter()
+        .map(|f| format!("{}/{} ({})", f.registry, f.repo, f.error))
+        .collect();
+    if !failed.is_empty() {
+        line.push_str(&format!(
+            " — index rebuild failed, run -/reindex: {}",
+            failed.join("; ")
+        ));
+    }
+    (false, line)
+}
+
+fn retention_failed_rebuild_lines(result: &retention::RetentionResult) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  Rebuilds failed:    {} (the index still names deleted packages; run -/reindex)",
+        result.failed_rebuilds.len()
+    )];
+    lines.extend(
+        result
+            .failed_rebuilds
+            .iter()
+            .map(|f| format!("    {}/{}: {}", f.registry, f.repo, f.error)),
+    );
+    lines
+}
+
+fn retention_applied_detail(result: &retention::RetentionResult) -> String {
+    let mut detail = format!(
+        "keys={} bytes_freed={} duration={:.1}s",
+        result.deleted_keys, result.bytes_freed, result.duration_secs
+    );
+    let failed: Vec<String> = result
+        .failed_rebuilds
+        .iter()
+        .map(|f| format!("{}/{}", f.registry, f.repo))
+        .collect();
+    if !failed.is_empty() {
+        detail.push_str(&format!(" rebuild_failed={}", failed.join(",")));
+    }
+    detail
 }
 
 /// The lines `retention-plan` and `retention-apply` print about what the run left alone: the
@@ -429,10 +468,7 @@ async fn retention_pass(
                     result.bytes_freed, result.duration_secs
                 )
             } else {
-                format!(
-                    "keys={} bytes_freed={} duration={:.1}s",
-                    result.deleted_keys, result.bytes_freed, result.duration_secs
-                )
+                retention_applied_detail(&result)
             },
         ));
     }
@@ -2619,18 +2655,16 @@ async fn run(
                         "cli",
                         &format!("{} versions", result.planned),
                         "*",
-                        &format!(
-                            "keys={} bytes_freed={} duration={:.1}s",
-                            result.deleted_keys, result.bytes_freed, result.duration_secs
-                        ),
+                        &retention_applied_detail(&result),
                     ));
                     audit.shutdown().await;
                 }
                 print_retention_skipped(&result);
+                for line in retention_failed_rebuild_lines(&result) {
+                    println!("{line}");
+                }
                 print_retention_coverage(&config);
-                // A registry whose listing failed was not checked, or a version whose age is unknown was
-                // kept: the run is not clean.
-                if !result.skipped.is_empty() {
+                if !result.is_complete() {
                     return Err(Exit(1));
                 }
             }
@@ -6686,6 +6720,7 @@ mod cleanup_pass_tests {
                     detail: "the store directory maven/g/a/2.0 could not be read".to_string(),
                 },
             )],
+            failed_rebuilds: Vec::new(),
         };
         let lines = retention_skipped_lines(&result).join("\n");
         assert!(!lines.contains("nothing of them planned"), "{lines}");
@@ -6704,6 +6739,7 @@ mod cleanup_pass_tests {
             duration_secs: 0.5,
             plans: Vec::new(),
             skipped: Vec::new(),
+            failed_rebuilds: Vec::new(),
         };
         let (complete, clean) = retention_done_line(&result);
         assert!(complete, "{clean}");
@@ -6755,6 +6791,34 @@ mod cleanup_pass_tests {
         ] {
             assert!(lines.contains(says), "lacks {says:?}:\n{lines}");
         }
+    }
+
+    #[test]
+    fn a_failed_rebuild_reaches_the_scheduler_line_and_the_audit_detail() {
+        let result = retention::RetentionResult {
+            planned: 1,
+            deleted_keys: 2,
+            bytes_freed: 10,
+            duration_secs: 0.1,
+            plans: Vec::new(),
+            skipped: Vec::new(),
+            failed_rebuilds: vec![retention::FailedRebuild {
+                registry: RegistryType::Rpm,
+                repo: "prod".to_string(),
+                error: "write repomd.xml: connection reset".to_string(),
+            }],
+        };
+        let (complete, line) = retention_done_line(&result);
+        assert!(!complete, "{line}");
+        assert!(
+            line.contains("rpm/prod (write repomd.xml: connection reset)"),
+            "{line}"
+        );
+        assert!(!line.contains("skipped"), "{line}");
+        assert_eq!(
+            retention_applied_detail(&result),
+            "keys=2 bytes_freed=10 duration=0.1s rebuild_failed=rpm/prod"
+        );
     }
 
     /// The coverage note names the enabled registries no rule names, from the config: none
