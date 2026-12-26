@@ -962,6 +962,17 @@ impl Pinned {
     }
 }
 
+async fn pinned_inrelease(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoProxyEntry,
+    digest: &Sha256Hex,
+    path: &str,
+) -> Result<Bytes, Response> {
+    let upstream = upstream_file(state, repo, entry, &format!("@sha256:{digest}/{path}"));
+    repo_pin::read_kept_or_upstream(upstream, &InReleaseAt { repo, path }, digest).await
+}
+
 async fn pinned_get(
     state: &AppState,
     repo: &str,
@@ -973,16 +984,12 @@ async fn pinned_get(
         return StatusCode::BAD_REQUEST.into_response();
     }
     match Pinned::resolve(&state.storage, repo, digest, path).await {
-        Ok(Pinned::InRelease) => {
-            let index = InReleaseAt { repo, path };
-            match repo_pin::read_kept(&state.storage, "deb", &index, digest).await {
-                Ok(Some(body)) => repo_pin::immutable_response(content_type(path), body),
-                Ok(None) => StatusCode::NOT_FOUND.into_response(),
-                Err(response) => response,
-            }
-        }
+        Ok(Pinned::InRelease) => match pinned_inrelease(state, repo, entry, digest, path).await {
+            Ok(body) => repo_pin::immutable_response(content_type(path), body),
+            Err(response) => response,
+        },
         Ok(Pinned::Detached) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Pinned::Listed(listed)) => listed_get(state, repo, entry, path, listed).await,
+        Ok(Pinned::Listed(listed)) => listed_get(state, repo, entry, digest, path, listed).await,
         Ok(Pinned::Live) => proxied_get(state, repo, entry, path).await,
         Err(response) => response,
     }
@@ -992,6 +999,7 @@ async fn listed_get(
     state: &AppState,
     repo: &str,
     entry: &RepoProxyEntry,
+    digest: &Sha256Hex,
     path: &str,
     listed: Listed,
 ) -> Response {
@@ -1010,10 +1018,19 @@ async fn listed_get(
             return repo_pin::immutable_response(content_type(path), body);
         }
     }
-    if !listed.acquire_by_hash {
-        file.url = upstream_url(entry, path);
+    let pinned = format!("@sha256:{digest}/{path}");
+    let [first, second] = if listed.acquire_by_hash {
+        [&listed.by_hash, pinned.as_str()]
+    } else {
+        [pinned.as_str(), path]
+    };
+    file.url = upstream_url(entry, first);
+    let mut fetched = file.store(Some(&listed.sha256)).await;
+    if fetched.is_err() {
+        file.url = upstream_url(entry, second);
+        fetched = file.store(Some(&listed.sha256)).await;
     }
-    match file.store(Some(&listed.sha256)).await {
+    match fetched {
         Ok(body) => repo_pin::immutable_response(content_type(path), body),
         Err(response) => response,
     }
@@ -1053,10 +1070,16 @@ fn proxy_file<'a>(
     entry: &'a RepoProxyEntry,
     path: &str,
 ) -> Option<crate::registry::RepoProxyFile<'a>> {
-    if !proxied_path_ok(repo, path) {
-        return None;
-    }
-    Some(crate::registry::RepoProxyFile {
+    proxied_path_ok(repo, path).then(|| upstream_file(state, repo, entry, path))
+}
+
+fn upstream_file<'a>(
+    state: &'a AppState,
+    repo: &str,
+    entry: &'a RepoProxyEntry,
+    path: &str,
+) -> crate::registry::RepoProxyFile<'a> {
+    crate::registry::RepoProxyFile {
         state,
         registry: "deb",
         rt: crate::registry_type::RegistryType::Deb,
@@ -1067,7 +1090,7 @@ fn proxy_file<'a>(
         timeout_secs: state.config.deb.proxy_timeout,
         content_type: content_type(path),
         rate_limited_upstream: state.config.deb.upstream_429_retryable.then(|| entry.url()),
-    })
+    }
 }
 
 async fn download(
@@ -1185,12 +1208,12 @@ async fn check_exists(
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = strip_flat_prefix(&path).to_string();
-    let path = if state.config.deb.proxies.contains_key(&repo) {
+    let path = if let Some(entry) = state.config.deb.proxies.get(&repo) {
         match RepoPath::parse(&path) {
             Some(RepoPath::Live(path)) => path,
             Some(RepoPath::Pinned(digest, rest)) => {
                 let rest = strip_flat_prefix(rest);
-                match pinned_head(&state, &repo, &digest, rest).await {
+                match pinned_head(&state, &repo, entry, &digest, rest).await {
                     Ok(Some(response)) | Err(response) => return response,
                     Ok(None) => rest,
                 }
@@ -1236,6 +1259,7 @@ async fn check_exists(
 async fn pinned_head(
     state: &AppState,
     repo: &str,
+    entry: &RepoProxyEntry,
     digest: &Sha256Hex,
     path: &str,
 ) -> Result<Option<Response>, Response> {
@@ -1245,11 +1269,8 @@ async fn pinned_head(
     Ok(
         match Pinned::resolve(&state.storage, repo, digest, path).await? {
             Pinned::InRelease => {
-                let index = InReleaseAt { repo, path };
-                Some(
-                    repo_pin::head_kept(&state.storage, "deb", &index, digest, content_type(path))
-                        .await,
-                )
+                let index = pinned_inrelease(state, repo, entry, digest, path).await;
+                Some(repo_pin::head_index(index, content_type(path)))
             }
             Pinned::Detached => Some(StatusCode::NOT_FOUND.into_response()),
             Pinned::Listed(listed) => {
@@ -2946,14 +2967,18 @@ mod inrelease_proxy_tests {
             .await;
     }
 
-    async fn asking_nothing() -> MockServer {
+    async fn answering(code: u16, asked: impl Into<wiremock::Times>) -> MockServer {
         let up = MockServer::start().await;
         Mock::given(wiremock::matchers::any())
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
+            .respond_with(ResponseTemplate::new(code))
+            .expect(asked)
             .mount(&up)
             .await;
         up
+    }
+
+    async fn asking_nothing() -> MockServer {
+        answering(500, 0).await
     }
 
     async fn get(ctx: &TestContext, file: &str) -> (StatusCode, Vec<u8>) {
@@ -3349,8 +3374,108 @@ mod inrelease_proxy_tests {
     }
 
     #[tokio::test]
+    async fn an_unkept_pin_is_asked_of_the_upstream_once_then_served_as_a_kept_one() {
+        for (acquire_by_hash, head_first) in [(true, true), (true, false), (false, false)] {
+            let up = MockServer::start().await;
+            let body = in_release(acquire_by_hash, &[(LISTED, b"packages")]);
+            let file = pinned(&body, IN_RELEASE);
+            let listed_by_hash = by_hash(INDEX_DIR, b"packages");
+            serving(&up, &file, &body, 1).await;
+            let listed = if acquire_by_hash {
+                &listed_by_hash
+            } else {
+                PACKAGES
+            };
+            serving(&up, listed, b"packages", 1).await;
+            let (ctx, _) = context(&up, |_| {});
+
+            if head_first {
+                assert_eq!(
+                    head(&ctx, &file).await,
+                    (StatusCode::OK, Some(body.len().to_string()))
+                );
+                assert_eq!(kept(&ctx, &body, IN_RELEASE).await.as_ref(), Some(&body));
+            }
+            for _ in 0..2 {
+                assert_eq!(get(&ctx, &file).await, (StatusCode::OK, body.clone()));
+                assert_eq!(kept(&ctx, &body, IN_RELEASE).await.as_ref(), Some(&body));
+            }
+            assert_eq!(
+                head(&ctx, &file).await,
+                (StatusCode::OK, Some(body.len().to_string()))
+            );
+            for form in [PACKAGES, &listed_by_hash] {
+                assert_eq!(
+                    get(&ctx, &pinned(&body, form)).await,
+                    (StatusCode::OK, b"packages".to_vec()),
+                    "{form}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unkept_pin_the_upstream_answers_with_other_bytes_is_502_and_not_stored() {
+        let up = MockServer::start().await;
+        let body = in_release(false, &[]);
+        serving(&up, &pinned(&body, IN_RELEASE), b"changed", 2).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        for answer in [
+            get(&ctx, &pinned(&body, IN_RELEASE)).await.0,
+            head(&ctx, &pinned(&body, IN_RELEASE)).await.0,
+        ] {
+            assert_eq!(answer, StatusCode::BAD_GATEWAY);
+        }
+        assert!(ctx.state.storage.list("deb/").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unkept_pin_the_upstream_fails_to_answer_is_a_metadata_miss() {
+        let body = in_release(false, &[]);
+        for (upstream, answered) in [
+            (500, StatusCode::NOT_FOUND),
+            (429, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            for file in [IN_RELEASE, &pinned(&body, IN_RELEASE)] {
+                let up = answering(upstream, 1..).await;
+                let (ctx, _) = context(&up, |_| {});
+                assert_eq!(get(&ctx, file).await.0, answered, "{upstream} {file}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unkept_pin_is_asked_with_the_credentials_of_the_repo() {
+        let up = MockServer::start().await;
+        let body = in_release(false, &[]);
+        Mock::given(method("GET"))
+            .and(path(format!("/{}", pinned(&body, IN_RELEASE))))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Basic dXNlcjpwYXNz",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .expect(1)
+            .mount(&up)
+            .await;
+        let (ctx, _) = context(&up, |cfg| {
+            let entry = RepoProxyEntry::Full(crate::config::registry::RepoProxy {
+                url: up.uri(),
+                auth: Some("user:pass".into()),
+            });
+            cfg.deb.proxies.insert("debian".to_string(), entry);
+        });
+
+        assert_eq!(
+            get(&ctx, &pinned(&body, IN_RELEASE)).await,
+            (StatusCode::OK, body)
+        );
+    }
+
+    #[tokio::test]
     async fn an_unknown_digest_is_404_and_a_malformed_one_or_an_empty_rest_is_400() {
-        let up = asking_nothing().await;
+        let up = answering(404, 2).await;
         let (ctx, _) = context(&up, |_| {});
         let body = in_release(false, &[]);
 
@@ -3362,6 +3487,7 @@ mod inrelease_proxy_tests {
             head(&ctx, &pinned(&body, IN_RELEASE)).await.0,
             StatusCode::NOT_FOUND
         );
+        assert!(ctx.state.storage.list("deb/").await.unwrap().is_empty());
         let upper = format!("@sha256:{}/{IN_RELEASE}", digest(&body).to_uppercase());
         let short = format!("@sha256:{}/{IN_RELEASE}", &digest(&body)[1..]);
         let bare = format!("@sha256:{}", digest(&body));
@@ -3379,7 +3505,7 @@ mod inrelease_proxy_tests {
 
     #[tokio::test]
     async fn the_digest_of_another_suites_inrelease_is_404() {
-        let up = asking_nothing().await;
+        let up = answering(404, 2).await;
         let (ctx, _) = context(&up, |_| {});
         let body = in_release(false, &[]);
         keep(&ctx, &body, IN_RELEASE).await;
@@ -3519,6 +3645,7 @@ mod inrelease_proxy_tests {
         serving(&up, PACKAGES, b"packages", 0).await;
         let (ctx, _) = context(&up, |_| {});
         let body = in_release(true, &[(LISTED, b"packages")]);
+        serving(&up, &pinned(&body, PACKAGES), b"packages", 0).await;
         keep(&ctx, &body, IN_RELEASE).await;
         store(&ctx, PACKAGES, b"newer packages").await;
 
@@ -3532,11 +3659,42 @@ mod inrelease_proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_listed_file_is_fetched_at_its_fixed_name_without_acquire_by_hash() {
+    async fn a_listed_file_comes_from_the_pinned_path_of_an_upstream_that_moved_on() {
+        for (acquire_by_hash, by_hash_asked) in [(true, 1), (false, 0)] {
+            let up = MockServer::start().await;
+            let body = in_release(acquire_by_hash, &[(LISTED, b"packages")]);
+            let file = by_hash(INDEX_DIR, b"packages");
+            serving(&up, &pinned(&body, PACKAGES), b"packages", 1).await;
+            serving(&up, PACKAGES, b"newer packages", 0).await;
+            Mock::given(path(format!("/{file}")))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(by_hash_asked)
+                .mount(&up)
+                .await;
+            let (ctx, _) = context(&up, |_| {});
+            keep(&ctx, &body, IN_RELEASE).await;
+
+            for _ in 0..2 {
+                assert_eq!(
+                    get(&ctx, &pinned(&body, PACKAGES)).await,
+                    (StatusCode::OK, b"packages".to_vec())
+                );
+            }
+            assert_eq!(stored(&ctx, &file).await.as_deref(), Some(&b"packages"[..]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_file_is_fetched_at_its_fixed_name_when_the_upstream_has_no_pinned_path() {
         let up = MockServer::start().await;
         serving(&up, PACKAGES, b"packages", 1).await;
         let (ctx, _) = context(&up, |_| {});
         let body = in_release(false, &[(LISTED, b"packages")]);
+        Mock::given(path(format!("/{}", pinned(&body, PACKAGES))))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&up)
+            .await;
         keep(&ctx, &body, IN_RELEASE).await;
 
         for _ in 0..2 {
@@ -3561,6 +3719,7 @@ mod inrelease_proxy_tests {
             serving(&up, &asked, b"changed", 1).await;
             let (ctx, _) = context(&up, |_| {});
             let body = in_release(acquire_by_hash, &[(LISTED, b"packages")]);
+            serving(&up, &pinned(&body, PACKAGES), b"changed", 1).await;
             keep(&ctx, &body, IN_RELEASE).await;
 
             assert_eq!(

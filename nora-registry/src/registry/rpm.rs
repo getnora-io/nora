@@ -911,18 +911,27 @@ fn proxy_file<'a>(
     {
         return None;
     }
-    Some(crate::registry::RepoProxyFile {
+    Some(upstream_file(state, repo, entry, path))
+}
+
+fn upstream_file<'a>(
+    state: &'a AppState,
+    repo: &str,
+    entry: &'a RepoProxyEntry,
+    path: &str,
+) -> crate::registry::RepoProxyFile<'a> {
+    crate::registry::RepoProxyFile {
         state,
         registry: "rpm",
         rt: crate::registry_type::RegistryType::Rpm,
         display: format!("{repo}/{path}"),
-        key,
+        key: package_key(repo, path),
         url: format!("{}/{}", entry.url().trim_end_matches('/'), path),
         auth: entry.auth().map(UpstreamAuth::Basic),
         timeout_secs: state.config.rpm.proxy_timeout,
         content_type: content_type(path),
         rate_limited_upstream: state.config.rpm.upstream_429_retryable.then(|| entry.url()),
-    })
+    }
 }
 
 /// Why a kept `repomd.xml` cannot be served as a pin.
@@ -1020,15 +1029,24 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
     Ok(hrefs)
 }
 
+async fn pinned_repomd(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoProxyEntry,
+    digest: &Sha256Hex,
+) -> Result<Bytes, Response> {
+    let upstream = upstream_file(state, repo, entry, &format!("@sha256:{digest}/{REPOMD}"));
+    repo_pin::read_kept_or_upstream(upstream, &Repomd(repo), digest).await
+}
+
 async fn pinned_index(
     state: &AppState,
     repo: &str,
     entry: &RepoProxyEntry,
     digest: &Sha256Hex,
 ) -> Response {
-    let body = match repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await {
-        Ok(Some(body)) => body,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+    let body = match pinned_repomd(state, repo, entry, digest).await {
+        Ok(body) => body,
         Err(response) => return response,
     };
     let hrefs = match pinned_repodata(&body) {
@@ -1167,18 +1185,12 @@ async fn check_exists(
     if !state.config.rpm.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let path = if state.config.rpm.proxies.contains_key(&repo) {
+    let path = if let Some(entry) = state.config.rpm.proxies.get(&repo) {
         match ProxiedRequest::parse(&path) {
             Some(ProxiedRequest::Live(path)) => path,
             Some(ProxiedRequest::PinnedIndex(digest)) => {
-                return repo_pin::head_kept(
-                    &state.storage,
-                    "rpm",
-                    &Repomd(&repo),
-                    &digest,
-                    content_type(REPOMD),
-                )
-                .await;
+                let index = pinned_repomd(&state, &repo, entry, &digest).await;
+                return repo_pin::head_index(index, content_type(REPOMD));
             }
             Some(ProxiedRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
             None => return StatusCode::BAD_REQUEST.into_response(),
@@ -3425,14 +3437,18 @@ mod repodata_proxy_tests {
             .unwrap();
     }
 
-    async fn asking_nothing() -> MockServer {
+    async fn answering(code: u16, asked: impl Into<wiremock::Times>) -> MockServer {
         let up = MockServer::start().await;
         Mock::given(wiremock::matchers::any())
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
+            .respond_with(ResponseTemplate::new(code))
+            .expect(asked)
             .mount(&up)
             .await;
         up
+    }
+
+    async fn asking_nothing() -> MockServer {
+        answering(500, 0).await
     }
 
     async fn head(ctx: &TestContext, file: &str) -> (StatusCode, Option<String>) {
@@ -3549,8 +3565,100 @@ mod repodata_proxy_tests {
     }
 
     #[tokio::test]
+    async fn an_unkept_pin_is_asked_of_the_upstream_once_then_served_as_a_kept_one() {
+        let body = index(&[PRIMARY, FILELISTS]);
+        let file = pinned(&body, REPOMD);
+        for head_first in [true, false] {
+            let up = MockServer::start().await;
+            serving(&up, &file, &body, 1).await;
+            serving(&up, PRIMARY, b"primary", 1).await;
+            serving(&up, FILELISTS, b"filelists", 1).await;
+            let (ctx, _) = context(&up, |_| {});
+
+            if head_first {
+                assert_eq!(
+                    head(&ctx, &file).await,
+                    (StatusCode::OK, Some(body.len().to_string()))
+                );
+                assert_eq!(kept(&ctx, &body).await.as_ref(), Some(&body));
+            }
+            for _ in 0..2 {
+                assert_eq!(get(&ctx, &file).await, (StatusCode::OK, body.clone()));
+                assert_eq!(kept(&ctx, &body).await.as_ref(), Some(&body));
+            }
+            assert_eq!(
+                head(&ctx, &file).await,
+                (StatusCode::OK, Some(body.len().to_string()))
+            );
+            for (named, bytes) in [(PRIMARY, &b"primary"[..]), (FILELISTS, b"filelists")] {
+                let key = format!("rpm/fedora/{named}");
+                assert_eq!(&ctx.state.storage.get(&key).await.unwrap()[..], bytes);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unkept_pin_the_upstream_answers_with_other_bytes_is_502_and_not_stored() {
+        let up = MockServer::start().await;
+        let body = index(&[]);
+        serving(&up, &pinned(&body, REPOMD), &index(&[PRIMARY]), 2).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        for answer in [
+            get(&ctx, &pinned(&body, REPOMD)).await.0,
+            head(&ctx, &pinned(&body, REPOMD)).await.0,
+        ] {
+            assert_eq!(answer, StatusCode::BAD_GATEWAY);
+        }
+        assert!(ctx.state.storage.list("rpm/").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unkept_pin_the_upstream_fails_to_answer_is_a_metadata_miss() {
+        let body = index(&[]);
+        for (upstream, answered) in [
+            (500, StatusCode::NOT_FOUND),
+            (429, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            for file in [REPOMD, &pinned(&body, REPOMD)] {
+                let up = answering(upstream, 1..).await;
+                let (ctx, _) = context(&up, |_| {});
+                assert_eq!(get(&ctx, file).await.0, answered, "{upstream} {file}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unkept_pin_is_asked_with_the_credentials_of_the_repo() {
+        let up = MockServer::start().await;
+        let body = index(&[]);
+        Mock::given(method("GET"))
+            .and(path(format!("/{}", pinned(&body, REPOMD))))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Basic dXNlcjpwYXNz",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .expect(1)
+            .mount(&up)
+            .await;
+        let (ctx, _) = context(&up, |cfg| {
+            let entry = RepoProxyEntry::Full(crate::config::registry::RepoProxy {
+                url: up.uri(),
+                auth: Some("user:pass".into()),
+            });
+            cfg.rpm.proxies.insert("fedora".to_string(), entry);
+        });
+
+        assert_eq!(
+            get(&ctx, &pinned(&body, REPOMD)).await,
+            (StatusCode::OK, body)
+        );
+    }
+
+    #[tokio::test]
     async fn an_unknown_digest_is_404_and_a_malformed_one_or_an_empty_rest_is_400() {
-        let up = asking_nothing().await;
+        let up = answering(404, 2).await;
         let (ctx, _) = context(&up, |_| {});
         let body = index(&[]);
 
@@ -3562,6 +3670,7 @@ mod repodata_proxy_tests {
             head(&ctx, &pinned(&body, REPOMD)).await.0,
             StatusCode::NOT_FOUND
         );
+        assert!(ctx.state.storage.list("rpm/").await.unwrap().is_empty());
         let upper = format!("@sha256:{}/{REPOMD}", digest(&body).to_uppercase());
         let short = format!("@sha256:{}/{REPOMD}", &digest(&body)[1..]);
         let bare = format!("@sha256:{}", digest(&body));

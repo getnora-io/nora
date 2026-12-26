@@ -1,4 +1,4 @@
-use crate::registry::{head_response, ServedMetadata};
+use crate::registry::{head_response, RepoProxyFile, ServedMetadata};
 use crate::storage::{Storage, StorageError};
 use axum::body::Bytes;
 use axum::http::{header, StatusCode};
@@ -99,17 +99,25 @@ pub(crate) async fn read_kept(
     Ok(Some(body))
 }
 
-/// `HEAD` of a kept index: what its `GET` answers, with no body. The copy is read and checked
-/// as `GET` checks it; an index is small.
-pub(crate) async fn head_kept(
-    storage: &Storage,
-    registry: &'static str,
+pub(crate) async fn read_kept_or_upstream(
+    upstream: RepoProxyFile<'_>,
     index: &impl KeptIndex,
     digest: &Sha256Hex,
-    content_type: &'static str,
-) -> Response {
-    match read_kept(storage, registry, index, digest).await {
-        Ok(kept) => head_response(kept.map(|body| body.len() as u64), content_type),
+) -> Result<Bytes, Response> {
+    let storage = &upstream.state.storage;
+    if let Some(body) = read_kept(storage, upstream.registry, index, digest).await? {
+        return Ok(body);
+    }
+    let file = RepoProxyFile {
+        key: index.key(digest),
+        ..upstream
+    };
+    file.store_index(digest).await
+}
+
+pub(crate) fn head_index(index: Result<Bytes, Response>, content_type: &'static str) -> Response {
+    match index {
+        Ok(body) => head_response(Some(body.len() as u64), content_type),
         Err(response) => response,
     }
 }
