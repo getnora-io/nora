@@ -337,15 +337,16 @@ fn print_retention_skipped(result: &retention::RetentionResult) {
 
 /// The line the retention scheduler logs when a pass ends, and whether the pass was complete:
 /// incomplete when it left a registry alone because a listing failed or a version because
-/// its age was unknown, both named.
+/// its age was unknown, or when a step failed, all named.
 fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
     let totals = format!(
         "{:.1}s — {} versions, {} keys, {} bytes freed",
         result.duration_secs, result.planned, result.deleted_keys, result.bytes_freed
     );
-    if result.skipped.is_empty() {
+    if result.is_complete() {
         return (true, format!("Retention scheduler: complete in {totals}"));
     }
+    let mut line = format!("Retention scheduler: incomplete in {totals}");
     let skipped: Vec<String> = result
         .skipped
         .iter()
@@ -360,13 +361,30 @@ fn retention_done_line(result: &retention::RetentionResult) -> (bool, String) {
             n => Some(format!("{n} versions (age unknown, kept by this pass)")),
         })
         .collect();
-    (
-        false,
-        format!(
-            "Retention scheduler: incomplete in {totals} — skipped: {}",
-            skipped.join("; ")
-        ),
-    )
+    if !skipped.is_empty() {
+        line.push_str(&format!(" — skipped: {}", skipped.join("; ")));
+    }
+    if !result.failures.is_empty() {
+        let failed: Vec<String> = result.failures.iter().map(ToString::to_string).collect();
+        line.push_str(&format!(" — failed: {}", failed.join("; ")));
+    }
+    (false, line)
+}
+
+fn retention_applied_detail(result: &retention::RetentionResult) -> String {
+    let mut detail = format!(
+        "keys={} bytes_freed={} duration={:.1}s",
+        result.deleted_keys, result.bytes_freed, result.duration_secs
+    );
+    for retention::Failure { registry, step, .. } in &result.failures {
+        detail.push_str(&match step {
+            retention::FailedStep::Delete { name, version, .. } => {
+                format!(" delete_failed={registry}:{name}@{version}")
+            }
+            retention::FailedStep::Rebuild { repo } => format!(" rebuild_failed={registry}/{repo}"),
+        });
+    }
+    detail
 }
 
 /// The lines `retention-plan` and `retention-apply` print about what the run left alone: the
@@ -412,7 +430,7 @@ async fn retention_pass(
     if !dry_run && result.deleted_keys > 0 {
         repo_index.invalidate_all();
     }
-    if result.planned > 0 {
+    if result.planned > 0 || !result.failures.is_empty() {
         audit.log(audit::AuditEntry::new(
             if dry_run {
                 "retention-dry-run"
@@ -429,10 +447,7 @@ async fn retention_pass(
                     result.bytes_freed, result.duration_secs
                 )
             } else {
-                format!(
-                    "keys={} bytes_freed={} duration={:.1}s",
-                    result.deleted_keys, result.bytes_freed, result.duration_secs
-                )
+                retention_applied_detail(&result)
             },
         ));
     }
@@ -2611,7 +2626,7 @@ async fn run(
                 println!("  Versions deleted:   {}", result.planned);
                 println!("  Keys deleted:       {}", result.deleted_keys);
                 println!("  Bytes freed:        {}", result.bytes_freed);
-                if result.planned > 0 {
+                if result.planned > 0 || !result.failures.is_empty() {
                     let audit =
                         AuditLog::new(&config.storage.path, config.audit.mode.clone(), exit_hook);
                     audit.log(audit::AuditEntry::new(
@@ -2619,18 +2634,17 @@ async fn run(
                         "cli",
                         &format!("{} versions", result.planned),
                         "*",
-                        &format!(
-                            "keys={} bytes_freed={} duration={:.1}s",
-                            result.deleted_keys, result.bytes_freed, result.duration_secs
-                        ),
+                        &retention_applied_detail(&result),
                     ));
                     audit.shutdown().await;
                 }
                 print_retention_skipped(&result);
+                println!("  Failed steps:       {}", result.failures.len());
+                for failure in &result.failures {
+                    println!("    {failure}");
+                }
                 print_retention_coverage(&config);
-                // A registry whose listing failed was not checked, or a version whose age is unknown was
-                // kept: the run is not clean.
-                if !result.skipped.is_empty() {
+                if !result.is_complete() {
                     return Err(Exit(1));
                 }
             }
@@ -6686,6 +6700,7 @@ mod cleanup_pass_tests {
                     detail: "the store directory maven/g/a/2.0 could not be read".to_string(),
                 },
             )],
+            failures: Vec::new(),
         };
         let lines = retention_skipped_lines(&result).join("\n");
         assert!(!lines.contains("nothing of them planned"), "{lines}");
@@ -6704,6 +6719,7 @@ mod cleanup_pass_tests {
             duration_secs: 0.5,
             plans: Vec::new(),
             skipped: Vec::new(),
+            failures: Vec::new(),
         };
         let (complete, clean) = retention_done_line(&result);
         assert!(complete, "{clean}");
@@ -6755,6 +6771,49 @@ mod cleanup_pass_tests {
         ] {
             assert!(lines.contains(says), "lacks {says:?}:\n{lines}");
         }
+    }
+
+    #[test]
+    fn failures_reach_the_scheduler_line_and_the_audit_detail() {
+        let result = retention::RetentionResult {
+            planned: 1,
+            deleted_keys: 2,
+            bytes_freed: 10,
+            duration_secs: 0.1,
+            plans: Vec::new(),
+            skipped: Vec::new(),
+            failures: vec![
+                retention::Failure {
+                    registry: RegistryType::Raw,
+                    step: retention::FailedStep::Delete {
+                        name: "tree".to_string(),
+                        version: "v1".to_string(),
+                        key: "raw/tree/v1/a.txt".to_string(),
+                    },
+                    error: "connection reset".to_string(),
+                },
+                retention::Failure {
+                    registry: RegistryType::Rpm,
+                    step: retention::FailedStep::Rebuild {
+                        repo: "prod".to_string(),
+                    },
+                    error: "write repomd.xml: connection reset".to_string(),
+                },
+            ],
+        };
+        let (complete, line) = retention_done_line(&result);
+        assert!(!complete, "{line}");
+        for says in [
+            "delete of raw:tree v1 at raw/tree/v1/a.txt: connection reset",
+            "index rebuild of rpm/prod (run -/reindex): write repomd.xml: connection reset",
+        ] {
+            assert!(line.contains(says), "lacks {says:?}: {line}");
+        }
+        assert!(!line.contains("skipped"), "{line}");
+        assert_eq!(
+            retention_applied_detail(&result),
+            "keys=2 bytes_freed=10 duration=0.1s delete_failed=raw:tree@v1 rebuild_failed=rpm/prod"
+        );
     }
 
     /// The coverage note names the enabled registries no rule names, from the config: none

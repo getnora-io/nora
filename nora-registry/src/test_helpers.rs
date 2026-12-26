@@ -850,6 +850,7 @@ struct Faults {
     older_listings: Vec<String>,
     /// Key suffixes whose writes fail.
     writes: Vec<String>,
+    deletes: Vec<String>,
     /// Key suffixes `stat` cannot answer for.
     stats: Vec<String>,
     /// Key suffixes whose writes land but report a failure.
@@ -1003,6 +1004,10 @@ impl StorageOutage {
     /// every read answer.
     pub fn fail_writes_of(&self, suffix: &str) {
         self.faults().writes.push(suffix.to_string());
+    }
+
+    pub fn fail_delete_of(&self, key: &str) {
+        self.faults().deletes.push(key.to_string());
     }
 
     /// Store the writes of the keys ending with `suffix`, then report a network error — as
@@ -1265,6 +1270,9 @@ impl crate::storage::StorageBackend for OutageBackend {
     async fn delete(&self, key: &str) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
+        if self.outage.faults().deletes.iter().any(|k| k == key) {
+            return Err(network_error());
+        }
         self.inner.delete(key).await
     }
 
