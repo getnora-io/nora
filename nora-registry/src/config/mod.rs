@@ -1675,6 +1675,13 @@ impl Config {
             errors.extend(e);
         }
 
+        for (table, proxies) in [
+            ("rpm.proxies", &self.rpm.proxies),
+            ("deb.proxies", &self.deb.proxies),
+        ] {
+            errors.extend(registry::repo_pattern_problems(table, proxies));
+        }
+
         // 9d. NuGet push (#1210): it takes packages only from a caller who writes, so it needs
         // authentication, and its limits must let a push through.
         if self.nuget.push {

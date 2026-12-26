@@ -3578,6 +3578,29 @@ mod rate_limited_routes_tests {
     }
 }
 
+async fn refuse_pattern_takeovers(config: &Config, storage: &Storage) -> Result<(), Exit> {
+    let takeovers = match registry::pattern_takeover::pattern_takeovers(config, storage).await {
+        Ok(takeovers) => takeovers,
+        Err(e) => {
+            let detail = e.operator_detail();
+            error!(error = %detail, "Cannot check the proxies patterns against the stored repositories; not starting");
+            eprintln!(
+                "nora: cannot check the proxies patterns against the stored repositories: {detail}"
+            );
+            return Err(Exit(1));
+        }
+    };
+    for takeover in &takeovers {
+        error!(error = %takeover, "Cannot start with this configuration");
+        eprintln!("nora: {takeover}");
+    }
+    if takeovers.is_empty() {
+        Ok(())
+    } else {
+        Err(Exit(config::EXIT_CONFIG))
+    }
+}
+
 async fn run_server(
     mut config: Config,
     storage: Storage,
@@ -3774,6 +3797,7 @@ async fn run_server(
     // NORA_REGISTRIES_ENABLE / [registries].enable mounts the routes but leaves
     // the flags at their defaults, so rpm/deb 404. (#856)
     config.apply_enabled_registries(&enabled_registries);
+    refuse_pattern_takeovers(&config, &storage).await?;
 
     // An open proxy is announced on every start (#1135): written down, it is the operator's
     // decision; left at the default, 1.5.0 refuses to start with it, and the gauge lets an alert

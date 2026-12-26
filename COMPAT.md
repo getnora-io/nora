@@ -327,6 +327,32 @@ upstream's signatures) is served verbatim within `rpm.metadata_ttl` seconds
 `x-nora-stale: true` when the upstream is down. `nora mirror rpm --repo
 <name>` pre-fetches every package for fully offline (air-gapped) clients.
 
+A name in `[rpm.proxies]` can be a pattern, for upstream repos whose names are not known ahead:
+
+```toml
+[rpm.proxies]
+"build-*" = "https://central.example/rpm/{repo}"
+```
+
+- `*` matches any run of characters of one repo name, also none. It is the only wildcard.
+- `{repo}` in the URL is replaced by the repo name of the request. A pattern whose URL has no
+  `{repo}` in the path, or has it in the host, is refused at start. The URL of an exact name is
+  used as written.
+- An exact name wins. Else the first pattern that matches wins, in the sorted order of the
+  patterns.
+- A pattern matches only a name of letters, digits and `- _ . + ~ :` with no `..`.
+- Each name a pattern matches is a proxied repo, so it is read-only. NORA does not start (exit code
+  78) when a pattern matches a stored repo that holds uploaded packages, and names the table, the
+  pattern and the repos. Rename the pattern, or add an exact entry for each name that the proxy is
+  to take over: an exact entry is not checked, the repo becomes read-only, and its stored files are
+  served as the cache of the proxy.
+- For that check NORA lists the stored rpm or deb files once at start, only when the table has a
+  pattern. When the listing fails, NORA does not start (exit code 1).
+- All names of one pattern share one rate-limit window (an upstream `429`), and
+  `nora mirror rpm --repo` takes a name that the pattern matches, not the pattern.
+
+`NORA_RPM_PROXIES` takes the same names: `build-*=https://central.example/rpm/{repo}`.
+
 | Feature | Status | Notes |
 |---------|--------|-------|
 | `repodata/repomd.xml` | Full | Regenerated on publish/delete, `Cache-Control: no-cache` |
@@ -415,7 +441,8 @@ InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 (default 300), packages are cached forever, and a stale cache is served with
 `x-nora-stale: true` when the upstream is down. `nora mirror deb --repo
 <name> --dist <dist>` pre-fetches every package for fully offline
-(air-gapped) clients.
+(air-gapped) clients. A name in `[deb.proxies]` / `NORA_DEB_PROXIES` can be a pattern, with the
+rules of `[rpm.proxies]` above.
 
 | Feature | Status | Notes |
 |---------|--------|-------|

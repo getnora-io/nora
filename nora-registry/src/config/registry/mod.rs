@@ -5,6 +5,8 @@
 
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// Upstream for one proxied rpm/deb repository: the local repo name maps to a
 /// single upstream repo URL (`[rpm.proxies] fedora = "https://…"`), unlike the
@@ -90,11 +92,88 @@ impl RepoProxyEntry {
     }
 }
 
+pub struct RepoUpstream<'a> {
+    entry: &'a RepoProxyEntry,
+    url: Cow<'a, str>,
+}
+
+impl RepoUpstream<'_> {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+    pub fn auth(&self) -> Option<&str> {
+        self.entry.auth()
+    }
+    pub fn configured_url(&self) -> &str {
+        self.entry.url()
+    }
+}
+
+const REPO: &str = "{repo}";
+
+fn is_pattern(name: &str) -> bool {
+    name.contains('*')
+}
+
+pub fn has_pattern(proxies: &BTreeMap<String, RepoProxyEntry>) -> bool {
+    proxies.keys().any(|name| is_pattern(name))
+}
+
+pub enum RepoMatch<'a> {
+    Exact(&'a RepoProxyEntry),
+    Pattern(&'a str, &'a RepoProxyEntry),
+}
+
+pub fn match_repo<'a>(
+    proxies: &'a BTreeMap<String, RepoProxyEntry>,
+    repo: &str,
+) -> Option<RepoMatch<'a>> {
+    if let Some(entry) = proxies.get(repo).filter(|_| !is_pattern(repo)) {
+        return Some(RepoMatch::Exact(entry));
+    }
+    if !crate::registry::is_upstream_segment(repo) {
+        return None;
+    }
+    proxies
+        .iter()
+        .find(|(name, _)| is_pattern(name) && crate::auth::oidc::glob_match(name, repo))
+        .map(|(name, entry)| RepoMatch::Pattern(name, entry))
+}
+
+pub fn repo_upstream<'a>(
+    proxies: &'a BTreeMap<String, RepoProxyEntry>,
+    repo: &str,
+) -> Option<RepoUpstream<'a>> {
+    let (entry, url) = match match_repo(proxies, repo)? {
+        RepoMatch::Exact(entry) => (entry, Cow::Borrowed(entry.url())),
+        RepoMatch::Pattern(_, entry) => (entry, Cow::Owned(entry.url().replace(REPO, repo))),
+    };
+    Some(RepoUpstream { entry, url })
+}
+
+pub(in crate::config) fn repo_pattern_problems(
+    table: &str,
+    proxies: &BTreeMap<String, RepoProxyEntry>,
+) -> Vec<String> {
+    let repo_in_path_only = |url: &str| {
+        let parts: Vec<&str> = url.splitn(4, '/').collect();
+        matches!(parts[..], [_, _, host, path] if !host.contains(REPO) && path.contains(REPO))
+    };
+    proxies
+        .iter()
+        .filter(|(name, entry)| is_pattern(name) && !repo_in_path_only(entry.url()))
+        .map(|(name, _)| {
+            format!(
+                "[{table}] \"{name}\" is a pattern: its upstream URL must have {REPO} in the path, \
+                 and not in the host, so that each repo name has its own upstream repo"
+            )
+        })
+        .collect()
+}
+
 /// Parse `repo=url|auth,repo2=url` env form shared by `NORA_RPM_PROXIES` /
 /// `NORA_DEB_PROXIES`.
-pub(in crate::config) fn parse_repo_proxies_env(
-    val: &str,
-) -> std::collections::BTreeMap<String, RepoProxyEntry> {
+pub(in crate::config) fn parse_repo_proxies_env(val: &str) -> BTreeMap<String, RepoProxyEntry> {
     val.split(',')
         .filter_map(|s| s.trim().split_once('='))
         .map(|(repo, rest)| {
@@ -195,6 +274,81 @@ mod repo_proxy_tests {
         let map = parse_repo_proxies_env("no-equals-sign,ok=https://u");
         assert_eq!(map.len(), 1);
         assert_eq!(map["ok"].url(), "https://u");
+    }
+
+    #[test]
+    fn a_pattern_without_the_repo_name_in_the_url_path_is_refused_at_start() {
+        for table in ["rpm.proxies", "deb.proxies"] {
+            for (key, url, refused) in [
+                ("build-*", "https://central.example/rpm/{repo}", false),
+                ("build-*", "https://central.example/{repo}/os/", false),
+                ("fedora", "https://central.example/fedora", false),
+                ("build-*", "https://central.example/rpm/fedora", true),
+                ("build-*", "https://central.example", true),
+                ("build-*", "https://{repo}.central.example/rpm", true),
+                ("build-*", "https://{repo}.central.example/{repo}", true),
+            ] {
+                let config: crate::config::Config =
+                    toml::from_str(&format!("[{table}]\n\"{key}\" = \"{url}\"\n")).unwrap();
+                let (_, errors) = config.validate_with_config_path(None);
+                let named = errors
+                    .iter()
+                    .any(|e| e.contains(&format!("[{table}] \"{key}\"")));
+                assert_eq!(named, refused, "[{table}] {key} = {url}: {errors:?}");
+            }
+        }
+    }
+
+    fn url_of(map: &BTreeMap<String, RepoProxyEntry>, repo: &str) -> Option<String> {
+        repo_upstream(map, repo).map(|upstream| upstream.url().to_string())
+    }
+
+    #[test]
+    fn an_exact_name_wins_over_a_pattern_and_the_sorted_first_pattern_over_the_next() {
+        let map = parse_repo_proxies_env(
+            "*-x=https://u/last/{repo},build-*=https://u/build/{repo}|user:pass,\
+             build-1-*=https://u/build-1/{repo},build-1-x=https://u/{repo}/exact",
+        );
+        for (repo, url) in [
+            ("build-1-x", Some("https://u/{repo}/exact")),
+            ("build-2-x", Some("https://u/last/build-2-x")),
+            ("build-1-y", Some("https://u/build/build-1-y")),
+            ("build-", Some("https://u/build/build-")),
+            ("my-build-1", None),
+        ] {
+            assert_eq!(url_of(&map, repo).as_deref(), url, "{repo}");
+        }
+        let upstream = repo_upstream(&map, "build-7").unwrap();
+        assert_eq!(upstream.auth(), Some("user:pass"));
+        assert_eq!(upstream.configured_url(), "https://u/build/{repo}");
+    }
+
+    #[test]
+    fn a_star_matches_anywhere_in_the_name_and_no_other_character_is_a_wildcard() {
+        let map = parse_repo_proxies_env("a*-b*c=https://u/{repo},v?=https://u/q/{repo}");
+        for (repo, matches) in [
+            ("a-bc", true),
+            ("a1-b-2-c", true),
+            ("a1-b-2", false),
+            ("v1", false),
+        ] {
+            assert_eq!(repo_upstream(&map, repo).is_some(), matches, "{repo}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_takes_no_name_that_is_not_one_plain_url_segment() {
+        let map = parse_repo_proxies_env("*=https://u/{repo}");
+        for repo in [
+            "", ".", "..", "a..b", "a/b", "a?b", "a#b", "%2e%2e", "a\\b", "a b", "a@b", "\u{e9}",
+            "*",
+        ] {
+            assert_eq!(url_of(&map, repo), None, "{repo:?}");
+        }
+        assert_eq!(
+            url_of(&map, "el9.x86_64-a+b~1").as_deref(),
+            Some("https://u/el9.x86_64-a+b~1")
+        );
     }
 }
 

@@ -17,6 +17,7 @@ pub(crate) mod hf;
 mod maven;
 pub(crate) mod npm;
 pub(crate) mod nuget;
+pub(crate) mod pattern_takeover;
 pub(crate) mod pub_dart;
 mod pypi;
 pub(crate) mod range;
@@ -1048,6 +1049,10 @@ pub(crate) async fn proxy_fetch_text(
 fn path_bytes_within(path: &str, extra: &[u8]) -> bool {
     path.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/' || extra.contains(&b))
+}
+
+pub(crate) fn is_upstream_segment(name: &str) -> bool {
+    crate::validation::is_one_segment(name) && path_bytes_within(name, b"-_+~:")
 }
 
 /// A proxied Debian path. dpkg's version grammar (`Dpkg/Version.pm`: `[-+:.0-9a-zA-Z~]`) admits
@@ -5188,6 +5193,145 @@ mod retry_choice {
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(asked(&server, "lib-1.0.jar").await, 2);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod repo_name_pattern_tests {
+    use crate::config::RepoProxyEntry;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{any, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const FORMATS: [(&str, &str, &str); 2] = [
+        ("rpm", "repodata/repomd.xml", "Packages/x-1.0-1.noarch.rpm"),
+        ("deb", "dists/stable/InRelease", "pool/x_1.0_all.deb"),
+    ];
+    const INDEX: &[u8] = b"<repomd/>";
+
+    fn context(up: &MockServer) -> TestContext {
+        let up = up.uri();
+        create_test_context_with_config(move |cfg| {
+            cfg.rpm.enabled = true;
+            cfg.deb.enabled = true;
+            for (format, proxies) in [("rpm", &mut cfg.rpm.proxies), ("deb", &mut cfg.deb.proxies)]
+            {
+                let url = format!("{up}/{format}/{{repo}}");
+                proxies.insert("build-*".into(), RepoProxyEntry::Simple(url));
+            }
+        })
+    }
+
+    async fn status(ctx: &TestContext, method: Method, url: &str) -> StatusCode {
+        send(&ctx.app, method, url, "").await.status()
+    }
+
+    #[tokio::test]
+    async fn a_name_a_pattern_matches_is_proxied_to_the_url_with_that_name() {
+        for (format, index, package) in FORMATS {
+            let up = MockServer::start().await;
+            for (file, body) in [(index, INDEX), (package, b"package")] {
+                Mock::given(method("GET"))
+                    .and(path(format!("/{format}/build-7/{file}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                    .expect(1)
+                    .mount(&up)
+                    .await;
+            }
+            let ctx = context(&up);
+
+            let live = format!("/{format}/build-7/{index}");
+            let resp = send(&ctx.app, Method::GET, &live, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{live}");
+            let pinned = resp.headers()["content-location"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                pinned.starts_with(&format!("/{format}/build-7/@sha256:")),
+                "{pinned}"
+            );
+            let resp = send(&ctx.app, Method::GET, &pinned, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{pinned}");
+            assert_eq!(&body_bytes(resp).await[..], INDEX);
+            assert_eq!(status(&ctx, Method::HEAD, &pinned).await, StatusCode::OK);
+
+            let package = format!("/{format}/build-7/{package}");
+            let resp = send(&ctx.app, Method::GET, &package, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{package}");
+            assert_eq!(&body_bytes(resp).await[..], b"package");
+            for (method, url) in [
+                (Method::PUT, package.clone()),
+                (Method::DELETE, package),
+                (Method::POST, format!("/{format}/build-7/-/reindex")),
+            ] {
+                assert_eq!(
+                    status(&ctx, method, &url).await,
+                    StatusCode::CONFLICT,
+                    "{url}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_no_pattern_takes_is_a_hosted_repo_and_never_reaches_the_upstream() {
+        let up = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&up)
+            .await;
+        let ctx = context(&up);
+        for (format, index, package) in FORMATS {
+            let hosted = format!("/{format}/other/{package}");
+            assert_eq!(
+                status(&ctx, Method::DELETE, &hosted).await,
+                StatusCode::NOT_FOUND
+            );
+            for repo in [
+                "other",
+                "build-%2Fa",
+                "build-%2F..%2Fa",
+                "build-..",
+                "build-%2E%2E",
+                "build-%252E%252E",
+                "build-%3Fa",
+                "build-%23a",
+                "build-%5Ca",
+                "build-%0Aa",
+                "build-*",
+            ] {
+                let url = format!("/{format}/{repo}/{index}");
+                for method in [Method::GET, Method::HEAD] {
+                    let answer = status(&ctx, method, &url).await;
+                    assert!(answer.is_client_error(), "{url}: {answer}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rate_limit_window_is_one_for_every_name_of_a_pattern() {
+        for (format, index, _) in FORMATS {
+            let up = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "17"))
+                .expect(1)
+                .mount(&up)
+                .await;
+            let ctx = context(&up);
+            for repo in ["build-1", "build-2"] {
+                let url = format!("/{format}/{repo}/{index}");
+                assert_eq!(
+                    status(&ctx, Method::GET, &url).await,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "{url}"
+                );
+            }
+        }
     }
 }
 
