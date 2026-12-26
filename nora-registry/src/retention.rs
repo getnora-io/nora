@@ -422,10 +422,11 @@ async fn collect_rpm_versions(
 
 fn rpm_sidecar_version(v: &serde_json::Value) -> SidecarVersion {
     let s = |f: &str| v.get(f).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let arch = crate::registry::rpm::listed_arch(&s("arch"), &s("sourcerpm")).to_string();
     SidecarVersion {
         package: s("name"),
-        version: format!("{}-{}.{}", s("version"), s("release"), s("arch")),
-        arch: s("arch"),
+        version: format!("{}-{}.{arch}", s("version"), s("release")),
+        arch,
         href: s("href"),
         size: v.get("size_package").and_then(|x| x.as_u64()).unwrap_or(0),
         modified: v.get("file_time").and_then(|x| x.as_u64()),
@@ -4242,6 +4243,65 @@ mod format_retention_tests {
         );
         let keys = ctx.state.storage.list("rpm/prod/").await.unwrap();
         assert_eq!(keys.iter().filter(|k| k.ends_with(".rpm")).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_rpm_keep_last_counts_source_packages_apart() {
+        let ctx = create_test_context();
+        for (v, file_time) in [("1.0", 1), ("2.0", 2)] {
+            for kind in ["src", "x86_64"] {
+                let path = format!("pkg-{v}.{kind}.rpm");
+                let uri = format!("/rpm/prod/{path}");
+                let r = send(&ctx.app, Method::PUT, &uri, build_rpm("pkg", v)).await;
+                assert_eq!(r.status(), StatusCode::CREATED);
+                let key = format!("rpm/prod/.nora-meta/{path}.json");
+                let mut record: serde_json::Value =
+                    serde_json::from_slice(&ctx.state.storage.get(&key).await.unwrap()).unwrap();
+                record["file_time"] = file_time.into();
+                if kind == "src" {
+                    record["sourcerpm"] = "".into();
+                }
+                let stored = serde_json::to_vec(&record).unwrap();
+                ctx.state.storage.put(&key, &stored).await.unwrap();
+            }
+        }
+
+        let mut groups: Vec<(String, Vec<String>)> = collect_rpm_versions(&ctx.state.storage)
+            .await
+            .unwrap_or_else(|_| panic!("rpm/ is listed"))
+            .into_iter()
+            .map(|(group, versions)| {
+                let mut names: Vec<String> = versions.into_iter().map(|v| v.name).collect();
+                names.sort();
+                (group, names)
+            })
+            .collect();
+        groups.sort();
+        let versions = |arch: &str| ["1.0", "2.0"].map(|v| format!("{v}-1.{arch}")).to_vec();
+        assert_eq!(
+            groups,
+            [
+                ("rpm:prod/src/pkg".to_string(), versions("src")),
+                ("rpm:prod/x86_64/pkg".to_string(), versions("x86_64")),
+            ]
+        );
+
+        let result = run_retention(
+            &ctx.state.storage,
+            &ctx.state.publish_locks,
+            ctx.state.signer.as_deref(),
+            &[rule("rpm", None, Some(1), None)],
+            false,
+        )
+        .await;
+        assert_eq!(result.planned, 2);
+        let mut kept = ctx.state.storage.list("rpm/prod/").await.unwrap();
+        kept.retain(|key| key.ends_with(".rpm"));
+        kept.sort();
+        assert_eq!(
+            kept,
+            ["rpm/prod/pkg-2.0.src.rpm", "rpm/prod/pkg-2.0.x86_64.rpm"]
+        );
     }
 
     /// `keep_last` counts per distribution, not per repo: a distribution's
