@@ -177,7 +177,7 @@ cd nora && cargo build --release
 | `/simple/` | PyPI (PEP 503/691) |
 | `/cargo/` | Cargo sparse index |
 | `/go/` | Go module proxy |
-| `/raw/` | Raw file storage |
+| `/raw/` | Raw file storage (hosted; proxy opt-in per path prefix: `[raw.proxies]`) |
 | `/gems/` | RubyGems |
 | `/terraform/` | Terraform providers/modules |
 | `/ansible/` | Ansible Galaxy collections |

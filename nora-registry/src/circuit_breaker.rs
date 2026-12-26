@@ -38,6 +38,13 @@ pub(crate) fn upstream_key(registry: &str, upstream_url: &str) -> String {
     format!("{registry}:{}", url.trim_end_matches('/'))
 }
 
+/// The breaker key of the upstream an operator configured under `name` (a `[raw.proxies]` prefix):
+/// `"raw:github"`. The key is a label on `/metrics`, so it names the upstream by the name already
+/// in request paths, never by its URL.
+pub(crate) fn named_key(registry: &str, name: &str) -> String {
+    format!("{registry}:{name}")
+}
+
 /// The format part of a breaker key: `"pypi:https://…"` → `"pypi"`, `"npm"` → `"npm"`.
 fn registry_of(key: &str) -> &str {
     key.split_once(':').map_or(key, |(registry, _)| registry)
@@ -45,7 +52,7 @@ fn registry_of(key: &str) -> &str {
 
 /// Breaker keys whose `nora_circuit_breaker_state` series is exported at
 /// startup (#441): one per configured upstream for the formats keyed per
-/// upstream (Docker, PyPI, npm, Maven, Composer), the format name for every other format, and for
+/// upstream (Docker, PyPI, npm, Maven, Composer, and Raw by prefix name), the format name for every other format, and for
 /// NuGet also its search and autocomplete hosts. A format
 /// keyed per upstream gets no format-named series — it would sit at 0 (closed)
 /// forever while the real state moves on the per-upstream series.
@@ -88,6 +95,13 @@ pub(crate) fn initial_gauge_keys(config: &crate::config::Config) -> Vec<String> 
                     .iter()
                     .map(|up| upstream_key(rt.as_str(), up.url())),
             ),
+            RegistryType::Raw => keys.extend(
+                config
+                    .raw
+                    .proxies
+                    .keys()
+                    .map(|prefix| named_key(rt.as_str(), prefix)),
+            ),
             // The package source under the format's key, search and autocomplete under the
             // keys of their own hosts.
             RegistryType::Nuget => keys.extend([
@@ -114,6 +128,9 @@ pub(crate) fn initial_gauge_keys(config: &crate::config::Config) -> Vec<String> 
 pub(crate) struct BreakerScope<'a> {
     registry: RegistryType,
     upstream: Option<&'a str>,
+    /// The operator's name for the upstream ([`BreakerScope::named`]): the key is
+    /// [`named_key`], and `upstream` is unset.
+    named: Option<&'a str>,
     window: Option<&'a str>,
 }
 
@@ -123,6 +140,19 @@ impl<'a> BreakerScope<'a> {
         Self {
             registry,
             upstream: Some(upstream_url),
+            named: None,
+            window: None,
+        }
+    }
+
+    /// The breaker of the upstream configured under `name` of `registry` (a `[raw.proxies]`
+    /// prefix): one breaker per upstream, keyed [`named_key`], so its URL is not a `/metrics`
+    /// label.
+    pub(crate) fn named(registry: RegistryType, name: &'a str) -> Self {
+        Self {
+            registry,
+            upstream: None,
+            named: Some(name),
             window: None,
         }
     }
@@ -137,6 +167,7 @@ impl<'a> BreakerScope<'a> {
         Self {
             registry,
             upstream: None,
+            named: None,
             window: Some(upstream_url),
         }
     }
@@ -148,9 +179,10 @@ impl<'a> BreakerScope<'a> {
 
     /// The breaker key.
     pub(crate) fn key(&self) -> Cow<'static, str> {
-        match self.upstream {
-            Some(url) => Cow::Owned(upstream_key(self.registry.as_str(), url)),
-            None => Cow::Borrowed(self.registry.as_str()),
+        match (self.named, self.upstream) {
+            (Some(name), _) => Cow::Owned(named_key(self.registry.as_str(), name)),
+            (None, Some(url)) => Cow::Owned(upstream_key(self.registry.as_str(), url)),
+            (None, None) => Cow::Borrowed(self.registry.as_str()),
         }
     }
 
@@ -169,6 +201,7 @@ impl From<RegistryType> for BreakerScope<'_> {
         Self {
             registry,
             upstream: None,
+            named: None,
             window: None,
         }
     }
@@ -1262,8 +1295,8 @@ mod tests {
         assert!(cb.health_snapshot("py").is_none(), "format matched whole");
     }
 
-    /// Startup series: per configured upstream for Docker, PyPI, npm, Maven and Composer, the format
-    /// name for the rest — never a format-named series that cannot move.
+    /// Startup series: per configured upstream for Docker, PyPI, npm, Maven, Composer and Raw, the
+    /// format name for the rest — never a format-named series that cannot move.
     #[test]
     fn initial_gauge_keys_follow_the_breaker_keys() {
         let mut config = crate::config::Config::default();
@@ -1280,7 +1313,16 @@ mod tests {
             prefix: None,
             namespaces: Vec::new(),
         }];
+        config.raw.proxies.insert(
+            "hashicorp".into(),
+            crate::config::RepoProxyEntry::Simple("https://releases.hashicorp.com/".into()),
+        );
         let keys = initial_gauge_keys(&config);
+        assert!(keys.contains(&"raw:hashicorp".to_string()));
+        assert!(
+            !keys.iter().any(|k| k.contains("releases.hashicorp.com")),
+            "a raw upstream is exported by its prefix, not its URL: {keys:?}"
+        );
         assert!(keys.contains(&"pypi:https://pypi.org/simple".to_string()));
         assert!(keys.contains(&"docker:https://registry-1.docker.io".to_string()));
         assert!(keys.contains(&"npm:https://registry.npmjs.org".to_string()));
@@ -1304,7 +1346,8 @@ mod tests {
                 || k == "docker"
                 || k == "npm"
                 || k == "maven"
-                || k == "composer"),
+                || k == "composer"
+                || k == "raw"),
             "{keys:?}"
         );
     }

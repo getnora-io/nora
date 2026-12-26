@@ -2776,9 +2776,9 @@ mod mount_points {
         assert!(!html.contains("registry.npmjs.org"), "no address");
     }
 
-    /// Point `reg`'s upstream at `url`; `false` for a format with no upstream. The match is
-    /// exhaustive, so a new format has to say here how it proxies.
-    fn give_upstream(c: &mut crate::config::Config, reg: RegistryType, url: &str) -> bool {
+    /// Point `reg`'s upstream at `url`. The match is exhaustive, so a new format has to say here
+    /// how it proxies.
+    fn give_upstream(c: &mut crate::config::Config, reg: RegistryType, url: &str) {
         use crate::config::{DockerUpstream, MavenProxyEntry, RepoProxyEntry};
         let url = url.to_string();
         match reg {
@@ -2797,7 +2797,11 @@ mod mount_points {
             RegistryType::Cargo => c.cargo.proxy = Some(url),
             RegistryType::PyPI => c.pypi.proxy = Some(url),
             RegistryType::Go => c.go.proxy = Some(url),
-            RegistryType::Raw => return false,
+            RegistryType::Raw => {
+                c.raw
+                    .proxies
+                    .insert("github".into(), RepoProxyEntry::Simple(url));
+            }
             RegistryType::Gems => c.gems.proxy = Some(url),
             RegistryType::Terraform => c.terraform.proxy = Some(url),
             RegistryType::Ansible => c.ansible.proxy = Some(url),
@@ -2818,29 +2822,27 @@ mod mount_points {
             RegistryType::Composer => c.composer.proxy = Some(url),
             RegistryType::HuggingFace => c.hf.proxy = Some(url),
         }
-        true
     }
 
-    /// Each format alone, with an upstream where it has one: without authentication the
+    /// Each format alone, with an upstream: without authentication the
     /// dashboard says the upstream is hidden; signed in, the address shows, credentials cut.
     #[tokio::test]
     async fn every_format_with_an_upstream_reports_it() {
         for reg in RegistryType::all().iter().copied() {
             let url = format!("https://ci-bot:s3cr3t@up-{}.example/x", reg.as_str());
-            let mut proxies = false;
             let only = vec![reg.as_str().to_string()];
             let open = create_test_context_with_config(|c| {
                 c.registries = Some(RegistriesSection {
                     enable: Some(EnableSpec::List(only.clone())),
                 });
-                proxies = give_upstream(c, reg, &url);
+                give_upstream(c, reg, &url);
             });
             let json: serde_json::Value =
                 serde_json::from_str(&get(&open, "/api/ui/dashboard", None).await).unwrap();
             let m = mount(&json, reg.display_name());
             assert_eq!(
                 m["proxy_hidden"],
-                proxies,
+                true,
                 "{}: hidden without auth",
                 reg.as_str()
             );
@@ -2869,13 +2871,12 @@ mod mount_points {
                 reg.as_str()
             );
             let host = format!("up-{}.example", reg.as_str());
-            assert_eq!(
+            assert!(
                 m["proxy_upstreams"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .any(|u| u.as_str().unwrap().contains(&host)),
-                proxies,
                 "{}: the address shows",
                 reg.as_str()
             );
