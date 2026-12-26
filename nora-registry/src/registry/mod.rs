@@ -186,7 +186,7 @@ pub(crate) async fn read_json_sidecars<T: serde::de::DeserializeOwned>(
         .list(prefix)
         .await
         .map_err(|e| format!("list sidecars: {}", e.operator_detail()))?;
-    futures::stream::iter(keys)
+    futures::stream::iter(keys.into_iter().filter(|key| key.ends_with(".json")))
         .map(|key| async move {
             let data = storage
                 .get(&key)

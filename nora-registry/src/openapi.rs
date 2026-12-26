@@ -1094,8 +1094,8 @@ pub async fn conan_recipe_file() {}
         ("repo" = String, Path, description = "Repository name")
     ),
     responses(
-        (status = 200, description = "repomd.xml referencing primary/filelists/other metadata. For a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
-            ("Content-Location" = String, description = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml (proxied repo only)")
+        (status = 200, description = "repomd.xml referencing primary/filelists/other metadata. Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml")
         )),
         (status = 404, description = "Repository not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
@@ -1103,34 +1103,34 @@ pub async fn conan_recipe_file() {}
 )]
 pub async fn rpm_repomd() {}
 
-/// Proxied repo: repomd.xml as it was when its sha256 was served
+/// repomd.xml as it was when its sha256 was served
 #[utoipa::path(
     get,
     path = "/rpm/{repo}/@sha256:{digest}/repodata/repomd.xml",
     tag = "rpm",
     params(
-        ("repo" = String, Path, description = "Proxied repository name"),
+        ("repo" = String, Path, description = "Repository name"),
         ("digest" = String, Path, description = "sha256 of a repomd.xml NORA served, 64 lowercase hex")
     ),
     responses(
         (status = 200, description = "The kept repomd.xml, unchanged; every file it names is stored. Cache-Control: max-age=31536000, immutable"),
         (status = 400, description = "Malformed digest"),
-        (status = 404, description = "NORA kept no repomd.xml with this sha256"),
+        (status = 404, description = "NORA kept no repomd.xml with this sha256; for a hosted repo also: a file it names is not stored"),
         (status = 500, description = "The kept copy does not match its sha256"),
-        (status = 502, description = "A file the index names could not be fetched or stored; the files stored so far stay, so a retry goes on from there"),
-        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 502, description = "Proxied repo: a file the index names could not be fetched or stored; the files stored so far stay, so a retry goes on from there"),
+        (status = 503, description = "Proxied repo: upstream circuit breaker open"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
 pub async fn rpm_pinned_repomd() {}
 
-/// Proxied repo: any other path under a pinned repomd.xml
+/// Any other path under a pinned repomd.xml
 #[utoipa::path(
     get,
     path = "/rpm/{repo}/@sha256:{digest}/{path}",
     tag = "rpm",
     params(
-        ("repo" = String, Path, description = "Proxied repository name"),
+        ("repo" = String, Path, description = "Repository name"),
         ("digest" = String, Path, description = "sha256 of a repomd.xml, 64 lowercase hex"),
         ("path" = String, Path, description = "Package or repodata path")
     ),
@@ -1154,7 +1154,7 @@ pub async fn rpm_pinned_download() {}
     ),
     responses(
         (status = 201, description = "Package stored and repodata regenerated"),
-        (status = 400, description = "Invalid path or not a valid RPM", body = ErrorResponse),
+        (status = 400, description = "Invalid path (a first segment of @sha256: too) or not a valid RPM", body = ErrorResponse),
         (status = 413, description = "File exceeds rpm.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1189,7 +1189,7 @@ pub async fn rpm_download() {}
     ),
     responses(
         (status = 204, description = "Package deleted and repodata regenerated"),
-        (status = 400, description = "Invalid path", body = ErrorResponse),
+        (status = 400, description = "Invalid path (a first segment of @sha256: too)", body = ErrorResponse),
         (status = 404, description = "Package not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1264,13 +1264,13 @@ pub async fn deb_release() {}
 )]
 pub async fn deb_dist_release() {}
 
-/// Proxied repo: InRelease as it was when its sha256 was served
+/// InRelease as it was when its sha256 was served
 #[utoipa::path(
     get,
     path = "/deb/{repo}/@sha256:{digest}/dists/{distribution}/InRelease",
     tag = "deb",
     params(
-        ("repo" = String, Path, description = "Proxied repository name"),
+        ("repo" = String, Path, description = "Repository name; a hosted repo must be signed"),
         ("digest" = String, Path, description = "sha256 of an InRelease NORA served at this path, 64 lowercase hex"),
         ("distribution" = String, Path, description = "Distribution (suite) name")
     ),
@@ -1284,23 +1284,23 @@ pub async fn deb_dist_release() {}
 )]
 pub async fn deb_pinned_inrelease() {}
 
-/// Proxied repo: any other path under a pinned InRelease
+/// Any other path under a pinned InRelease
 #[utoipa::path(
     get,
     path = "/deb/{repo}/@sha256:{digest}/{path}",
     tag = "deb",
     params(
-        ("repo" = String, Path, description = "Proxied repository name"),
+        ("repo" = String, Path, description = "Repository name; a hosted repo must be signed"),
         ("digest" = String, Path, description = "sha256 of an InRelease, 64 lowercase hex"),
         ("path" = String, Path, description = "Package or index path")
     ),
     responses(
         (status = 200, description = "An index file the kept InRelease lists in its SHA256 section: the bytes with that sha256, Cache-Control: max-age=31536000, immutable. Any other path: the answer of GET /deb/{repo}/{path}"),
         (status = 400, description = "Malformed digest or empty path"),
-        (status = 404, description = "File not found; Release and Release.gpg are always 404, apt uses InRelease"),
+        (status = 404, description = "File not found; Release and Release.gpg are always 404, apt uses InRelease. Hosted repo: a listed index file with no copy that matches"),
         (status = 500, description = "The kept InRelease does not match its sha256"),
-        (status = 502, description = "A listed index file could not be fetched, did not match its sha256, or could not be stored"),
-        (status = 503, description = "Upstream circuit breaker open"),
+        (status = 502, description = "Proxied repo: a listed index file could not be fetched, did not match its sha256, or could not be stored"),
+        (status = 503, description = "Proxied repo: upstream circuit breaker open"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
@@ -1319,7 +1319,7 @@ pub async fn deb_pinned_download() {}
     ),
     responses(
         (status = 201, description = "Package stored and indexes regenerated"),
-        (status = 400, description = "Invalid path, placement, or not a valid deb", body = ErrorResponse),
+        (status = 400, description = "Invalid path (a first segment of @sha256: too), placement, or not a valid deb", body = ErrorResponse),
         (status = 413, description = "File exceeds deb.max_file_size"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
@@ -1336,8 +1336,8 @@ pub async fn deb_upload() {}
         ("path" = String, Path, description = "Package or index path")
     ),
     responses(
-        (status = 200, description = "File content. For an InRelease of a proxied repo, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
-            ("Content-Location" = String, description = "/deb/{repo}/@sha256:{digest}/{path} (InRelease of a proxied repo only)")
+        (status = 200, description = "File content. For an InRelease, Content-Location names its pinned path when NORA kept this copy by its sha256", headers(
+            ("Content-Location" = String, description = "/deb/{repo}/@sha256:{digest}/{path} (InRelease only)")
         )),
         (status = 404, description = "File not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
@@ -1356,7 +1356,7 @@ pub async fn deb_download() {}
     ),
     responses(
         (status = 204, description = "Package deleted and indexes regenerated"),
-        (status = 400, description = "Invalid path", body = ErrorResponse),
+        (status = 400, description = "Invalid path (a first segment of @sha256: too)", body = ErrorResponse),
         (status = 404, description = "Package not found"),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )

@@ -342,26 +342,29 @@ upstream's signatures) is served verbatim within `rpm.metadata_ttl` seconds
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages, rebuilds + re-signs repodata |
 | Upstream proxy | Full | Per-repo pull-through via `[rpm.proxies]`; digest quarantine via `[curation.rpm]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `rpm.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `rpm.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. dnf (Fedora 41) makes its four attempts at once either way and names the status; NORA asks the upstream once for all of them (measured through NORA). `rpm.upstream_429_retryable = false` (`NORA_RPM_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror rpm --repo <name> [--arch x86_64,noarch]` warms the full package set |
-| Pinned repo state (proxied repo) | Full | `/rpm/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `repomd.xml` with that sha256. See below |
+| Pinned repo state | Full | `/rpm/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `repomd.xml` with that sha256, for a proxied and a hosted repo. See below |
 | sqlite metadata (`*_db`) | — | XML metadata only (all modern dnf/yum versions) |
 | Delta RPMs (`prestodelta`) | — | Not generated |
 | Module metadata (`modules.yaml`) | — | Not generated |
 
-Pinned repo state (proxied repos only). Each `repodata/repomd.xml` NORA serves for a
-proxied repo is kept by its sha256, and a repodata file whose name starts with its own
-sha256 is read from the store with no upstream request. A client that pins a repo state:
+Pinned repo state. Each `repodata/repomd.xml` NORA serves to a `GET` is kept by its sha256,
+and for a proxied repo a repodata file whose name starts with its own sha256 is read from the
+store with no upstream request. A client that pins a repo state:
 
 1. Gets `/rpm/{repo}/repodata/repomd.xml`. The answer names the pinned path in
    `Content-Location: /rpm/{repo}/@sha256:{digest}/repodata/repomd.xml` when NORA kept that
-   copy (or computes the sha256 of the body itself).
+   copy (or computes the sha256 of the body itself). `HEAD` keeps no copy and names no pin.
 2. Uses `baseurl=http://nora:4000/rpm/{repo}/@sha256:{digest}/`.
 
 `GET /rpm/{repo}/@sha256:{digest}/repodata/repomd.xml`:
 
 - `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. Each
-  file this index names is stored; a missing one was fetched from the upstream and stored first.
-- `404`: NORA never served a `repomd.xml` with this sha256.
-- `502`: a file the index names could not be fetched or stored (an upstream `404` too). The
+  file this index names is stored; for a proxied repo, a missing one was fetched from the
+  upstream and stored first.
+- `404`: NORA never served a `repomd.xml` with this sha256. For a hosted repo also: a file
+  the index names is not stored.
+- `500`: the kept copy does not match its sha256.
+- `502` (proxied repo): a file the index names could not be fetched or stored (an upstream `404` too). The
   files stored before the failure stay, so the next request goes on from there. Also `502`,
   with nothing fetched: the index is not one well-formed XML document with a `repomd` root, an
   element in it has an `xml:base`, or one of its `<location>` elements has no `href` or names a
@@ -378,6 +381,12 @@ Every other path under the pin is the answer of the same path without it.
   request for it, so ask for the pinned index soon after NORA served it: a file the upstream
   has since removed and NORA never stored is `502`.
 - Nothing is pruned: kept `repomd.xml` copies and old repodata files stay in storage (#1412).
+  A rebuild of a hosted repo prunes no repodata file that a kept `repomd.xml` names.
+- Hosted repo: a pin holds the index and the repodata files it names, not the packages. A
+  package is the current one: a package deleted or replaced since is `404` or the new bytes.
+- Hosted repo: a state is kept when a client reads its `repomd.xml` with `GET`. A state that
+  nobody read has no pin. The first read of a state waits for a publish of the repo in progress.
+- An upload or a delete whose path starts with `@sha256:` is `400`.
 
 Publish: `curl -u user:pass -T pkg.rpm http://nora:4000/rpm/myrepo/pkg.rpm`
 
@@ -428,21 +437,24 @@ InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 | `InRelease` (clearsigned) / `Release.gpg` (detached) | Full | Signed on every regeneration (per distribution in the structured layout); verify via `signed-by` |
 | Public key (`pubkey.gpg`) | Full | Armored, for the `signed-by` keyring; key auto-generated at first boot |
 | Reconcile (`POST {repo}/-/reindex`) | Full | Heals out-of-band storage changes: drops orphan metadata, adopts added packages (into the flat layout — placement is upload-time intent), rebuilds + re-signs indexes |
-| by-hash | — | Not generated for a hosted repo; index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
+| by-hash | Partial | A signed hosted repo stores `by-hash/SHA256/{sha256}` copies of the index files of each `InRelease` it keeps for a pin, and does not say `Acquire-By-Hash`; index files are served `Cache-Control: no-cache`. A proxied repo serves the upstream's by-hash files from the store (see below) |
 | Translations / Contents indexes | — | Not generated (proxied repos pass them through) |
 | Upstream proxy | Full | Per-repo pull-through via `[deb.proxies]`; digest quarantine via `[curation.deb]`. A package is never held in memory to read or serve it: a missing one is downloaded whole to a temp file, stored, then streamed from storage with its pin checked, and parallel requests for it share one download. A package above `deb.max_file_size` is 413 and not stored; a package the store refuses to write is served from the downloaded file. If the temp file cannot be created, the package is streamed from the upstream and not stored, and the stream breaks off at `deb.max_file_size`; with digest quarantine on, that request is 500. An upstream `429` for a file NORA holds no copy of is answered `429` with `Retry-After`, and that upstream is not asked again until then; a stale metadata copy is still served. The window is each configured upstream's, so a rate limit on one repo's mirror does not answer for another repo; the circuit breaker stays one for the format. apt (2.6, 2.8) retries the `429` three times, 1, 2 and 4 seconds apart, and fails at once on a `404` (measured through NORA). `deb.upstream_429_retryable = false` (`NORA_DEB_UPSTREAM_429_RETRYABLE`) answers `404`, as 1.4.14 did (#1325) |
 | Offline mirror | Full | `nora mirror deb --repo <name> [--dist <dist>] [--component main] [--arch amd64]` warms the full package set |
-| Pinned repo state (proxied repo) | Full | `/deb/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `InRelease` with that sha256. See below |
+| Pinned repo state | Full | `/deb/{repo}/@sha256:{digest}/` serves the repo as it was when NORA served the `InRelease` with that sha256, for a proxied and a signed hosted repo. See below |
 
-Pinned repo state (proxied repos only). Each `InRelease` NORA serves for a proxied repo is
-kept by its sha256 and its path, and an index file named `by-hash/{algorithm}/{hash}` is read
-from the store with no upstream request; under `SHA256`, fetched bytes that do not match the
-name are `502` and not stored. A client that pins a repo state:
+Pinned repo state. Each `InRelease` NORA serves to a `GET` is kept by its sha256 and its
+path. For a proxied repo, an index file named `by-hash/{algorithm}/{hash}` is read from the
+store with no upstream request; under `SHA256`, fetched bytes that do not match the name are
+`502` and not stored. For a hosted repo, the first keep of a state also stores a
+`by-hash/SHA256/{sha256}` copy of each index file the `InRelease` lists whose stored bytes
+match. A client that pins a repo state:
 
 1. Gets `/deb/{repo}/dists/{suite}/InRelease` (`/deb/{repo}/InRelease` for a flat repo). The
    answer names the pinned path in
    `Content-Location: /deb/{repo}/@sha256:{digest}/dists/{suite}/InRelease` when NORA kept
-   that copy (or computes the sha256 of the body itself).
+   that copy (or computes the sha256 of the body itself). `HEAD` keeps no copy and names no
+   pin.
 2. Uses `deb http://nora:4000/deb/{repo}/@sha256:{digest} {suite} main` (flat:
    `deb http://nora:4000/deb/{repo}/@sha256:{digest} ./`).
 
@@ -455,9 +467,10 @@ name are `502` and not stored. A client that pins a repo state:
 
 An index file that the kept `InRelease` lists in its `SHA256` section is served with the
 listed sha256, never other bytes: from the stored `by-hash/SHA256/{sha256}` copy, else from the
-stored current copy when it still matches, else from the upstream (at `by-hash/SHA256/{sha256}`
-when the `InRelease` says `Acquire-By-Hash: yes`, else at its fixed name). Bytes that do not
-match are `502` and not stored. Every other path under the pin is the answer of the same path
+stored current copy when it still matches, else, for a proxied repo, from the upstream (at
+`by-hash/SHA256/{sha256}` when the `InRelease` says `Acquire-By-Hash: yes`, else at its fixed
+name). Bytes that do not match are `502` and not stored. For a hosted repo a listed file with
+no matching copy is `404`. Every other path under the pin is the answer of the same path
 without it. `HEAD` of the pinned `InRelease` and of a listed file answers from the store and
 fetches nothing. Limits:
 
@@ -473,7 +486,14 @@ fetches nothing. Limits:
 - A pin holds what NORA has stored. A listed index file is fetched the first time it is asked
   for, so a client that pins a state reads it soon after NORA served the `InRelease`.
 - Nothing is pruned (#1412): kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
-  eviction leaves by-hash files.
+  eviction leaves by-hash files. A rebuild of a hosted repo deletes no by-hash file that a kept
+  `InRelease` names.
+- Hosted repo: a pin holds the `InRelease` and the index files it lists, not the packages. A
+  package is the current one: a package deleted or replaced since is `404` or the new bytes.
+- Hosted repo: a state is kept when a client reads its `InRelease` with `GET`. A state that
+  nobody read has no pin. The first read of a state waits for a publish of the repo in progress.
+- An unsigned hosted repo (`signing.enabled = false`) has no `InRelease`, so it has no pin.
+- An upload or a delete whose path starts with `@sha256:` is `400`.
 
 Publish (flat): `curl -u user:pass -T pkg.deb http://nora:4000/deb/myrepo/pkg.deb`
 
