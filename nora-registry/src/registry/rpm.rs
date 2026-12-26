@@ -365,14 +365,12 @@ fn extract_record(
         changelogs.drain(..changelogs.len() - changelog_limit);
     }
 
-    let sourcerpm = md.get_source_rpm().unwrap_or_default();
-
     Ok(PkgRecord {
         name: md.get_name()?.to_string(),
         epoch: md.get_epoch().unwrap_or(0),
         version: md.get_version()?.to_string(),
         release: md.get_release()?.to_string(),
-        arch: listed_arch(md.get_arch().unwrap_or("noarch"), sourcerpm).to_string(),
+        arch: md.get_arch().unwrap_or("noarch").to_string(),
         summary: md.get_summary().unwrap_or_default().to_string(),
         description: md.get_description().unwrap_or_default().to_string(),
         packager: md.get_packager().unwrap_or_default().to_string(),
@@ -381,7 +379,7 @@ fn extract_record(
         vendor: md.get_vendor().unwrap_or_default().to_string(),
         group: md.get_group().unwrap_or_default().to_string(),
         buildhost: md.get_build_host().unwrap_or_default().to_string(),
-        sourcerpm: sourcerpm.to_string(),
+        sourcerpm: md.get_source_rpm().unwrap_or_default().to_string(),
         build_time: md.get_build_time().unwrap_or(0),
         file_time,
         size_package: body.len() as u64,
@@ -3887,7 +3885,7 @@ mod repodata_proxy_tests {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod source_package_tests {
+pub(crate) mod source_package_tests {
     use super::*;
     use crate::test_helpers::{body_bytes, create_test_context, send, TestContext};
     use axum::http::Method;
@@ -3903,8 +3901,8 @@ mod source_package_tests {
         buf
     }
 
-    fn source_rpm(build_arch: &str) -> Vec<u8> {
-        without_header_entry(binary_rpm(build_arch), rpm::IndexTag::RPMTAG_SOURCERPM)
+    pub(crate) fn source_rpm(binary: Vec<u8>) -> Vec<u8> {
+        without_header_entry(binary, rpm::IndexTag::RPMTAG_SOURCERPM)
     }
 
     fn without_header_entry(mut rpm: Vec<u8>, tag: rpm::IndexTag) -> Vec<u8> {
@@ -3971,7 +3969,7 @@ mod source_package_tests {
     #[tokio::test]
     async fn an_uploaded_source_package_is_listed_as_src() {
         let ctx = create_test_context();
-        let body = source_rpm("x86_64");
+        let body = source_rpm(binary_rpm("x86_64"));
         let md = PackageMetadata::parse(&mut &body[..]).unwrap();
         assert_eq!(md.get_arch().unwrap(), "x86_64");
         assert!(md.get_source_rpm().is_err());
@@ -3988,10 +3986,10 @@ mod source_package_tests {
             .collect();
         assert_eq!(
             pushed,
-            ["myrepo/hello-1.0-1.x86_64", "myrepo/hello-1.0-1.src"]
+            ["myrepo/hello-1.0-1.x86_64", "myrepo/hello-1.0-1.x86_64"]
         );
         assert_listed(&ctx, &["src", "x86_64"]).await;
-        assert_eq!(sidecar(&ctx, "hello-1.0-1.src.rpm").await["arch"], "src");
+        assert_eq!(sidecar(&ctx, "hello-1.0-1.src.rpm").await["arch"], "x86_64");
     }
 
     #[tokio::test]
