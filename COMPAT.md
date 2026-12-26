@@ -472,6 +472,7 @@ remove_empty = true
   directly to storage, see Reconcile) stays.
 - The next upload to the same name makes the repo again.
 - `nora retention-plan` and a run with `retention.dry_run = true` name the repos and remove nothing.
+- A removal that fails is named in the failures of the run, and the next run removes the rest.
 - `remove_empty` applies to rpm and deb. On a rule for another registry it does nothing, and NORA
   warns about it at startup.
 

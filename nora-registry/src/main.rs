@@ -391,6 +391,9 @@ fn retention_applied_detail(result: &retention::RetentionResult) -> String {
                 format!(" delete_failed={registry}:{name}@{version}")
             }
             retention::FailedStep::Rebuild { repo } => format!(" rebuild_failed={registry}/{repo}"),
+            retention::FailedStep::RemoveRepository { repo, .. } => {
+                format!(" remove_failed={registry}/{repo}")
+            }
         });
     }
     detail
@@ -6676,6 +6679,58 @@ mod cleanup_pass_tests {
             serde_json::from_str(std::fs::read_to_string(path).unwrap().trim()).unwrap();
         assert_eq!(entry["action"], "retention-apply");
         assert_eq!(entry["artifact"], "0 versions, 1 empty repositories");
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_could_not_remove_an_empty_repository_names_it() {
+        let audit_dir = tempfile::tempdir().unwrap();
+        let (storage, outage) = test_helpers::outage_storage();
+        for key in [
+            "rpm/myrepo/repodata/a.xml.gz",
+            "rpm/myrepo/repodata/repomd.xml",
+        ] {
+            storage.put(key, b"x").await.unwrap();
+        }
+        outage.fail_delete_of("rpm/myrepo/repodata/repomd.xml");
+        let rules = [config::RetentionRule {
+            registry: "rpm".to_string(),
+            name_glob: None,
+            keep_last: None,
+            older_than_days: None,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            remove_empty: true,
+        }];
+        let audit = AuditLog::new(
+            audit_dir.path().to_str().unwrap(),
+            audit::AuditMode::File,
+            supervise::recorded_exit(),
+        );
+        let result = retention_pass(
+            &storage,
+            &locks(),
+            &RepoIndex::new(),
+            None,
+            retention::hosted(&rules, false),
+            &audit,
+        )
+        .await;
+        let (complete, line) = retention_done_line(&result);
+        assert!(!complete, "{line}");
+        for says in [
+            "0 versions, 1 keys",
+            "failed: removal of empty repository rpm/myrepo at rpm/myrepo/repodata/repomd.xml",
+        ] {
+            assert!(line.contains(says), "lacks {says:?}: {line}");
+        }
+        let path = audit.path().clone();
+        audit.shutdown().await;
+        let entry: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        assert_eq!(entry["action"], "retention-apply");
+        let detail = entry["detail"].as_str().unwrap();
+        assert!(detail.starts_with("keys=1 "), "{detail}");
+        assert!(detail.ends_with(" remove_failed=rpm/myrepo"), "{detail}");
     }
 
     #[test]

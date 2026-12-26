@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use tracing::info;
 
 use super::{
-    find_matching_rule, listing_failed, rule_may_cover, DeletionPlan, ListingFailed, RetentionRun,
-    Skipped,
+    find_matching_rule, listing_failed, rule_may_cover, DeletionPlan, FailedStep, Failure,
+    ListingFailed, RetentionRun, Skipped,
 };
 use crate::{
     config::{RepoProxyEntry, RetentionRule},
@@ -18,12 +18,19 @@ use crate::{
 pub(super) struct EmptyRepositories {
     pub names: Vec<String>,
     pub deleted_keys: usize,
+    pub failures: Vec<Failure>,
 }
 
 enum Removal {
-    Done { keys: usize },
+    Done {
+        keys: usize,
+    },
     HoldsPackage,
-    Failed(StorageError),
+    Failed {
+        keys: usize,
+        key: String,
+        error: StorageError,
+    },
 }
 
 struct Hosting<'a> {
@@ -119,8 +126,13 @@ impl Hosting<'_> {
                     empty.names.push(name);
                 }
                 Removal::HoldsPackage => {}
-                Removal::Failed(e) => {
-                    tracing::error!(repository = %name, error = %e, "retention: empty repository not removed whole — the next run removes the rest");
+                Removal::Failed { keys, key, error } => {
+                    empty.deleted_keys += keys;
+                    empty.failures.push(Failure {
+                        registry: self.registry,
+                        step: FailedStep::RemoveRepository { repo, key },
+                        error: error.to_string(),
+                    });
                 }
             }
         }
@@ -176,13 +188,21 @@ impl Hosting<'_> {
         {
             return Ok(Removal::HoldsPackage);
         }
-        for key in &keys {
-            match storage.delete(key).await {
-                Ok(()) | Err(StorageError::NotFound) => {}
-                Err(e) => return Ok(Removal::Failed(e)),
+        let mut deleted = 0;
+        for key in keys {
+            match storage.delete(&key).await {
+                Ok(()) => deleted += 1,
+                Err(StorageError::NotFound) => {}
+                Err(error) => {
+                    return Ok(Removal::Failed {
+                        keys: deleted,
+                        key,
+                        error,
+                    })
+                }
             }
         }
-        Ok(Removal::Done { keys: keys.len() })
+        Ok(Removal::Done { keys: deleted })
     }
 
     fn may_remove(&self, rules: &[RetentionRule], repo: &str) -> bool {
@@ -609,6 +629,50 @@ mod tests {
             );
             if !matches!(layout, Layout::DebDists) {
                 assert_ne!(layout.read_index(&ctx, REPO).await, full, "{layout:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn whichever_key_the_store_refuses_the_removal_is_named_and_the_next_run_ends_it() {
+        for layout in LAYOUTS {
+            let (storage, outage) = outage_storage();
+            let ctx = create_test_context_with_storage(storage);
+            layout.emptied(&ctx, REPO).await;
+            let keys = layout.keys(&ctx, REPO).await;
+            assert!(keys.len() > 1, "{layout:?} {keys:?}");
+
+            for refused in keys {
+                layout.emptied(&ctx, REPO).await;
+                let before = layout.keys(&ctx, REPO).await.len();
+                outage.fail_delete_of(&refused);
+                let rules = [layout.rule(None)];
+
+                let result = retain(&ctx, hosted(&rules, false)).await;
+
+                assert!(!result.is_complete(), "{layout:?} {refused}");
+                assert_eq!(result.empty_repositories, [""; 0], "{layout:?} {refused}");
+                let failed: Vec<_> = result
+                    .failures
+                    .iter()
+                    .map(|f| (f.registry.as_str(), f.step.clone()))
+                    .collect();
+                let step = FailedStep::RemoveRepository {
+                    repo: REPO.to_string(),
+                    key: refused.clone(),
+                };
+                assert_eq!(failed, [(layout.registry(), step)], "{layout:?}");
+                let left = layout.keys(&ctx, REPO).await;
+                assert!(left.contains(&refused), "{layout:?} {refused}");
+                assert_eq!(result.deleted_keys, before - left.len(), "{layout:?}");
+
+                outage.end();
+                let next = retain(&ctx, hosted(&rules, false)).await;
+
+                assert!(next.is_complete(), "{layout:?} {:?}", next.failures);
+                assert_eq!(next.empty_repositories, [layout.name(REPO)]);
+                assert_eq!(next.deleted_keys, left.len(), "{layout:?} {refused}");
+                assert_eq!(layout.keys(&ctx, REPO).await, [""; 0], "{layout:?}");
             }
         }
     }

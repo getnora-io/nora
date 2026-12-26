@@ -211,6 +211,40 @@ fn a_failed_delete_is_named_and_fails_the_run() {
     assert_eq!(code, Some(1), "stdout:\n{stdout}");
 }
 
+#[test]
+fn an_empty_repository_that_cannot_be_removed_is_named_and_fails_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let index = put(&data, "rpm/gone/repodata/repomd.xml", None);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[retention]\nenabled = true\n\n\
+         [[retention.rules]]\nregistry = \"rpm\"\nremove_empty = true\n",
+    )
+    .unwrap();
+    let closed = index.parent().unwrap();
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (code, stdout) = apply(dir.path(), &data);
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(index.exists(), "stdout:\n{stdout}");
+    for says in [
+        "Failed steps:       1",
+        "removal of empty repository rpm/gone at rpm/gone/repodata/repomd.xml",
+    ] {
+        assert!(stdout.contains(says), "stdout lacks {says:?}:\n{stdout}");
+    }
+    assert!(!stdout.contains("rpm:gone — empty repository"), "{stdout}");
+    let audit = std::fs::read_to_string(data.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("remove_failed=rpm/gone"), "{audit}");
+    assert_eq!(code, Some(1), "stdout:\n{stdout}");
+
+    let (code, stdout) = apply(dir.path(), &data);
+    assert!(stdout.contains("rpm:gone — empty repository"), "{stdout}");
+    assert!(!index.exists(), "stdout:\n{stdout}");
+    assert_eq!(code, Some(0), "stdout:\n{stdout}");
+}
+
 /// Every key the store started with is still there.
 fn all_kept(data: &Path) -> Vec<String> {
     let mut gone = Vec::new();
