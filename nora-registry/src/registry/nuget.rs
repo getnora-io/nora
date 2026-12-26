@@ -4532,13 +4532,16 @@ async fn stored_as(
 ) -> Result<bool, CommitError> {
     use sha2::Digest as _;
     use tokio::io::AsyncReadExt as _;
-    let (_, pin, mut reader) = match storage.get_reader(key).await {
+    let (_, recorded, mut reader) = match storage.get_reader(key).await {
         Ok(reader) => reader,
         Err(crate::storage::StorageError::IntegrityViolation)
         | Err(crate::storage::StorageError::NotFound) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if pin.is_some_and(|pin| !pin.eq_ignore_ascii_case(sha256)) {
+    if recorded
+        .sha256
+        .is_some_and(|pin| !pin.eq_ignore_ascii_case(sha256))
+    {
         return Ok(false);
     }
     let mut hasher = sha2::Sha256::new();
@@ -9111,17 +9114,26 @@ mod review_1233_second_pass {
         async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
             self.inner.sync_key(key).await
         }
-        async fn put(&self, key: &str, data: &[u8], _sha256: &str) -> crate::storage::Result<()> {
+        async fn put(
+            &self,
+            key: &str,
+            data: &[u8],
+            _sha256: &str,
+            _annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
             self.inner.put(key, data).await
         }
         async fn get(
             &self,
             key: &str,
-        ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
-            Ok((self.inner.get(key).await?, None))
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
+            Ok((
+                self.inner.get(key).await?,
+                crate::storage::Recorded::default(),
+            ))
         }
-        async fn pin(&self, key: &str) -> Option<String> {
-            self.inner.pin(key).await
+        async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+            self.inner.recorded(key).await
         }
         async fn delete(&self, key: &str) -> crate::storage::Result<()> {
             self.inner.delete(key).await
@@ -9149,8 +9161,11 @@ mod review_1233_second_pass {
             key: &str,
             src: &Path,
             sha256: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> crate::storage::Result<()> {
-            self.inner.put_from_path(key, src, sha256).await
+            self.inner
+                .put_from_path(key, src, sha256, annotations)
+                .await
         }
         async fn copy(
             &self,
@@ -9165,7 +9180,7 @@ mod review_1233_second_pass {
             key: &str,
         ) -> crate::storage::Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.inner.get_reader(key).await

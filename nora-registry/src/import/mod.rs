@@ -3021,7 +3021,9 @@ mod integration_tests {
             s: &str,
         ) -> crate::storage::Result<crate::storage::Created> {
             if self.fault() == Fault::Overwrites {
-                self.inner.put(k, d, s).await?;
+                self.inner
+                    .put(k, d, s, &nora_registry::annotations::Annotations::default())
+                    .await?;
                 return Ok(crate::storage::Created::New);
             }
             let hold = self.hold_records.lock().unwrap().clone();
@@ -3052,17 +3054,23 @@ mod integration_tests {
             }
             self.inner.sync_key(k).await
         }
-        async fn put(&self, k: &str, d: &[u8], s: &str) -> crate::storage::Result<()> {
-            self.inner.put(k, d, s).await
+        async fn put(
+            &self,
+            k: &str,
+            d: &[u8],
+            s: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
+            self.inner.put(k, d, s, annotations).await
         }
         async fn get(
             &self,
             k: &str,
-        ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
             self.inner.get(k).await
         }
-        async fn pin(&self, k: &str) -> Option<String> {
-            self.inner.pin(k).await
+        async fn recorded(&self, k: &str) -> crate::storage::Recorded {
+            self.inner.recorded(k).await
         }
         async fn delete(&self, k: &str) -> crate::storage::Result<()> {
             if self.fault() == Fault::ProbeDeleteFails && k.starts_with("nuget/.") {
@@ -3095,14 +3103,15 @@ mod integration_tests {
             k: &str,
             src: &std::path::Path,
             s: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> crate::storage::Result<()> {
             if self.fault() == Fault::CorruptsWrites {
                 let damaged = Self::damaged_copy(src);
-                let put = self.inner.put_from_path(k, &damaged, s).await;
+                let put = self.inner.put_from_path(k, &damaged, s, annotations).await;
                 let _ = std::fs::remove_file(&damaged);
                 return put;
             }
-            self.inner.put_from_path(k, src, s).await
+            self.inner.put_from_path(k, src, s, annotations).await
         }
         async fn copy(&self, a: &str, b: &str, s: Option<&str>) -> crate::storage::Result<()> {
             self.inner.copy(a, b, s).await
@@ -3112,21 +3121,25 @@ mod integration_tests {
             k: &str,
         ) -> crate::storage::Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             if self.fault() == Fault::ChangesAfterRead {
-                let (data, pin) = self.inner.get(k).await?;
+                let (data, recorded) = self.inner.get(k).await?;
                 let other: Vec<u8> = data.iter().map(|b| b ^ 0x5a).collect();
                 return Ok((
                     other.len() as u64,
-                    pin,
+                    recorded,
                     Box::pin(std::io::Cursor::new(other)),
                 ));
             }
             if self.fault() == Fault::PinSubstituted {
-                let (size, _, reader) = self.inner.get_reader(k).await?;
-                return Ok((size, Some("0".repeat(64)), reader));
+                let (size, recorded, reader) = self.inner.get_reader(k).await?;
+                let substituted = crate::storage::Recorded {
+                    sha256: Some("0".repeat(64)),
+                    ..recorded
+                };
+                return Ok((size, substituted, reader));
             }
             self.inner.get_reader(k).await
         }
@@ -4954,22 +4967,28 @@ mod integration_tests {
             }
             self.inner.put_if_absent(k, d, s).await
         }
-        async fn put(&self, k: &str, d: &[u8], s: &str) -> crate::storage::Result<()> {
+        async fn put(
+            &self,
+            k: &str,
+            d: &[u8],
+            s: &str,
+            annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
             if self.fails(k) {
                 return Err(crate::storage::StorageError::Io(std::io::Error::other(
                     "disk full",
                 )));
             }
-            self.inner.put(k, d, s).await
+            self.inner.put(k, d, s, annotations).await
         }
         async fn get(
             &self,
             k: &str,
-        ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
             self.inner.get(k).await
         }
-        async fn pin(&self, k: &str) -> Option<String> {
-            self.inner.pin(k).await
+        async fn recorded(&self, k: &str) -> crate::storage::Recorded {
+            self.inner.recorded(k).await
         }
         async fn delete(&self, k: &str) -> crate::storage::Result<()> {
             self.inner.delete(k).await
@@ -4994,13 +5013,14 @@ mod integration_tests {
             k: &str,
             src: &std::path::Path,
             s: Option<&str>,
+            annotations: &nora_registry::annotations::Annotations,
         ) -> crate::storage::Result<()> {
             if self.fails(k) {
                 return Err(crate::storage::StorageError::Io(std::io::Error::other(
                     "disk full",
                 )));
             }
-            self.inner.put_from_path(k, src, s).await
+            self.inner.put_from_path(k, src, s, annotations).await
         }
         async fn copy(&self, a: &str, b: &str, s: Option<&str>) -> crate::storage::Result<()> {
             self.inner.copy(a, b, s).await
@@ -5010,7 +5030,7 @@ mod integration_tests {
             k: &str,
         ) -> crate::storage::Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             self.inner.get_reader(k).await

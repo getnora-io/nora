@@ -2974,17 +2974,23 @@ mod integration_tests {
                 self.stat_calls.fetch_add(1, Ordering::SeqCst);
                 self.inner.stat(key).await
             }
-            async fn put(&self, k: &str, d: &[u8], sha256: &str) -> crate::storage::Result<()> {
-                self.inner.put(k, d, sha256).await
+            async fn put(
+                &self,
+                k: &str,
+                d: &[u8],
+                sha256: &str,
+                annotations: &nora_registry::annotations::Annotations,
+            ) -> crate::storage::Result<()> {
+                self.inner.put(k, d, sha256, annotations).await
             }
             async fn get(
                 &self,
                 k: &str,
-            ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+            ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
                 self.inner.get(k).await
             }
-            async fn pin(&self, k: &str) -> Option<String> {
-                self.inner.pin(k).await
+            async fn recorded(&self, k: &str) -> crate::storage::Recorded {
+                self.inner.recorded(k).await
             }
             async fn delete(&self, k: &str) -> crate::storage::Result<()> {
                 self.inner.delete(k).await
@@ -3012,8 +3018,9 @@ mod integration_tests {
                 k: &str,
                 src: &std::path::Path,
                 sha256: Option<&str>,
+                annotations: &nora_registry::annotations::Annotations,
             ) -> crate::storage::Result<()> {
-                self.inner.put_from_path(k, src, sha256).await
+                self.inner.put_from_path(k, src, sha256, annotations).await
             }
             async fn copy(
                 &self,
@@ -3028,7 +3035,7 @@ mod integration_tests {
                 k: &str,
             ) -> crate::storage::Result<(
                 u64,
-                Option<String>,
+                crate::storage::Recorded,
                 std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
             )> {
                 self.inner.get_reader(k).await

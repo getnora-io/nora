@@ -2036,17 +2036,23 @@ mod tests {
                 Vec::new()
             })
         }
-        async fn put(&self, _key: &str, _data: &[u8], _sha256: &str) -> crate::storage::Result<()> {
+        async fn put(
+            &self,
+            _key: &str,
+            _data: &[u8],
+            _sha256: &str,
+            _annotations: &nora_registry::annotations::Annotations,
+        ) -> crate::storage::Result<()> {
             Ok(())
         }
         async fn get(
             &self,
             _key: &str,
-        ) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
             Err(crate::storage::StorageError::NotFound)
         }
-        async fn pin(&self, _key: &str) -> Option<String> {
-            None
+        async fn recorded(&self, _key: &str) -> crate::storage::Recorded {
+            crate::storage::Recorded::default()
         }
         async fn delete(&self, _key: &str) -> crate::storage::Result<()> {
             Ok(())
@@ -2065,6 +2071,7 @@ mod tests {
             _key: &str,
             _src: &std::path::Path,
             _sha256: Option<&str>,
+            _annotations: &nora_registry::annotations::Annotations,
         ) -> crate::storage::Result<()> {
             Ok(())
         }
@@ -2073,7 +2080,7 @@ mod tests {
             _key: &str,
         ) -> crate::storage::Result<(
             u64,
-            Option<String>,
+            crate::storage::Recorded,
             std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
         )> {
             Err(crate::storage::StorageError::NotFound)

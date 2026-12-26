@@ -594,7 +594,7 @@ pub async fn body_bytes(response: axum::http::Response<Body>) -> axum::body::Byt
 const COUNTED_METHODS: [&str; 12] = [
     "put",
     "get",
-    "pin",
+    "recorded",
     "delete",
     "list",
     "stat",
@@ -709,19 +709,28 @@ impl crate::storage::StorageBackend for OpCountingBackend {
     async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
         self.inner.sync_key(key).await
     }
-    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+    async fn put(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+        annotations: &nora_registry::annotations::Annotations,
+    ) -> crate::storage::Result<()> {
         self.counts.hit("put");
-        self.inner.put(key, data, sha256).await
+        self.inner.put(key, data, sha256, annotations).await
     }
 
-    async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
         self.counts.hit("get");
         self.inner.get(key).await
     }
 
-    async fn pin(&self, key: &str) -> Option<String> {
-        self.counts.hit("pin");
-        self.inner.pin(key).await
+    async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+        self.counts.hit("recorded");
+        self.inner.recorded(key).await
     }
 
     async fn delete(&self, key: &str) -> crate::storage::Result<()> {
@@ -792,9 +801,12 @@ impl crate::storage::StorageBackend for OpCountingBackend {
         key: &str,
         src: &std::path::Path,
         sha256: Option<&str>,
+        annotations: &nora_registry::annotations::Annotations,
     ) -> crate::storage::Result<()> {
         self.counts.hit("put_from_path");
-        self.inner.put_from_path(key, src, sha256).await
+        self.inner
+            .put_from_path(key, src, sha256, annotations)
+            .await
     }
 
     async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
@@ -807,7 +819,7 @@ impl crate::storage::StorageBackend for OpCountingBackend {
         key: &str,
     ) -> crate::storage::Result<(
         u64,
-        Option<String>,
+        crate::storage::Recorded,
         std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     )> {
         self.counts.hit("get_reader");
@@ -1228,7 +1240,13 @@ impl crate::storage::StorageBackend for OutageBackend {
         self.check()?;
         self.inner.sync_key(key).await
     }
-    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+    async fn put(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+        annotations: &nora_registry::annotations::Annotations,
+    ) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
         if let Some(hold) = self.outage.take_hold(key, data) {
@@ -1238,33 +1256,46 @@ impl crate::storage::StorageBackend for OutageBackend {
         if self.outage.write_fails(key) {
             return Err(network_error());
         }
-        self.inner.put(key, data, sha256).await?;
+        self.inner.put(key, data, sha256, annotations).await?;
         if self.outage.write_lands_then_fails(key) {
             return Err(network_error());
         }
         Ok(())
     }
 
-    async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
         self.outage.wait_answer().await;
         self.check_read(key)?;
-        let (data, pin) = self.inner.get(key).await?;
+        let (data, recorded) = self.inner.get(key).await?;
         self.outage.read_answered(key);
         if self.outage.read_fault(key) != Some(ReadFault::Tampered) {
-            return Ok((data, pin));
+            return Ok((data, recorded));
         }
         // The pin of the bytes written, whether or not the inner store keeps one.
         use sha2::Digest;
-        let pin = pin.unwrap_or_else(|| hex::encode(sha2::Sha256::digest(&data)));
+        let sha256 = recorded
+            .sha256
+            .unwrap_or_else(|| hex::encode(sha2::Sha256::digest(&data)));
         let mut changed = data.to_vec();
         changed.extend_from_slice(b" changed on disk");
-        Ok((changed.into(), Some(pin)))
+        Ok((
+            changed.into(),
+            crate::storage::Recorded {
+                sha256: Some(sha256),
+                annotations: recorded.annotations,
+            },
+        ))
     }
 
-    async fn pin(&self, key: &str) -> Option<String> {
+    async fn recorded(&self, key: &str) -> crate::storage::Recorded {
         self.outage.wait_answer().await;
-        self.check().ok()?;
-        self.inner.pin(key).await
+        if self.check().is_err() {
+            return crate::storage::Recorded::default();
+        }
+        self.inner.recorded(key).await
     }
 
     async fn delete(&self, key: &str) -> crate::storage::Result<()> {
@@ -1365,13 +1396,16 @@ impl crate::storage::StorageBackend for OutageBackend {
         key: &str,
         src: &std::path::Path,
         sha256: Option<&str>,
+        annotations: &nora_registry::annotations::Annotations,
     ) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
         if self.outage.write_fails(key) {
             return Err(network_error());
         }
-        self.inner.put_from_path(key, src, sha256).await
+        self.inner
+            .put_from_path(key, src, sha256, annotations)
+            .await
     }
 
     async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
@@ -1385,7 +1419,7 @@ impl crate::storage::StorageBackend for OutageBackend {
         key: &str,
     ) -> crate::storage::Result<(
         u64,
-        Option<String>,
+        crate::storage::Recorded,
         std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     )> {
         self.outage.wait_answer().await;
@@ -1413,7 +1447,7 @@ impl crate::storage::StorageBackend for OutageBackend {
                         BrokenRead,
                     ))
                 };
-            return Ok((len, None, reader));
+            return Ok((len, crate::storage::Recorded::default(), reader));
         }
         if fault != Some(ReadFault::Tampered) {
             return self.inner.get_reader(key).await;
@@ -1467,14 +1501,23 @@ pub fn long_count_storage() -> (Storage, Arc<LongCount>) {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for LongCountBackend {
-    async fn put(&self, _k: &str, _d: &[u8], _sha256: &str) -> crate::storage::Result<()> {
+    async fn put(
+        &self,
+        _k: &str,
+        _d: &[u8],
+        _sha256: &str,
+        _annotations: &nora_registry::annotations::Annotations,
+    ) -> crate::storage::Result<()> {
         Err(crate::storage::StorageError::NotFound)
     }
-    async fn get(&self, _k: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+    async fn get(
+        &self,
+        _k: &str,
+    ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
         Err(crate::storage::StorageError::NotFound)
     }
-    async fn pin(&self, _k: &str) -> Option<String> {
-        None
+    async fn recorded(&self, _k: &str) -> crate::storage::Recorded {
+        crate::storage::Recorded::default()
     }
     async fn delete(&self, _k: &str) -> crate::storage::Result<()> {
         Err(crate::storage::StorageError::NotFound)
@@ -1509,6 +1552,7 @@ impl crate::storage::StorageBackend for LongCountBackend {
         _k: &str,
         _src: &std::path::Path,
         _sha256: Option<&str>,
+        _annotations: &nora_registry::annotations::Annotations,
     ) -> crate::storage::Result<()> {
         Err(crate::storage::StorageError::NotFound)
     }
@@ -1525,7 +1569,7 @@ impl crate::storage::StorageBackend for LongCountBackend {
         _k: &str,
     ) -> crate::storage::Result<(
         u64,
-        Option<String>,
+        crate::storage::Recorded,
         std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     )> {
         Err(crate::storage::StorageError::NotFound)
@@ -2535,15 +2579,24 @@ impl crate::storage::StorageBackend for MutationProbe {
     async fn sync_key(&self, key: &str) -> crate::storage::Result<()> {
         self.inner.sync_key(key).await
     }
-    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+    async fn put(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+        annotations: &nora_registry::annotations::Annotations,
+    ) -> crate::storage::Result<()> {
         self.probe.mutated("put", key).await;
-        self.inner.put(key, data, sha256).await
+        self.inner.put(key, data, sha256, annotations).await
     }
-    async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(axum::body::Bytes, crate::storage::Recorded)> {
         self.inner.get(key).await
     }
-    async fn pin(&self, key: &str) -> Option<String> {
-        self.inner.pin(key).await
+    async fn recorded(&self, key: &str) -> crate::storage::Recorded {
+        self.inner.recorded(key).await
     }
     async fn delete(&self, key: &str) -> crate::storage::Result<()> {
         self.probe.mutated("delete", key).await;
@@ -2590,9 +2643,12 @@ impl crate::storage::StorageBackend for MutationProbe {
         key: &str,
         src: &std::path::Path,
         sha256: Option<&str>,
+        annotations: &nora_registry::annotations::Annotations,
     ) -> crate::storage::Result<()> {
         self.probe.mutated("put_from_path", key).await;
-        self.inner.put_from_path(key, src, sha256).await
+        self.inner
+            .put_from_path(key, src, sha256, annotations)
+            .await
     }
     async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
         self.probe.mutated("copy", dst).await;
@@ -2603,7 +2659,7 @@ impl crate::storage::StorageBackend for MutationProbe {
         key: &str,
     ) -> crate::storage::Result<(
         u64,
-        Option<String>,
+        crate::storage::Recorded,
         std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     )> {
         self.inner.get_reader(key).await
