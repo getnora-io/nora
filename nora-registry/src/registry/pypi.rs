@@ -224,6 +224,7 @@ async fn package_versions(
                 };
                 local_sizes.insert(filename.to_string(), meta.size);
                 local_files.push(FileEntry {
+                    requires_python: None,
                     filename: filename.to_string(),
                     sha256,
                 });
@@ -903,9 +904,12 @@ async fn upload(
 // PEP 691 JSON responses — typed structs per spec
 // ============================================================================
 
+/// A distribution listed locally or by an upstream Simple index.
 struct FileEntry {
     filename: String,
     sha256: Option<String>,
+    /// Decoded upstream Python constraint; absent when the link did not specify one.
+    requires_python: Option<String>,
 }
 
 /// PEP 691 top-level response — typed to prevent field-name drift.
@@ -932,6 +936,9 @@ struct Pep691File {
     url: String,
     /// Required by PEP 691 even when no digest is known — then it is `{}` (#1100).
     hashes: Pep691Hashes,
+    /// PEP 691 Python constraint, omitted when the upstream did not specify one.
+    #[serde(rename = "requires-python", skip_serializing_if = "Option::is_none")]
+    requires_python: Option<String>,
     /// PEP 700 upload-time (RFC3339), when known (from the cached dates.json).
     #[serde(rename = "upload-time", skip_serializing_if = "Option::is_none")]
     upload_time: Option<String>,
@@ -967,6 +974,7 @@ fn versions_json_response(
                 hashes: Pep691Hashes {
                     sha256: f.sha256.clone(),
                 },
+                requires_python: f.requires_python.clone(),
                 upload_time,
                 size,
             }
@@ -1062,15 +1070,21 @@ fn versions_html_response(normalized: &str, files: &[FileEntry], base_url: &str)
         let hash_fragment = f
             .sha256
             .as_ref()
-            .map(|h| format!("#sha256={}", h))
+            .map(|h| format!("#sha256={}", html_escape(h)))
+            .unwrap_or_default();
+        let requires_python = f
+            .requires_python
+            .as_ref()
+            .map(|value| format!(" data-requires-python=\"{}\"", html_escape(value)))
             .unwrap_or_default();
         let _ = writeln!(
             html,
-            "<a href=\"{}/simple/{}/{}{}\">{}</a><br>",
+            "<a href=\"{}/simple/{}/{}{}\"{}>{}</a><br>",
             base,
             normalized,
             html_escape(&f.filename),
             hash_fragment,
+            requires_python,
             html_escape(&f.filename)
         );
     }
@@ -1591,37 +1605,98 @@ fn extract_filename(url: &str) -> Option<&str> {
     nora_registry::pypi_files::served_extension(filename).map(|_| filename)
 }
 
-/// Parse upstream PyPI simple index HTML into file entries.
+/// Split the next attribute off the inside of an open tag: its name, raw value and the rest.
 ///
-/// Extracts filenames and optional `#sha256=` fragments from `<a href="...">` links.
-fn parse_upstream_files(html: &str) -> Vec<FileEntry> {
-    let mut files = Vec::new();
-    let mut remaining = html;
-
-    while let Some(href_start) = remaining.find("href=\"") {
-        remaining = &remaining[href_start + 6..];
-        if let Some(href_end) = remaining.find('"') {
-            let url = &remaining[..href_end];
-            if let Some(filename) = extract_filename(url) {
-                let sha256 = url.find("#sha256=").map(|pos| url[pos + 8..].to_string());
-                files.push(FileEntry {
-                    filename: filename.to_string(),
-                    sha256,
-                });
-            }
-            remaining = &remaining[href_end..];
-        }
+/// `None` ends the tag: at `>`, at the end of the page, or at a quote that never closes.
+fn next_attribute(tag: &str) -> Option<(&str, &str, &str)> {
+    let space = |c: char| c.is_ascii_whitespace();
+    let tag = tag.trim_start_matches(|c| space(c) || c == '/');
+    let (name, rest) = tag.split_at(tag.find(|c| space(c) || matches!(c, '=' | '>' | '/'))?);
+    if name.is_empty() {
+        return None;
     }
-    files
+    let Some(value) = rest.trim_start_matches(space).strip_prefix('=') else {
+        return Some((name, "", rest));
+    };
+    let value = value.trim_start_matches(space);
+    let (value, rest) = match value.chars().next()? {
+        quote @ ('"' | '\'') => value[1..].split_once(quote)?,
+        _ => value.split_at(value.find(|c| space(c) || c == '>')?),
+    };
+    Some((name, value, rest))
+}
+
+/// Decode the entities of an attribute value; a value that does not decode is kept as written.
+fn decode_entities(value: &str) -> String {
+    quick_xml::escape::unescape(value)
+        .map_or_else(|_| value.to_string(), |decoded| decoded.into_owned())
+}
+
+/// Read each anchor's href, as written, together with its decoded Python constraint.
+///
+/// HTML attribute names are case-insensitive, and quoted values may contain `>`.
+/// This is not an XML parser on purpose: an index page is HTML, and markup that is not
+/// well-formed (a bare `&`, an open comment) must not hide the links that follow it.
+fn upstream_links(html: &str) -> impl Iterator<Item = (&str, Option<String>)> + '_ {
+    let mut rest = html;
+    std::iter::from_fn(move || loop {
+        rest = &rest[rest.find('<')? + 1..];
+        let Some(mut tag) = rest
+            .strip_prefix(['a', 'A'])
+            .filter(|tag| tag.starts_with(|c: char| c.is_ascii_whitespace() || c == '/'))
+        else {
+            continue;
+        };
+        let mut href = None;
+        let mut requires_python = None;
+        while let Some((name, value, after)) = next_attribute(tag) {
+            tag = after;
+            // Like HTML, keep the first occurrence of a duplicate attribute.
+            if name.eq_ignore_ascii_case("href") {
+                href.get_or_insert(value);
+            } else if name.eq_ignore_ascii_case("data-requires-python") {
+                requires_python.get_or_insert_with(|| decode_entities(value));
+            }
+        }
+        rest = tag;
+        if let Some(href) = href {
+            return Some((href, requires_python));
+        }
+    })
+}
+
+/// Parse filenames, optional `#sha256=` fragments and Python constraints from upstream links.
+fn parse_upstream_files(html: &str) -> Vec<FileEntry> {
+    upstream_links(html)
+        .filter_map(|(url, requires_python)| {
+            let filename = extract_filename(url)?;
+            // Decoded whole, never shortened; the page writer escapes it again.
+            let sha256 = url
+                .split_once("#sha256=")
+                .map(|(_, digest)| decode_entities(digest));
+            Some(FileEntry {
+                filename: filename.to_string(),
+                sha256,
+                requires_python,
+            })
+        })
+        .collect()
 }
 
 /// Merge upstream and local file lists.
 ///
 /// Local entries take precedence (they have verified hashes from storage).
+/// Local files inherit a missing Python constraint from the first upstream listing them.
 /// Upstream entries are added only if no local file with the same name exists.
 fn merge_file_lists(upstream: Vec<FileEntry>, local: &[FileEntry]) -> Vec<FileEntry> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut result = Vec::with_capacity(upstream.len() + local.len());
+    let mut upstream_by_name = std::collections::HashMap::new();
+    for f in &upstream {
+        // Upstream names keep the percent-encoding of their link; stored names are decoded.
+        let name = percent_encoding::percent_decode_str(&f.filename).decode_utf8_lossy();
+        upstream_by_name.entry(name).or_insert(f);
+    }
 
     // Local first (highest precedence). Dedup local against itself too: storage
     // listings are unique by construction, but keep the merge total so the output
@@ -1629,6 +1704,11 @@ fn merge_file_lists(upstream: Vec<FileEntry>, local: &[FileEntry]) -> Vec<FileEn
     for f in local {
         if seen.insert(f.filename.clone()) {
             result.push(FileEntry {
+                requires_python: f.requires_python.clone().or_else(|| {
+                    upstream_by_name
+                        .get(f.filename.as_str())
+                        .and_then(|upstream| upstream.requires_python.clone())
+                }),
                 filename: f.filename.clone(),
                 sha256: f.sha256.clone(),
             });
@@ -1673,39 +1753,27 @@ struct IndexedFile {
 }
 
 fn find_file_url(html: &str, target_filename: &str, page_url: &str) -> Option<IndexedFile> {
-    let mut remaining = html;
-
-    while let Some(href_start) = remaining.find("href=\"") {
-        remaining = &remaining[href_start + 6..];
-
-        if let Some(href_end) = remaining.find('"') {
-            let url = &remaining[..href_end];
-
-            if let Some(filename) = extract_filename(url) {
-                // Index hrefs percent-encode characters such as '+' (PyTorch's
-                // "+cu124" -> "%2Bcu124"); the requested filename arrives already
-                // decoded, so compare decoded forms. The URL itself is returned
-                // unchanged — it must stay encoded to fetch from the upstream (#664).
-                let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
-                if decoded.as_ref() == target_filename {
-                    let (raw, fragment) = url.split_once('#').unwrap_or((url, ""));
-                    let sha256 = fragment
-                        .strip_prefix("sha256=")
-                        .map(|digest| digest.to_ascii_lowercase());
-                    // Resolve relative URLs against the page URL (#877).
-                    let url = if raw.starts_with("http://") || raw.starts_with("https://") {
-                        raw.to_string()
-                    } else {
-                        reqwest::Url::parse(page_url)
-                            .ok()
-                            .and_then(|base| base.join(raw).ok())
-                            .map_or_else(|| raw.to_string(), |u| u.to_string())
-                    };
-                    return Some(IndexedFile { url, sha256 });
-                }
+    for (url, _) in upstream_links(html) {
+        if let Some(filename) = extract_filename(url) {
+            // Index hrefs percent-encode characters such as '+' (PyTorch's
+            // "+cu124" -> "%2Bcu124"); compare decoded names but keep the URL encoded.
+            let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
+            if decoded.as_ref() == target_filename {
+                let (raw, fragment) = url.split_once('#').unwrap_or((url, ""));
+                let sha256 = fragment
+                    .strip_prefix("sha256=")
+                    .map(|digest| digest.to_ascii_lowercase());
+                // Resolve relative URLs against the page URL (#877).
+                let url = if raw.starts_with("http://") || raw.starts_with("https://") {
+                    raw.to_string()
+                } else {
+                    reqwest::Url::parse(page_url)
+                        .ok()
+                        .and_then(|base| base.join(raw).ok())
+                        .map_or_else(|| raw.to_string(), |u| u.to_string())
+                };
+                return Some(IndexedFile { url, sha256 });
             }
-
-            remaining = &remaining[href_end..];
         }
     }
 
@@ -2156,10 +2224,12 @@ mod tests {
     #[test]
     fn test_merge_disjoint() {
         let upstream = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0-cp314-cp314-linux_x86_64.whl".to_string(),
             sha256: Some("uuu".to_string()),
         }];
         let local = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0-cp310-cp310-linux_x86_64.whl".to_string(),
             sha256: Some("lll".to_string()),
         }];
@@ -2173,10 +2243,12 @@ mod tests {
     #[test]
     fn test_merge_local_wins_on_duplicate() {
         let upstream = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".to_string(),
             sha256: Some("upstream-hash".to_string()),
         }];
         let local = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".to_string(),
             sha256: Some("local-verified-hash".to_string()),
         }];
@@ -2188,6 +2260,7 @@ mod tests {
     #[test]
     fn test_merge_empty_upstream() {
         let local = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".to_string(),
             sha256: None,
         }];
@@ -2198,6 +2271,7 @@ mod tests {
     #[test]
     fn test_merge_empty_local() {
         let upstream = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".to_string(),
             sha256: Some("hash".to_string()),
         }];
@@ -2218,14 +2292,17 @@ mod tests {
         // be deduped to a single entry, and A wins.
         let upstream = vec![
             FileEntry {
+                requires_python: None,
                 filename: "torch-1.0.whl".to_string(),
                 sha256: Some("from-A".to_string()),
             },
             FileEntry {
+                requires_python: None,
                 filename: "torch-1.0.whl".to_string(),
                 sha256: Some("from-B".to_string()),
             },
             FileEntry {
+                requires_python: None,
                 filename: "torchvision-1.0.whl".to_string(),
                 sha256: Some("from-B".to_string()),
             },
@@ -2256,11 +2333,11 @@ mod tests {
         ) {
             let upstream: Vec<FileEntry> = upstream_names
                 .iter()
-                .map(|n| FileEntry { filename: n.clone(), sha256: None })
+                .map(|n| FileEntry { requires_python: None, filename: n.clone(), sha256: None })
                 .collect();
             let local: Vec<FileEntry> = local_names
                 .iter()
-                .map(|n| FileEntry { filename: n.clone(), sha256: Some("L".to_string()) })
+                .map(|n| FileEntry { requires_python: None, filename: n.clone(), sha256: Some("L".to_string()) })
                 .collect();
             let merged = merge_file_lists(upstream, &local);
             // No filename appears twice.
@@ -3507,6 +3584,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_uses_hashes_not_digests() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: Some("abcdef1234567890".into()),
         }];
@@ -3532,6 +3610,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_meta_api_version() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: None,
         }];
@@ -3572,6 +3651,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_hashes_present_as_empty_object_when_none() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: None,
         }];
@@ -3607,6 +3687,7 @@ mod spec_conformance_tests {
         let files: Vec<FileEntry> = specs
             .iter()
             .map(|(name, sha)| FileEntry {
+                requires_python: None,
                 filename: (*name).into(),
                 sha256: sha.map(str::to_string),
             })
@@ -3668,10 +3749,12 @@ mod spec_conformance_tests {
     fn test_pep691_urls_point_to_nora() {
         let files = vec![
             FileEntry {
+                requires_python: None,
                 filename: "pkg-1.0.tar.gz".into(),
                 sha256: Some("aaa".into()),
             },
             FileEntry {
+                requires_python: None,
                 filename: "pkg-2.0.whl".into(),
                 sha256: Some("bbb".into()),
             },
@@ -3701,10 +3784,12 @@ mod spec_conformance_tests {
     fn test_html_urls_point_to_nora_no_upstream_leak() {
         let files = vec![
             FileEntry {
+                requires_python: None,
                 filename: "requests-2.31.0.tar.gz".into(),
                 sha256: Some("aaa111".into()),
             },
             FileEntry {
+                requires_python: None,
                 filename: "requests-2.31.0-py3-none-any.whl".into(),
                 sha256: Some("bbb222".into()),
             },
@@ -3734,6 +3819,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_trailing_slash_handling() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: Some("abc".into()),
         }];
@@ -3786,6 +3872,7 @@ mod spec_conformance_tests {
     #[test]
     fn test_pep691_response_round_trip() {
         let files = vec![FileEntry {
+            requires_python: None,
             filename: "pkg-1.0.tar.gz".into(),
             sha256: Some("abc123".into()),
         }];
@@ -5738,5 +5825,324 @@ mod hash_marker_over_an_unlisted_directory {
             probe.mutations().await,
             vec![("put", format!("{prefix}{sha}"))]
         );
+    }
+}
+
+#[cfg(test)]
+mod requires_python_tests {
+    use super::*;
+    use crate::test_helpers::{body_bytes, create_test_context_in_memory, send, send_with_headers};
+    use axum::http::Method;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Render parsed upstream links through the same serializers as the index handler.
+    async fn render(html: &str, json: bool) -> String {
+        let files = parse_upstream_files(html);
+        let response = if json {
+            versions_json_response("pkg", &files, "http://nora", &Default::default())
+        } else {
+            versions_html_response("pkg", &files, "http://nora")
+        };
+        String::from_utf8(body_bytes(response).await.to_vec()).unwrap()
+    }
+
+    /// HTML retains the decoded constraint with attribute escaping reapplied.
+    #[tokio::test]
+    async fn requires_python_html_round_trip() {
+        let html = render(
+            r#"<a href="../../files/pkg-1.0.tar.gz#sha256=abc" data-requires-python="&gt;=3.11,&lt;4">pkg</a>"#,
+            false,
+        ).await;
+        assert!(
+            html.contains(r#"data-requires-python="&gt;=3.11,&lt;4""#),
+            "{html}"
+        );
+        assert!(html.contains("/simple/pkg/pkg-1.0.tar.gz#sha256=abc"));
+    }
+
+    /// JSON carries the decoded constraint, never HTML entity text.
+    #[tokio::test]
+    async fn requires_python_json_round_trip() {
+        let body = render(
+            r#"<a href="pkg-1.0.tar.gz" data-requires-python="&gt;=3.11,&lt;4">pkg</a>"#,
+            true,
+        )
+        .await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["files"][0]["requires-python"], ">=3.11,<4");
+    }
+
+    /// Attribute order, case and quotes cannot attach a constraint to a neighboring link.
+    #[tokio::test]
+    async fn requires_python_attributes_stay_with_their_link() {
+        let body = render(
+            r#"<A DATA-REQUIRES-PYTHON = '&#62;=3.10' HREF = 'pkg-1.0.tar.gz'>one</A>
+            <a href="pkg-2.0.tar.gz">two</a>
+            <a href='pkg-3.0.tar.gz' title='a > b' data-requires-python='&#x3e;=3.12'>three</a>
+            <a data-requires-python="&lt;3">no file</a>
+            <a href="pkg-4.0.tar.gz">four</a>"#,
+            true,
+        )
+        .await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let files = json["files"].as_array().unwrap();
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[0]["requires-python"], ">=3.10");
+        assert!(files[1].get("requires-python").is_none());
+        assert_eq!(files[2]["requires-python"], ">=3.12");
+        assert!(files[3].get("requires-python").is_none());
+    }
+
+    /// Markup that is not well-formed costs at most its own link, never the ones after it.
+    #[test]
+    fn requires_python_malformed_markup_keeps_later_links() {
+        for middle in [
+            "<p>A & B</p>",
+            "<p>1 < 2</p>",
+            "x&nbsp;y",
+            "<!foo>",
+            "<!- open ->",
+            "<!-- open",
+            "<![CDATA[ x",
+            "<>",
+            "</ a>",
+            "<a>",
+            "<a href>none</a>",
+            "<a href='x' title='it's'>quote</a>",
+            "<abbr href=\"pkg-9.0.tar.gz\">not a link</abbr>",
+        ] {
+            let html = format!(
+                r#"<a href="pkg-1.0.tar.gz">1</a>{middle}<a href="pkg-2.0.tar.gz" data-requires-python="&gt;=3.9">2</a>"#
+            );
+            let files: Vec<_> = parse_upstream_files(&html)
+                .into_iter()
+                .map(|f| (f.filename, f.requires_python))
+                .collect();
+            assert_eq!(
+                files,
+                [
+                    ("pkg-1.0.tar.gz".to_string(), None),
+                    ("pkg-2.0.tar.gz".to_string(), Some(">=3.9".to_string())),
+                ],
+                "{middle}"
+            );
+        }
+        // A page cut off inside a tag ends the list without a panic.
+        for cut in [
+            "<a",
+            "<a ",
+            "<a href",
+            "<a href=",
+            "<a href=\"pkg-1.0.tar.gz",
+            "<a é=\"ü",
+        ] {
+            assert!(parse_upstream_files(cut).is_empty(), "{cut}");
+        }
+    }
+
+    proptest::proptest! {
+        /// No page makes the parser panic.
+        #[test]
+        fn requires_python_any_page_is_parsed(page in "[<>a href=dt\"'/&;#é-]{0,80}") {
+            let _ = parse_upstream_files(&page);
+        }
+
+        /// Without an attribute value left open, a link is listed whatever stands before it.
+        #[test]
+        fn requires_python_link_after_any_markup_is_listed(page in "[<>a hrefdt/&;#!é-]{0,80}") {
+            let html = format!("{page}><a href=\"last-1.0.tar.gz\">last</a>");
+            let files = parse_upstream_files(&html);
+            proptest::prop_assert_eq!(files.len(), 1, "{}", html);
+        }
+    }
+
+    /// An upstream digest cannot carry markup: the page lists links to this server only.
+    #[tokio::test]
+    async fn requires_python_digest_cannot_inject_a_link() {
+        for source in [
+            r#"<a href="pkg-1.0.tar.gz#sha256=abc&quot;&gt;&lt;a href=&quot;https://other.invalid/pkg-9.0.tar.gz&quot;&gt;">pkg</a>"#,
+            r#"<a href='pkg-1.0.tar.gz#sha256=abc"><a href="https://other.invalid/pkg-9.0.tar.gz">'>pkg</a>"#,
+        ] {
+            let html = render(source, false).await;
+            assert_eq!(html.matches("<a ").count(), 1, "{html}");
+            assert_eq!(html.matches("href=\"").count(), 1, "{html}");
+            assert!(
+                html.contains("/simple/pkg/pkg-1.0.tar.gz#sha256=abc&quot;&gt;&lt;a href=&quot;"),
+                "{html}"
+            );
+        }
+    }
+
+    /// A digest written with entities is published whole, not up to the first of them.
+    #[tokio::test]
+    async fn requires_python_digest_with_entities_is_whole() {
+        let digest = format!("abc{}", "d".repeat(61));
+        let source = format!(
+            r#"<a href="pkg-1.0.tar.gz#sha256=ab&#99;{}">pkg</a>"#,
+            "d".repeat(61)
+        );
+        assert!(render(&source, false)
+            .await
+            .contains(&format!("#sha256={digest}\"")));
+        let json: serde_json::Value = serde_json::from_str(&render(&source, true).await).unwrap();
+        assert_eq!(json["files"][0]["hashes"]["sha256"], digest.as_str());
+    }
+
+    /// A cached file keeps its constraint when the upstream percent-encodes the name.
+    #[test]
+    fn requires_python_merge_matches_percent_encoded_names() {
+        let upstream = parse_upstream_files(
+            r#"<a href="pkg-1.0%2Bcpu.tar.gz" data-requires-python="&gt;=3.11">pkg</a>"#,
+        );
+        let local = [FileEntry {
+            filename: "pkg-1.0+cpu.tar.gz".to_string(),
+            sha256: Some("abc".to_string()),
+            requires_python: None,
+        }];
+        let merged = merge_file_lists(upstream, &local);
+        assert!(merged
+            .iter()
+            .all(|f| f.requires_python.as_deref() == Some(">=3.11")));
+    }
+
+    /// A slash ends a tag name as a space does.
+    #[test]
+    fn requires_python_slash_after_the_tag_name() {
+        let html = r#"<a/href="pkg-1.0.tar.gz"/data-requires-python="&gt;=3.11">pkg</a>"#;
+        let files = parse_upstream_files(html);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].requires_python.as_deref(), Some(">=3.11"));
+    }
+
+    /// Untrusted quotes and tags remain inside one attribute, and decoding occurs once.
+    #[tokio::test]
+    async fn requires_python_escapes_injection() {
+        let source = r#"<a href="pkg-1.0.tar.gz" data-requires-python="&gt;=3.11&quot; onmouseover=&quot;alert(1)&lt;script&gt;&apos;&amp;gt;">pkg</a>"#;
+        let html = render(source, false).await;
+        assert!(html.contains(r#"data-requires-python="&gt;=3.11&quot; onmouseover=&quot;alert(1)&lt;script&gt;&#39;&amp;gt;""#), "{html}");
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("\" onmouseover=\""));
+        let json: serde_json::Value = serde_json::from_str(&render(source, true).await).unwrap();
+        assert_eq!(
+            json["files"][0]["requires-python"],
+            ">=3.11\" onmouseover=\"alert(1)<script>'&gt;"
+        );
+    }
+
+    /// Downloads resolve the same quoted, case-insensitive links that the index lists.
+    #[test]
+    fn requires_python_links_remain_downloadable() {
+        let html = r#"<A DATA-REQUIRES-PYTHON='&gt;=3.11' HREF='../files/pkg-1.0.tar.gz#sha256=ABC'>pkg</A>"#;
+        assert_eq!(
+            find_file_url(html, "pkg-1.0.tar.gz", "https://mirror/simple/pkg/"),
+            Some(IndexedFile {
+                url: "https://mirror/simple/files/pkg-1.0.tar.gz".to_string(),
+                sha256: Some("abc".to_string()),
+            })
+        );
+    }
+
+    /// A missing attribute stays absent in both formats.
+    #[tokio::test]
+    async fn requires_python_absent_is_omitted() {
+        let source = r#"<a href="pkg-1.0.tar.gz">pkg</a>"#;
+        assert!(!render(source, false).await.contains("data-requires-python"));
+        let json: serde_json::Value = serde_json::from_str(&render(source, true).await).unwrap();
+        assert!(json["files"][0].get("requires-python").is_none());
+    }
+
+    /// Local hashes win while constraints follow the first upstream that lists the file.
+    #[tokio::test]
+    async fn requires_python_merge_preserves_hash_and_upstream_order() {
+        let local = parse_upstream_files(r#"<a href="pkg-1.0.tar.gz#sha256=aaa">pkg</a>"#);
+        for first in [r#" data-requires-python="&gt;=3.10""#, ""] {
+            let upstream = parse_upstream_files(&format!(
+                r#"<a href="pkg-1.0.tar.gz#sha256=bbb"{first}>pkg</a>
+                <a href="pkg-1.0.tar.gz#sha256=ccc" data-requires-python="&gt;=3.12">pkg</a>"#
+            ));
+            let merged = merge_file_lists(upstream, &local);
+            let response =
+                versions_json_response("pkg", &merged, "http://nora", &Default::default());
+            let json: serde_json::Value =
+                serde_json::from_slice(&body_bytes(response).await).unwrap();
+            assert_eq!(json["files"].as_array().unwrap().len(), 1);
+            assert_eq!(json["files"][0]["hashes"]["sha256"], "aaa");
+            if first.is_empty() {
+                assert!(json["files"][0].get("requires-python").is_none());
+            } else {
+                assert_eq!(json["files"][0]["requires-python"], ">=3.10");
+            }
+        }
+    }
+
+    /// A real proxy download makes a local file without losing its upstream constraint.
+    #[tokio::test]
+    async fn requires_python_survives_file_cache_and_repeated_index() {
+        let upstream = MockServer::start().await;
+        let content = b"cached distribution";
+        let digest = hex::encode(sha2::Sha256::digest(content));
+        Mock::given(method("GET"))
+            .and(path("/pkg/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<a href="../files/pkg-1.0.tar.gz#sha256={digest}" data-requires-python="&gt;=3.11">pkg</a>"#
+            )))
+            .mount(&upstream).await;
+        Mock::given(method("GET"))
+            .and(path("/files/pkg-1.0.tar.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.to_vec()))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let ctx = create_test_context_in_memory(|cfg| cfg.pypi.proxy = Some(upstream.uri()));
+        // Existing date-cache records retain their original string-valued format.
+        ctx.state
+            .storage
+            .put(
+                "pypi/pkg/dates.json",
+                br#"{"pkg-1.0.tar.gz":"2020-01-01T00:00:00Z"}"#,
+            )
+            .await
+            .unwrap();
+        let response = send(&ctx.app, Method::GET, "/simple/pkg/pkg-1.0.tar.gz", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_bytes(response).await.as_ref(), content);
+        ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+        assert!(ctx
+            .state
+            .storage
+            .stat("pypi/pkg/pkg-1.0.tar.gz")
+            .await
+            .is_some());
+        for _ in 0..2 {
+            for accept in ["text/html", PEP691_JSON] {
+                let response = send_with_headers(
+                    &ctx.app,
+                    Method::GET,
+                    "/simple/pkg/",
+                    vec![("Accept", accept)],
+                    "",
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = body_bytes(response).await;
+                if accept == PEP691_JSON {
+                    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(json["files"][0]["requires-python"], ">=3.11");
+                    assert_eq!(json["files"][0]["hashes"]["sha256"], digest);
+                    assert_eq!(json["files"][0]["size"], content.len());
+                    assert_eq!(json["files"][0]["upload-time"], "2020-01-01T00:00:00Z");
+                } else {
+                    let html = String::from_utf8(bytes.to_vec()).unwrap();
+                    assert!(
+                        html.contains(r#"data-requires-python="&gt;=3.11""#),
+                        "{html}"
+                    );
+                    assert!(html.contains(&format!("#sha256={digest}")));
+                }
+            }
+        }
+        let response = send(&ctx.app, Method::GET, "/simple/pkg/pkg-1.0.tar.gz", "").await;
+        assert_eq!(body_bytes(response).await.as_ref(), content);
     }
 }
