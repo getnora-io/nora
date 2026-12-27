@@ -3966,6 +3966,16 @@ pub(crate) mod source_package_tests {
         }
     }
 
+    async fn assert_primary_arch_of(ctx: &TestContext, file: &str, arch: &str) {
+        let href = format!("<location href=\"{file}\"");
+        let packages = listed(ctx, "primary").await;
+        let package = packages.iter().find(|p| p.contains(&href)).unwrap();
+        assert!(
+            package.contains(&format!("<arch>{arch}</arch>")),
+            "{package}"
+        );
+    }
+
     #[tokio::test]
     async fn an_uploaded_source_package_is_listed_as_src() {
         let ctx = create_test_context();
@@ -3989,6 +3999,8 @@ pub(crate) mod source_package_tests {
             ["myrepo/hello-1.0-1.x86_64", "myrepo/hello-1.0-1.x86_64"]
         );
         assert_listed(&ctx, &["src", "x86_64"]).await;
+        assert_primary_arch_of(&ctx, "hello-1.0-1.src.rpm", "src").await;
+        assert_primary_arch_of(&ctx, "hello-1.0-1.x86_64.rpm", "x86_64").await;
         assert_eq!(sidecar(&ctx, "hello-1.0-1.src.rpm").await["arch"], "x86_64");
     }
 
@@ -4012,6 +4024,8 @@ pub(crate) mod source_package_tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         assert_listed(&ctx, &["noarch", "src"]).await;
+        assert_primary_arch_of(&ctx, "hello-1.0-1.src.rpm", "src").await;
+        assert_primary_arch_of(&ctx, "hello-1.0-1.noarch.rpm", "noarch").await;
         assert_eq!(sidecar(&ctx, "hello-1.0-1.src.rpm").await["arch"], "noarch");
         let page =
             crate::ui::api::get_generic_detail(&ctx.state.storage, "rpm", "myrepo", false, true)
