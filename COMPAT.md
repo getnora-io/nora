@@ -768,12 +768,14 @@ workload identity from CI, send the JWT as a `Bearer` token (e.g.
   (`publish_lock`) is safe under a **single writer** — one replica, or an RWO volume
   single-mounted so only one pod writes. Serializing concurrent writes across multiple
   replicas requires an object store with atomic conditional-write / compare-and-swap:
-  AWS S3 and Ceph RGW provide it; **Garage** (no consensus layer) and **SeaweedFS**
-  (immature) do not — on those, run single-writer. Not every "S3-compatible" backend is
-  equivalent here.
+  AWS S3, Google Cloud Storage and Ceph RGW provide it; **Garage** (no consensus layer)
+  and **SeaweedFS** (immature) do not — on those, run single-writer. Not every
+  "S3-compatible" backend is equivalent here.
 - **Conditional writes in NORA's storage layer.** It can create an object only where none is
   (`put_if_absent`) and replace one only while it is at the version that was read
-  (`put_if_match`). Both are made only on a store where they are known to hold, the local disk
-  and AWS S3; any other store refuses them. On the local disk `put_if_match` holds between the
+  (`put_if_match`). Both are made only on a store where they are known to hold: the local disk,
+  AWS S3, and Google Cloud Storage at an `https` endpoint of `googleapis.com` that is the default
+  or set by `gcs_base_url` or `GOOGLE_BASE_URL` (one that only the service account key names does
+  not count). Any other store refuses them. On the local disk `put_if_match` holds between the
   writers of one process. No format uses `put_if_match` yet, so the single-writer note above
   still applies.

@@ -43,8 +43,8 @@ pub struct NugetConfig {
     pub hosted_ids: Vec<String>,
     /// Accept `dotnet nuget push` of a new version of a hosted id (#1210). Off by default; it
     /// needs `auth.enabled` (NORA does not start with it on and authentication off), and a store
-    /// whose create-if-absent holds (local, AWS S3): on any other store push stays off and the
-    /// reason is logged at startup.
+    /// whose create-if-absent holds (local, AWS S3, Google Cloud Storage): on any other store push
+    /// stays off and the reason is logged at startup.
     #[serde(default)]
     pub push: bool,
     /// What one push may take (`[nuget.push_limits]`).

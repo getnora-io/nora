@@ -215,9 +215,10 @@ pub enum RepinOutcome {
 
 /// Whether a store's conditional writes are known to hold: an object written only when none is
 /// at its key, or only while the one there is at the version given, atomically against any other
-/// writer, and an error — never a write — when the store cannot tell. Known for the local disk
-/// and AWS S3; any other store is `Unknown` with the reason, whatever a probe of it shows: a probe
-/// passes on a healthy store and says nothing of the same store under a fault (#1210).
+/// writer, and an error — never a write — when the store cannot tell. Known for the local disk,
+/// AWS S3 and Google Cloud Storage; any other store is `Unknown` with the reason, whatever a probe
+/// of it shows: a probe passes on a healthy store and says nothing of the same store under a fault
+/// (#1210).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConditionalWrite {
     Known,

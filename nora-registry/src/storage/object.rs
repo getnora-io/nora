@@ -187,8 +187,15 @@ pub struct ObjectStorage {
     /// older than `HEALTH_MAX_STALE_SECS` is treated as unreachable (#872).
     last_refresh_unix: std::sync::atomic::AtomicU64,
     /// Whether this store's conditional writes are known to hold, decided by what the store is
-    /// (AWS S3 by its endpoint), never by a probe (#1210).
+    /// (AWS S3 and Google Cloud Storage by their endpoints), never by a probe (#1210).
     conditional_write: super::ConditionalWrite,
+}
+
+/// The host of an `https` endpoint, in lower case; `None` for any other address.
+fn https_host(endpoint: &str) -> Option<String> {
+    let url = reqwest::Url::parse(endpoint.trim()).ok()?;
+    let host = url.host_str().filter(|_| url.scheme() == "https")?;
+    Some(host.to_ascii_lowercase())
 }
 
 /// Whether `endpoint` is AWS S3 itself, whose `If-None-Match: *` create is atomic and answers an
@@ -197,13 +204,9 @@ pub struct ObjectStorage {
 /// hold under a fault — MinIO before its fix of quorum-less conditional writes replaced an object,
 /// and its version cannot be told reliably from outside — however well a probe goes.
 fn is_aws_s3_endpoint(endpoint: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+    let Some(host) = https_host(endpoint) else {
         return false;
     };
-    let Some(host) = url.host_str().filter(|_| url.scheme() == "https") else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
     let aws = host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn");
     aws && host
         .split('.')
@@ -220,6 +223,53 @@ fn s3_conditional_write(endpoint: &str) -> super::ConditionalWrite {
              hold when the store cannot reach its quorum"
                 .to_string(),
         )
+    }
+}
+
+/// Whether `endpoint` is Google Cloud Storage itself: an `https` endpoint at `googleapis.com` or
+/// below it. Google documents strong global consistency for object read-after-write, atomicity for
+/// uploading and overwriting an object (<https://cloud.google.com/storage/docs/consistency>), and
+/// that a request with `x-goog-if-generation-match` proceeds only if the generation matches, `0`
+/// standing for no live object, and fails with 412 if not
+/// (<https://cloud.google.com/storage/docs/request-preconditions>). An emulator at another
+/// address promises none of that.
+fn is_google_endpoint(endpoint: &str) -> bool {
+    https_host(endpoint)
+        .is_some_and(|host| host == "googleapis.com" || host.ends_with(".googleapis.com"))
+}
+
+/// Whether the service account key `builder` was given names an endpoint, which the client uses
+/// when nothing else does. A key that cannot be read is taken for one that does.
+fn key_names_endpoint(builder: &GoogleCloudStorageBuilder) -> bool {
+    use object_store::gcp::GoogleConfigKey::{ServiceAccount, ServiceAccountKey};
+    let key = match builder.get_config_value(&ServiceAccount) {
+        Some(path) => std::fs::read_to_string(path).ok(),
+        None => match builder.get_config_value(&ServiceAccountKey) {
+            Some(key) => Some(key),
+            None => return false,
+        },
+    };
+    key.and_then(|key| serde_json::from_str::<serde_json::Value>(&key).ok())
+        .is_none_or(|key| key.get("gcs_base_url").is_some_and(|url| !url.is_null()))
+}
+
+/// What the conditional writes of the Google Cloud Storage client that `builder` makes are known
+/// to be, by the endpoint it will use ([`is_google_endpoint`]).
+fn gcs_conditional_write(builder: &GoogleCloudStorageBuilder) -> super::ConditionalWrite {
+    match builder.get_config_value(&object_store::gcp::GoogleConfigKey::BaseUrl) {
+        Some(endpoint) if is_google_endpoint(&endpoint) => super::ConditionalWrite::Known,
+        Some(_) => super::ConditionalWrite::Unknown(
+            "a Google Cloud Storage endpoint that is not https at googleapis.com: its conditional \
+             writes are not known to hold"
+                .to_string(),
+        ),
+        None if key_names_endpoint(builder) => super::ConditionalWrite::Unknown(
+            "the service account key names the Google Cloud Storage endpoint (gcs_base_url), and \
+             NORA does not judge that one: set gcs_base_url in the [storage] section of the NORA \
+             configuration"
+                .to_string(),
+        ),
+        None => super::ConditionalWrite::Known,
     }
 }
 
@@ -325,6 +375,7 @@ impl ObjectStorage {
             builder = builder
                 .with_client_options(trusting(gcs_env_client_options(std::env::vars_os()), roots));
         }
+        let conditional_write = gcs_conditional_write(&builder);
         let store = builder.build().expect("Failed to build GCS client");
 
         Self {
@@ -334,11 +385,7 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
-            conditional_write: super::ConditionalWrite::Unknown(
-                "Google Cloud Storage: not on the list of stores whose conditional writes NORA \
-                 relies on"
-                    .to_string(),
-            ),
+            conditional_write,
         }
     }
 
@@ -2279,6 +2326,99 @@ mod conditional_write {
                 matches!(s3_conditional_write(endpoint), ConditionalWrite::Unknown(_)),
                 "{endpoint}"
             );
+        }
+    }
+
+    /// Google's endpoints over https are on the list; an emulator, Google over plain http and a
+    /// host that only looks like Google are not.
+    #[test]
+    fn only_google_over_https_is_a_google_endpoint() {
+        for endpoint in [
+            "https://storage.googleapis.com",
+            "https://storage.googleapis.com/",
+            "https://private.googleapis.com",
+            "https://restricted.googleapis.com",
+            "https://storage-nora.p.googleapis.com",
+            "https://googleapis.com",
+            "https://STORAGE.GOOGLEAPIS.COM",
+            " https://storage.googleapis.com ",
+        ] {
+            assert!(is_google_endpoint(endpoint), "{endpoint}");
+        }
+        for endpoint in [
+            "http://127.0.0.1:4443",
+            "https://localhost:4443",
+            "http://storage.googleapis.com",
+            "https://storage.googleapis.com.evil.example",
+            "https://evilgoogleapis.com",
+            "https://storage.googleapis.com@emulator.example",
+            "https://s3.amazonaws.com",
+            "storage.googleapis.com",
+            "",
+        ] {
+            assert!(!is_google_endpoint(endpoint), "{endpoint}");
+        }
+    }
+
+    /// The verdict follows the endpoint the client uses: `gcs_base_url`, else `GOOGLE_BASE_URL`,
+    /// else Google's own. One that only the service account key names is not judged, and the
+    /// reason tells where to set it.
+    #[test]
+    fn the_verdict_of_gcs_follows_the_endpoint_of_its_client() {
+        const GOOGLE: &str = "https://storage.googleapis.com";
+        const EMULATOR: &str = "https://emulator.example";
+        #[derive(Debug, PartialEq)]
+        enum Verdict {
+            Known,
+            NotGoogle,
+            InKey,
+        }
+        use Verdict::{InKey, Known, NotGoogle};
+        let _lock = crate::test_env::env_lock();
+        for (configured, environment, in_key, expected) in [
+            (None, None, None, Known),
+            (Some(GOOGLE), None, None, Known),
+            (Some(EMULATOR), None, None, NotGoogle),
+            (None, Some(GOOGLE), None, Known),
+            (None, Some(EMULATOR), None, NotGoogle),
+            (Some(GOOGLE), Some(EMULATOR), None, Known),
+            (Some(EMULATOR), Some(GOOGLE), None, NotGoogle),
+            (None, None, Some(EMULATOR), InKey),
+            (None, None, Some(GOOGLE), InKey),
+            (Some(GOOGLE), None, Some(EMULATOR), Known),
+            (None, Some(GOOGLE), Some(EMULATOR), Known),
+        ] {
+            let key = serde_json::json!({
+                "disable_oauth": true,
+                "private_key": "unused",
+                "private_key_id": "unused",
+                "client_email": "nora@test",
+                "gcs_base_url": in_key,
+            })
+            .to_string();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), &key).unwrap();
+            for key_in_environment in [false, true] {
+                if let Some(url) = environment {
+                    std::env::set_var("GOOGLE_BASE_URL", url);
+                }
+                if key_in_environment {
+                    std::env::set_var("GOOGLE_SERVICE_ACCOUNT_KEY", &key);
+                }
+                let path = (!key_in_environment).then(|| file.path().to_str().unwrap());
+                let storage = ObjectStorage::new_gcs("b", path, configured, &[]);
+                std::env::remove_var("GOOGLE_BASE_URL");
+                std::env::remove_var("GOOGLE_SERVICE_ACCOUNT_KEY");
+                let verdict = match storage.conditional_write() {
+                    ConditionalWrite::Known => Known,
+                    ConditionalWrite::Unknown(why) if why.contains("set gcs_base_url") => InKey,
+                    ConditionalWrite::Unknown(_) => NotGoogle,
+                };
+                assert_eq!(
+                    verdict, expected,
+                    "{configured:?} {environment:?} {in_key:?} {key_in_environment}"
+                );
+            }
         }
     }
 

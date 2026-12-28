@@ -2940,9 +2940,9 @@ mod integration_tests {
 
     /// #1210: NuGet packages are imported only into a store whose conditional writes — an object
     /// written only if none is there, and an error when the store cannot tell — are known to hold:
-    /// the local disk and AWS S3. On any other store the NuGet repository is not imported and
-    /// nothing is written under `nuget/`, even where a probe of the store would pass; the other
-    /// formats of the run are imported.
+    /// the local disk, AWS S3 and Google Cloud Storage. On any other store the NuGet repository is
+    /// not imported and nothing is written under `nuget/`, even where a probe of the store would
+    /// pass; the other formats of the run are imported.
     #[tokio::test]
     async fn a_store_off_the_conditional_write_list_gets_no_nuget_import() {
         let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(
