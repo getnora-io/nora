@@ -10,6 +10,7 @@ use std::path::Path;
 const READS: &[&str] = &[
     "get",
     "get_verified",
+    "get_versioned",
     "get_reader",
     "get_range",
     "list",

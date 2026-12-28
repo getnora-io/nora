@@ -9,12 +9,15 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::path::Path;
 use object_store::{
     Attribute, AttributeValue, Attributes, GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, WriteMultipart,
+    PutMultipartOptions, PutOptions, PutPayload, UpdateVersion, WriteMultipart,
 };
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{FileMeta, ListedAsRead, Result, StorageBackend, StorageError};
+use super::{
+    FileMeta, ListedAsRead, ObjectVersion, Replaced, Result, StorageBackend, StorageError,
+    VersionForm,
+};
 
 /// Downloads stream store -> server -> client under backpressure, so a slow
 /// download client paces the store read. object_store's request timeout covers
@@ -213,8 +216,8 @@ fn s3_conditional_write(endpoint: &str) -> super::ConditionalWrite {
         super::ConditionalWrite::Known
     } else {
         super::ConditionalWrite::Unknown(
-            "an S3-compatible store other than AWS S3: its create-if-absent is not known to hold \
-             when the store cannot reach its quorum"
+            "an S3-compatible store other than AWS S3: its conditional writes are not known to \
+             hold when the store cannot reach its quorum"
                 .to_string(),
         )
     }
@@ -332,7 +335,7 @@ impl ObjectStorage {
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
             conditional_write: super::ConditionalWrite::Unknown(
-                "Google Cloud Storage: not on the list of stores whose create-if-absent NORA \
+                "Google Cloud Storage: not on the list of stores whose conditional writes NORA \
                  relies on"
                     .to_string(),
             ),
@@ -393,6 +396,31 @@ impl ObjectStorage {
     #[cfg(test)]
     pub(crate) fn store(&self) -> &dyn ObjectStore {
         self.store.unbounded()
+    }
+
+    /// Refuses a conditional write on a store that is not known to hold it.
+    fn require_conditional_write(&self, key: &str) -> Result<()> {
+        match &self.conditional_write {
+            super::ConditionalWrite::Known => Ok(()),
+            super::ConditionalWrite::Unknown(why) => Err(super::unsupported(key, why)),
+        }
+    }
+
+    /// What a conditional replace whose condition failed left at `path`. The client sends a
+    /// request again when the store answered it with an error, so the condition can fail because
+    /// the first request was applied: an object pinned to `sha256` is the data of this call.
+    async fn after_failed_match(&self, path: &Path, sha256: &str) -> Result<Replaced> {
+        let head = GetOptions {
+            head: true,
+            ..Default::default()
+        };
+        match self.store.get_opts(path, head).await {
+            Ok(found) if read_pin(&found.attributes) == Some(sha256.to_ascii_lowercase()) => {
+                Ok(Replaced::Done(version_read(&found.meta)))
+            }
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(Replaced::Changed),
+            Err(e) => Err(map_err(e)),
+        }
     }
 
     /// Serve `reachable` to the probes from now on.
@@ -507,6 +535,13 @@ fn read_pin(attributes: &Attributes) -> Option<String> {
         .map(|v| v.as_ref().to_string())
 }
 
+fn version_read(meta: &ObjectMeta) -> ObjectVersion {
+    ObjectVersion(VersionForm::ObjectStore(UpdateVersion {
+        e_tag: meta.e_tag.clone(),
+        version: meta.version.clone(),
+    }))
+}
+
 /// A listing of `prefix` that stopped before its last page: incomplete, as a local listing that
 /// cannot read a directory is, with what the store answered. Nothing listed before the
 /// failure is returned.
@@ -581,12 +616,7 @@ impl StorageBackend for ObjectStorage {
     /// `PutMode::Create`: `If-None-Match: *` on S3, `ifGenerationMatch=0` on GCS. The store
     /// answers that an object is there with a failed precondition; that is `Existing`.
     async fn put_if_absent(&self, key: &str, data: &[u8], sha256: &str) -> Result<super::Created> {
-        if let super::ConditionalWrite::Unknown(why) = &self.conditional_write {
-            return Err(StorageError::Io(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!("{key}: {why}"),
-            )));
-        }
+        self.require_conditional_write(key)?;
         let path = Path::from(encode_object_key(key));
         let opts = PutOptions {
             mode: object_store::PutMode::Create,
@@ -600,6 +630,49 @@ impl StorageBackend for ObjectStorage {
         {
             Ok(_) => Ok(super::Created::New),
             Err(object_store::Error::AlreadyExists { .. }) => Ok(super::Created::Existing),
+            Err(e) => Err(map_err(e)),
+        }
+    }
+
+    async fn get_versioned(&self, key: &str) -> Result<(Bytes, Option<String>, ObjectVersion)> {
+        let path = Path::from(encode_object_key(key));
+        let found = self.store.get(&path).await.map_err(map_err)?;
+        let version = version_read(&found.meta);
+        let pin = read_pin(&found.attributes);
+        let bytes = found.bytes().await.map_err(map_err)?;
+        Ok((bytes, pin, version))
+    }
+
+    /// `PutMode::Update`: `If-Match` with the `ETag` on S3, `x-goog-if-generation-match` with the
+    /// generation on GCS.
+    async fn put_if_match(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+        version: &ObjectVersion,
+    ) -> Result<Replaced> {
+        self.require_conditional_write(key)?;
+        let VersionForm::ObjectStore(version) = &version.0 else {
+            return Err(super::foreign_version(key));
+        };
+        let path = Path::from(encode_object_key(key));
+        let opts = PutOptions {
+            mode: object_store::PutMode::Update(version.clone()),
+            attributes: pin_attributes(sha256),
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&path, PutPayload::from(data.to_vec()), opts)
+            .await
+        {
+            Ok(written) => Ok(Replaced::Done(ObjectVersion(VersionForm::ObjectStore(
+                written.into(),
+            )))),
+            Err(
+                object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. },
+            ) => self.after_failed_match(&path, sha256).await,
             Err(e) => Err(map_err(e)),
         }
     }
@@ -2162,10 +2235,15 @@ mod listing_fails_on_a_later_page {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod conditional_write {
-    //! Which object stores NORA takes for ones whose create-if-absent holds (#1210), and what
-    //! `put_if_absent` does on each side of that list.
+    //! Which object stores NORA takes for ones whose conditional writes hold (#1210), what
+    //! `put_if_absent` and `put_if_match` do on each side of that list, and what a replace sends
+    //! and makes of the answer.
     use super::*;
     use crate::storage::{ConditionalWrite, Created};
+
+    fn sha(bytes: &[u8]) -> String {
+        crate::storage::sha256_hex(bytes)
+    }
 
     /// AWS S3 endpoints over https are on the list; any other address — a self-hosted S3, AWS
     /// over plain http, a host that only looks like AWS — is not.
@@ -2208,8 +2286,6 @@ mod conditional_write {
     /// key once and tells a later writer the key is there, leaving the first bytes.
     #[tokio::test]
     async fn a_conditional_write_is_made_only_on_a_store_on_the_list() {
-        use sha2::Digest as _;
-        let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
         let off = ObjectStorage::in_memory();
         assert!(matches!(
             off.conditional_write(),
@@ -2228,5 +2304,229 @@ mod conditional_write {
             Created::Existing
         );
         assert_eq!(&on.get("raw/k").await.unwrap().0[..], b"a");
+    }
+
+    #[tokio::test]
+    async fn a_store_off_the_list_refuses_a_replace_and_writes_nothing() {
+        let off = ObjectStorage::in_memory();
+        off.put("raw/k", b"old", &sha(b"old")).await.unwrap();
+        let (_, _, version) = off.get_versioned("raw/k").await.unwrap();
+        for key in ["raw/k", "raw/absent"] {
+            let replaced = off.put_if_match(key, b"new", &sha(b"new"), &version).await;
+            assert!(
+                matches!(&replaced, Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported),
+                "{replaced:?}"
+            );
+        }
+        assert_eq!(off.list("").await.unwrap(), vec!["raw/k".to_string()]);
+        let (bytes, pin) = off.get("raw/k").await.unwrap();
+        assert_eq!((&bytes[..], pin), (&b"old"[..], Some(sha(b"old"))));
+    }
+
+    /// `get` finds an object stored under the older `_at_` spelling of its key. A replace writes
+    /// the key as it is spelled now, so a versioned read finds nothing there.
+    #[tokio::test]
+    async fn a_versioned_read_does_not_fall_back_to_the_older_spelling_of_a_key() {
+        let storage = ObjectStorage::in_memory();
+        storage
+            .store()
+            .put(
+                &Path::from("npm/_at_scope/k"),
+                PutPayload::from_static(b"old"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&storage.get("npm/@scope/k").await.unwrap().0[..], b"old");
+        assert!(matches!(
+            storage.get_versioned("npm/@scope/k").await,
+            Err(StorageError::NotFound)
+        ));
+    }
+
+    /// The version a provider's object is at, as the header of a conditional PUT names it.
+    struct Provider {
+        name: &'static str,
+        condition: &'static str,
+        first: &'static str,
+        second: &'static str,
+    }
+
+    const PROVIDERS: [Provider; 2] = [
+        Provider {
+            name: "s3",
+            condition: "if-match",
+            first: "\"v1\"",
+            second: "\"v2\"",
+        },
+        Provider {
+            name: "gcs",
+            condition: "x-goog-if-generation-match",
+            first: "1",
+            second: "2",
+        },
+    ];
+
+    /// An answer that describes three bytes at version `n`, pinned to `pin`, as both providers
+    /// send it.
+    fn described(n: u8, pin: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200)
+            .insert_header("ETag", format!("\"v{n}\"").as_str())
+            .insert_header("x-goog-generation", n.to_string().as_str())
+            .insert_header("Last-Modified", "Sun, 01 Nov 2026 00:00:00 GMT")
+            .insert_header("Content-Length", "3")
+            .insert_header("x-amz-meta-sha256", pin)
+            .insert_header("x-goog-meta-sha256", pin)
+    }
+
+    async fn answer(
+        server: &wiremock::MockServer,
+        method: &str,
+        answer: wiremock::ResponseTemplate,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method(method))
+            .respond_with(answer)
+            .mount(server)
+            .await;
+    }
+
+    /// A store of `provider` whose object is `old` at its first version, as read from it.
+    async fn read_from(
+        provider: &Provider,
+    ) -> (wiremock::MockServer, ObjectStorage, ObjectVersion) {
+        use std::io::Write as _;
+        let server = wiremock::MockServer::start().await;
+        answer(
+            &server,
+            "GET",
+            described(1, &sha(b"old")).set_body_string("old"),
+        )
+        .await;
+        let storage = if provider.name == "s3" {
+            ObjectStorage::new(
+                &server.uri(),
+                "b",
+                "us-east-1",
+                Some("access"),
+                Some("secret"),
+                false,
+                &[],
+            )
+        } else {
+            let mut key = tempfile::NamedTempFile::new().unwrap();
+            write!(
+                key,
+                r#"{{"disable_oauth": true, "private_key": "unused", "private_key_id": "unused", "client_email": "nora@test"}}"#
+            )
+            .unwrap();
+            // The GCS client reads the environment while it is built.
+            let _lock = crate::test_env::env_lock();
+            ObjectStorage::new_gcs(
+                "b",
+                Some(key.path().to_str().unwrap()),
+                Some(&server.uri()),
+                &[],
+            )
+        }
+        .with_conditional_write(ConditionalWrite::Known);
+        let (bytes, pin, version) = storage.get_versioned("raw/k").await.unwrap();
+        assert_eq!((&bytes[..], pin), (&b"old"[..], Some(sha(b"old"))));
+        (server, storage, version)
+    }
+
+    /// What each PUT that `server` received named as its condition.
+    async fn conditions(server: &wiremock::MockServer, provider: &Provider) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| {
+                r.headers
+                    .get(provider.condition)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_replace_names_the_version_read_and_a_412_over_other_bytes_is_changed() {
+        for provider in &PROVIDERS {
+            let (server, storage, version) = read_from(provider).await;
+            answer(&server, "PUT", wiremock::ResponseTemplate::new(412)).await;
+            answer(&server, "HEAD", described(2, &sha(b"two"))).await;
+            let replaced = storage
+                .put_if_match("raw/k", b"new", &sha(b"new"), &version)
+                .await;
+            assert!(
+                matches!(replaced, Ok(Replaced::Changed)),
+                "{}: {replaced:?}",
+                provider.name
+            );
+            assert_eq!(conditions(&server, provider).await, [provider.first]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replace_the_store_answers_with_not_found_is_changed() {
+        for provider in &PROVIDERS {
+            let (server, storage, version) = read_from(provider).await;
+            answer(&server, "PUT", wiremock::ResponseTemplate::new(404)).await;
+            answer(&server, "HEAD", wiremock::ResponseTemplate::new(404)).await;
+            let replaced = storage
+                .put_if_match("raw/k", b"new", &sha(b"new"), &version)
+                .await;
+            assert!(
+                matches!(replaced, Ok(Replaced::Changed)),
+                "{}: {replaced:?}",
+                provider.name
+            );
+        }
+    }
+
+    /// The store applies a PUT and answers 500. The client sends it again, and the condition fails
+    /// over the bytes the first one wrote: `Done`, at the version they are at.
+    #[tokio::test]
+    async fn a_replace_sent_again_over_its_own_bytes_is_done() {
+        for provider in &PROVIDERS {
+            let (server, storage, version) = read_from(provider).await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .respond_with(wiremock::ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            answer(&server, "PUT", wiremock::ResponseTemplate::new(412)).await;
+            answer(&server, "HEAD", described(2, &sha(b"new"))).await;
+            let replaced = storage
+                .put_if_match("raw/k", b"new", &sha(b"new"), &version)
+                .await;
+            let Ok(Replaced::Done(now)) = replaced else {
+                panic!("{}: {replaced:?}", provider.name);
+            };
+            storage
+                .put_if_match("raw/k", b"end", &sha(b"end"), &now)
+                .await
+                .unwrap();
+            assert_eq!(
+                conditions(&server, provider).await,
+                [provider.first, provider.first, provider.second]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_412_over_an_object_that_cannot_be_read_is_an_error() {
+        for provider in &PROVIDERS {
+            let (server, storage, version) = read_from(provider).await;
+            answer(&server, "PUT", wiremock::ResponseTemplate::new(412)).await;
+            answer(&server, "HEAD", wiremock::ResponseTemplate::new(403)).await;
+            let replaced = storage
+                .put_if_match("raw/k", b"new", &sha(b"new"), &version)
+                .await;
+            assert!(replaced.is_err(), "{}: {replaced:?}", provider.name);
+        }
     }
 }

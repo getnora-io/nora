@@ -214,10 +214,10 @@ pub enum RepinOutcome {
 }
 
 /// Whether a store's conditional writes are known to hold: an object written only when none is
-/// at its key, atomically against any other writer, and an error — never a write — when the store
-/// cannot tell whether one is there. Known for the local disk and AWS S3; any other store is
-/// `Unknown` with the reason, whatever a probe of it shows: a probe passes on a healthy store and
-/// says nothing of the same store under a fault (#1210).
+/// at its key, or only while the one there is at the version given, atomically against any other
+/// writer, and an error — never a write — when the store cannot tell. Known for the local disk
+/// and AWS S3; any other store is `Unknown` with the reason, whatever a probe of it shows: a probe
+/// passes on a healthy store and says nothing of the same store under a fault (#1210).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConditionalWrite {
     Known,
@@ -233,6 +233,50 @@ pub enum Created {
     Existing,
 }
 
+/// One stored state of an object, as its store names it: read with the bytes
+/// ([`StorageBackend::get_versioned`]) and named by a later replace
+/// ([`StorageBackend::put_if_match`]). It means something only to the store that gave it, so a
+/// caller keeps it and hands it back, and cannot look inside. A store may name two states that
+/// hold the same bytes alike.
+#[derive(Debug, Clone)]
+pub struct ObjectVersion(VersionForm);
+
+#[derive(Debug, Clone)]
+enum VersionForm {
+    /// The `ETag` and the version an object store answered with: S3 compares the first, Google
+    /// Cloud Storage the second (the generation).
+    ObjectStore(object_store::UpdateVersion),
+    /// The SHA-256 of the bytes on the local disk, computed from them and not taken from the pin.
+    Local(String),
+}
+
+/// What a conditional replace ([`StorageBackend::put_if_match`]) left at its key.
+#[derive(Debug, Clone)]
+pub enum Replaced {
+    /// The object is the data of this call, at this version.
+    Done(ObjectVersion),
+    /// The object is not the data of this call: it is at a version other than the one given, or
+    /// absent. The write of this call may still have been made and then replaced by a later
+    /// writer. While every writer of the key uses `put_if_match` no update is lost by that, since
+    /// the later writer read this one's version; a plain `put` replaces without a read.
+    Changed,
+}
+
+fn unsupported(key: &str, why: &str) -> StorageError {
+    StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("{key}: {why}"),
+    ))
+}
+
+/// A version handed to a store of another kind than the one that gave it.
+fn foreign_version(key: &str) -> StorageError {
+    StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("{key}: the version given is not one of this kind of store"),
+    ))
+}
+
 /// Storage backend trait.
 ///
 /// Every backend owns the SHA-256 integrity pin of the artifacts it stores and
@@ -244,11 +288,12 @@ pub trait StorageBackend: Send + Sync {
     /// Store `data` under `key`, pinned to `sha256`. Fails closed: a body whose
     /// pin cannot be recorded is reported as a failed write (#582/#604).
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()>;
-    /// Whether the conditional writes of this store ([`put_if_absent`](Self::put_if_absent)) are
-    /// known to hold ([`ConditionalWrite`]). A backend that does not say is `Unknown`.
+    /// Whether the conditional writes of this store ([`put_if_absent`](Self::put_if_absent),
+    /// [`put_if_match`](Self::put_if_match)) are known to hold ([`ConditionalWrite`]). A backend
+    /// that does not say is `Unknown`.
     fn conditional_write(&self) -> ConditionalWrite {
         ConditionalWrite::Unknown(format!(
-            "the {} store is not one whose conditional create is known to hold",
+            "the {} store is not one whose conditional writes are known to hold",
             self.backend_name()
         ))
     }
@@ -257,10 +302,31 @@ pub trait StorageBackend: Send + Sync {
     /// durable, as after [`sync_key`](Self::sync_key). A store without conditional writes
     /// refuses.
     async fn put_if_absent(&self, key: &str, _data: &[u8], _sha256: &str) -> Result<Created> {
-        Err(StorageError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("{}: this store has no conditional create", key),
-        )))
+        Err(unsupported(key, "this store has no conditional writes"))
+    }
+    /// The bytes, the recorded pin (`None`: open-world, as in [`get`](Self::get)) and the version
+    /// of one stored state, from one read: the version a later
+    /// [`put_if_match`](Self::put_if_match) names. It reads the key that
+    /// [`put_if_absent`](Self::put_if_absent) and `put_if_match` write, and never falls back to an
+    /// older encoding of it: a version of another physical object could not be replaced. A store
+    /// without versions refuses.
+    async fn get_versioned(&self, key: &str) -> Result<(Bytes, Option<String>, ObjectVersion)> {
+        Err(unsupported(key, "this store has no object versions"))
+    }
+    /// Replace the object at `key` with `data`, pinned to `sha256`, only while it is at
+    /// `version`. An absent object is [`Replaced::Changed`], and none is created. An object that is
+    /// `data` already is [`Replaced::Done`], whatever its version: the request may have reached the
+    /// store before, and writers of the same bytes are all `Done`. Once `Done` is returned the
+    /// object is durable. After an error the caller cannot know whether the object was replaced,
+    /// and must read it again. A store without conditional writes refuses, and writes nothing.
+    async fn put_if_match(
+        &self,
+        key: &str,
+        _data: &[u8],
+        _sha256: &str,
+        _version: &ObjectVersion,
+    ) -> Result<Replaced> {
+        Err(unsupported(key, "this store has no conditional writes"))
     }
     /// Store the file at `src` under `key`, pinned to `sha256`, only if no object is at `key`, as
     /// [`put_if_absent`](Self::put_if_absent) does: an object that is there is left as it is
@@ -547,6 +613,16 @@ impl Storage {
             }
         };
         STORAGE_OPERATIONS.with_label_values(&["get", "ok"]).inc();
+        Self::checked(key, data, pin).await
+    }
+
+    /// The fail-closed integrity gate of a buffered read: `data` is returned only if it hashes to
+    /// `pin`, or if there is none (open-world key).
+    async fn checked(
+        key: &str,
+        data: Bytes,
+        pin: Option<String>,
+    ) -> Result<(Bytes, Option<String>)> {
         let label = registry_label(key);
         STORAGE_GET_BYTES
             .with_label_values(&[label])
@@ -941,6 +1017,40 @@ impl Storage {
         result
     }
 
+    /// The object and the version that a later [`put_if_match`](Self::put_if_match) names
+    /// ([`StorageBackend::get_versioned`]), through the integrity gate of [`get`](Self::get): bytes
+    /// that do not match their pin are not returned, so a caller cannot store them again under a
+    /// pin that does.
+    pub async fn get_versioned(&self, key: &str) -> Result<(Bytes, ObjectVersion)> {
+        validate_storage_key(key)?;
+        let result = self.inner.get_versioned(key).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["get", outcome])
+            .inc();
+        let (data, pin, version) = result?;
+        let (data, _) = Self::checked(key, data, pin).await?;
+        Ok((data, version))
+    }
+
+    /// Replace the object at `key` with `data`, pinned to its SHA-256, only while it is at
+    /// `version` ([`StorageBackend::put_if_match`]).
+    pub async fn put_if_match(
+        &self,
+        key: &str,
+        data: &[u8],
+        version: &ObjectVersion,
+    ) -> Result<Replaced> {
+        validate_storage_key(key)?;
+        let hash = sha256_hex(data);
+        let result = self.inner.put_if_match(key, data, &hash, version).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["put", outcome])
+            .inc();
+        result
+    }
+
     /// Store the file at `src` under `key` only if no object is there
     /// ([`StorageBackend::put_from_path_if_absent`]), pinned to `expected`: the file's SHA-256,
     /// computed as it was staged.
@@ -1075,6 +1185,210 @@ mod tests {
         let backend = Arc::new(ObjectStorage::in_memory());
         let storage = Storage::from_backend(backend.clone());
         (backend, storage)
+    }
+
+    /// The local disk under `dir`, and an object store taken for one whose conditional writes hold.
+    fn stores_with_conditional_writes(dir: &TempDir) -> [(&'static str, Storage); 2] {
+        let object = ObjectStorage::in_memory().with_conditional_write(ConditionalWrite::Known);
+        [
+            (
+                "local",
+                Storage::new_local(dir.path().join("s").to_str().unwrap()),
+            ),
+            ("object", Storage::from_backend(Arc::new(object))),
+        ]
+    }
+
+    fn done(replaced: Result<Replaced>) -> ObjectVersion {
+        match replaced {
+            Ok(Replaced::Done(version)) => version,
+            other => panic!("not done: {other:?}"),
+        }
+    }
+
+    /// The object at `key` is `bytes`, and its pin is theirs.
+    async fn holds(storage: &Storage, key: &str, bytes: &[u8], name: &str) {
+        use nora_registry::verified::GateOutcome;
+        assert_eq!(&storage.get(key).await.unwrap()[..], bytes, "{name}");
+        assert_eq!(storage.pin(key).await, Some(sha256_hex(bytes)), "{name}");
+        assert!(
+            matches!(
+                storage.get_verified(key).await,
+                Ok(GateOutcome::Verified(_))
+            ),
+            "{name}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replace_at_the_version_read_is_done_and_the_next_read_gives_the_new_bytes() {
+        let dir = TempDir::new().unwrap();
+        for (name, storage) in stores_with_conditional_writes(&dir) {
+            let key = "npm/@scope/k";
+            storage.put(key, b"old").await.unwrap();
+            let (read, version) = storage.get_versioned(key).await.unwrap();
+            assert_eq!(&read[..], b"old", "{name}");
+            done(storage.put_if_match(key, b"new", &version).await);
+            holds(&storage, key, b"new", name).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replace_at_an_old_version_leaves_the_bytes_and_the_pin() {
+        let dir = TempDir::new().unwrap();
+        for (name, storage) in stores_with_conditional_writes(&dir) {
+            storage.put("raw/k", b"first").await.unwrap();
+            let (_, old) = storage.get_versioned("raw/k").await.unwrap();
+            storage.put("raw/k", b"second").await.unwrap();
+            let replaced = storage.put_if_match("raw/k", b"third", &old).await;
+            assert!(
+                matches!(replaced, Ok(Replaced::Changed)),
+                "{name}: {replaced:?}"
+            );
+            holds(&storage, "raw/k", b"second", name).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replace_of_an_absent_key_creates_nothing() {
+        let dir = TempDir::new().unwrap();
+        for (name, storage) in stores_with_conditional_writes(&dir) {
+            storage.put("raw/k", b"old").await.unwrap();
+            let (_, version) = storage.get_versioned("raw/k").await.unwrap();
+            storage.delete("raw/k").await.unwrap();
+            for key in ["raw/k", "raw/never/stored"] {
+                let replaced = storage.put_if_match(key, b"new", &version).await;
+                assert!(
+                    matches!(replaced, Ok(Replaced::Changed)),
+                    "{name}: {replaced:?}"
+                );
+            }
+            assert_eq!(
+                storage.list("").await.unwrap(),
+                Vec::<String>::new(),
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    storage.get_versioned("raw/k").await,
+                    Err(StorageError::NotFound)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_many_replaces_at_once_with_one_version_exactly_one_is_done() {
+        let dir = TempDir::new().unwrap();
+        for (name, storage) in stores_with_conditional_writes(&dir) {
+            for round in 0..8 {
+                let key = format!("raw/{round}");
+                storage.put(&key, b"old").await.unwrap();
+                let (_, version) = storage.get_versioned(&key).await.unwrap();
+                let writers: Vec<_> = (0..8)
+                    .map(|n| {
+                        let (storage, key, version) =
+                            (storage.clone(), key.clone(), version.clone());
+                        tokio::spawn(async move {
+                            let body = format!("writer {n}");
+                            storage.put_if_match(&key, body.as_bytes(), &version).await
+                        })
+                    })
+                    .collect();
+                let mut winners = Vec::new();
+                for (n, writer) in writers.into_iter().enumerate() {
+                    match writer.await.unwrap() {
+                        Ok(Replaced::Done(_)) => winners.push(n),
+                        Ok(Replaced::Changed) => {}
+                        Err(e) => panic!("{name}: writer {n}: {e}"),
+                    }
+                }
+                assert_eq!(winners.len(), 1, "{name}: {winners:?}");
+                let body = format!("writer {}", winners[0]);
+                holds(&storage, &key, body.as_bytes(), name).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_version_in_done_names_the_new_state() {
+        let dir = TempDir::new().unwrap();
+        for (name, storage) in stores_with_conditional_writes(&dir) {
+            storage.put("raw/k", b"first").await.unwrap();
+            let (_, first) = storage.get_versioned("raw/k").await.unwrap();
+            let second = done(storage.put_if_match("raw/k", b"second", &first).await);
+            let replaced = storage.put_if_match("raw/k", b"late", &first).await;
+            assert!(
+                matches!(replaced, Ok(Replaced::Changed)),
+                "{name}: {replaced:?}"
+            );
+            done(storage.put_if_match("raw/k", b"third", &second).await);
+            holds(&storage, "raw/k", b"third", name).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replace_with_the_bytes_already_there_is_done_at_any_version() {
+        let dir = TempDir::new().unwrap();
+        for (name, storage) in stores_with_conditional_writes(&dir) {
+            storage.put("raw/k", b"first").await.unwrap();
+            let (_, old) = storage.get_versioned("raw/k").await.unwrap();
+            storage.put("raw/k", b"second").await.unwrap();
+            let now = done(storage.put_if_match("raw/k", b"second", &old).await);
+            holds(&storage, "raw/k", b"second", name).await;
+            done(storage.put_if_match("raw/k", b"third", &now).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_versioned_read_refuses_bytes_that_do_not_match_their_pin() {
+        let dir = TempDir::new().unwrap();
+        for (name, storage) in stores_with_conditional_writes(&dir) {
+            let of_other_bytes = sha256_hex(b"other");
+            storage
+                .inner
+                .put("raw/k", b"tampered", &of_other_bytes)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    storage.get_versioned("raw/k").await,
+                    Err(StorageError::IntegrityViolation)
+                ),
+                "{name}"
+            );
+
+            let src = dir.path().join("unpinned");
+            std::fs::write(&src, b"unpinned").unwrap();
+            storage.put_from_path("raw/u", &src, None).await.unwrap();
+            let (read, version) = storage.get_versioned("raw/u").await.unwrap();
+            assert_eq!(&read[..], b"unpinned", "{name}");
+            done(storage.put_if_match("raw/u", b"pinned", &version).await);
+            holds(&storage, "raw/u", b"pinned", name).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_version_of_another_kind_of_store_is_an_error_and_replaces_nothing() {
+        let dir = TempDir::new().unwrap();
+        let [(_, local), (_, object)] = stores_with_conditional_writes(&dir);
+        for storage in [&local, &object] {
+            storage.put("raw/k", b"old").await.unwrap();
+        }
+        let (_, of_local) = local.get_versioned("raw/k").await.unwrap();
+        let (_, of_object) = object.get_versioned("raw/k").await.unwrap();
+        for (name, storage, foreign) in [
+            ("local", &local, &of_object),
+            ("object", &object, &of_local),
+        ] {
+            let replaced = storage.put_if_match("raw/k", b"new", foreign).await;
+            assert!(
+                matches!(&replaced, Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+                "{name}: {replaced:?}"
+            );
+            holds(storage, "raw/k", b"old", name).await;
+        }
     }
 
     /// A key is an object, never a directory: every read, copy and delete of a key that only
@@ -2036,6 +2350,7 @@ mod tests {
         "get_range",
         "get_reader",
         "get_verified",
+        "get_versioned",
         "list",
         "list_internal",
         "list_with_meta",
@@ -2045,6 +2360,7 @@ mod tests {
         "put_from_path",
         "put_from_path_if_absent",
         "put_if_absent",
+        "put_if_match",
         "repin",
         "stat",
         "stat_exact",
@@ -2072,12 +2388,18 @@ mod tests {
             s.put("raw/a/b", b"canonical").await.unwrap();
             s.put("raw/src", b"other").await.unwrap();
             let mut driven = std::collections::BTreeSet::new();
+            let (_, version) = s.get_versioned("raw/a/b").await.unwrap();
             for key in ["raw/a/b/", "raw/a//b", "raw//a/b"] {
                 let copy_to = refused(&s.copy("raw/src", key, None).await);
                 let copy_from = refused(&s.copy(key, "raw/c", None).await);
                 let checks = [
                     ("put", refused(&s.put(key, b"x").await)),
                     ("put_if_absent", refused(&s.put_if_absent(key, b"x").await)),
+                    (
+                        "put_if_match",
+                        refused(&s.put_if_match(key, b"x", &version).await),
+                    ),
+                    ("get_versioned", refused(&s.get_versioned(key).await)),
                     ("sync_key", refused(&s.sync_key(key).await)),
                     ("get", refused(&s.get(key).await)),
                     ("get_verified", refused(&s.get_verified(key).await)),

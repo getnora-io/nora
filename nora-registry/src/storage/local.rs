@@ -11,7 +11,8 @@ use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    ConditionalWrite, Created, FileMeta, Result, ServerPresence, StorageBackend, StorageError,
+    ConditionalWrite, Created, FileMeta, ObjectVersion, Replaced, Result, ServerPresence,
+    StorageBackend, StorageError, VersionForm,
 };
 use crate::hash_pin_store::HashPinStore;
 
@@ -441,6 +442,23 @@ async fn open_object(path: &Path) -> Result<(fs::File, std::fs::Metadata)> {
         return Err(StorageError::NotFound);
     }
     Ok((file, meta))
+}
+
+/// The whole of an opened object. The buffer is sized from the file at hand (a write replaces it
+/// by a rename, so its length holds): read to its end, it is the file once, not grown by doubling
+/// to twice its size, and goes on as the body without a copy (#1305).
+async fn read_whole(mut file: fs::File, meta: &std::fs::Metadata) -> Result<Bytes> {
+    let mut buffer = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut buffer).await?;
+    Ok(Bytes::from(buffer))
+}
+
+/// The SHA-256 of `bytes`, on the blocking pool: hashing a large body inline would stall the
+/// tokio worker.
+async fn digest_of(bytes: Bytes) -> Result<String> {
+    tokio::task::spawn_blocking(move || super::sha256_hex(&bytes))
+        .await
+        .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))
 }
 
 /// Marks the I/O error of a write the local store cannot hold because the name is taken
@@ -1035,6 +1053,36 @@ impl LocalStorage {
         Ok((file, meta, self.pins.get(key)))
     }
 
+    /// Put `data` at `path`, the file of `key`, and record its pin; both are durable on return.
+    /// The caller holds the key's [`commit_lock`](Self::commit_lock).
+    async fn publish(&self, key: &str, path: &Path, data: &[u8], sha256: &str) -> Result<()> {
+        // Atomic write: write a temp file in staging, fsync, rename into place.
+        // This prevents readers from seeing partial/truncated data during write.
+        // CANCEL-SAFETY: the guard removes the temp file however the write ends —
+        // error or cancellation at any `.await`, `create_tmp_in` included — until the
+        // rename publishes it.
+        let tmp = self.write_tmp(path, data, TmpPlace::Staging).await?;
+        let tmp = match fs::rename(tmp.path(), path).await {
+            Ok(()) => tmp,
+            // The key's directory is on another filesystem than staging (a registry
+            // directory mounted on its own): redo the write beside the key, where the
+            // rename cannot cross. The staged copy goes with its guard.
+            Err(e) if e.raw_os_error() == Some(EXDEV) => {
+                drop(tmp);
+                let beside = self.write_tmp(path, data, TmpPlace::BesideKey).await?;
+                if let Err(e) = fs::rename(beside.path(), path).await {
+                    return Err(write_failure(&self.base_path, path, e).await);
+                }
+                beside
+            }
+            Err(e) => return Err(write_failure(&self.base_path, path, e).await),
+        };
+        tmp.published();
+        // Durability: make the rename's directory entry survive power-loss.
+        sync_parent_dir(path).await?;
+        self.record_pin(key, sha256).await
+    }
+
     /// Record `sha256` for `key`, on the blocking pool (the append is
     /// filesystem I/O). Fails closed: an artifact whose pin did not reach the
     /// disk would silently downgrade to open-world after the next restart — the
@@ -1255,34 +1303,10 @@ impl StorageBackend for LocalStorage {
             }
         }
 
-        // Atomic write: write a temp file in staging, fsync, rename into place.
-        // This prevents readers from seeing partial/truncated data during write.
         // Body and pin are published as one critical section (#1041, see commit_lock).
         let lock = self.commit_lock(key);
         let _commit = lock.lock().await;
-        // CANCEL-SAFETY: the guard removes the temp file however the write ends —
-        // error or cancellation at any `.await`, `create_tmp_in` included — until the
-        // rename publishes it.
-        let tmp = self.write_tmp(&path, data, TmpPlace::Staging).await?;
-        let tmp = match fs::rename(tmp.path(), &path).await {
-            Ok(()) => tmp,
-            // The key's directory is on another filesystem than staging (a registry
-            // directory mounted on its own): redo the write beside the key, where the
-            // rename cannot cross. The staged copy goes with its guard.
-            Err(e) if e.raw_os_error() == Some(EXDEV) => {
-                drop(tmp);
-                let beside = self.write_tmp(&path, data, TmpPlace::BesideKey).await?;
-                if let Err(e) = fs::rename(beside.path(), &path).await {
-                    return Err(write_failure(&self.base_path, &path, e).await);
-                }
-                beside
-            }
-            Err(e) => return Err(write_failure(&self.base_path, &path, e).await),
-        };
-        tmp.published();
-        // Durability: make the rename's directory entry survive power-loss.
-        sync_parent_dir(&path).await?;
-        self.record_pin(key, sha256).await
+        self.publish(key, &path, data, sha256).await
     }
 
     fn conditional_write(&self) -> ConditionalWrite {
@@ -1363,15 +1387,44 @@ impl StorageBackend for LocalStorage {
         // `open_version` returns the pin with the file (#1153). A pin looked up after the read
         // can belong to the previous body, because a write renames the new body into place
         // before it records the new pin.
-        let (mut file, meta, pin) = self.open_version(key).await?;
+        let (file, meta, pin) = self.open_version(key).await?;
+        Ok((read_whole(file, &meta).await?, pin))
+    }
 
-        // Sized from the file at hand (a write replaces it by a rename, so its length holds):
-        // read to its end, the buffer is the file once, not grown by doubling to twice its
-        // size, and goes on as the body without a copy (#1305).
-        let mut buffer = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.read_to_end(&mut buffer).await?;
+    async fn get_versioned(&self, key: &str) -> Result<(Bytes, Option<String>, ObjectVersion)> {
+        let (bytes, pin) = self.get(key).await?;
+        let version = ObjectVersion(VersionForm::Local(digest_of(bytes.clone()).await?));
+        Ok((bytes, pin, version))
+    }
 
-        Ok((Bytes::from(buffer), pin))
+    /// Compare and replace under the key's commit lock, which every write of this process takes.
+    /// It does not hold against another process on the same directory, as [`put`](Self::put) does
+    /// not. Bytes that are `data` already are written again: a write that failed between its rename
+    /// and its pin left them with the pin of the bytes before, and perhaps not durable.
+    async fn put_if_match(
+        &self,
+        key: &str,
+        data: &[u8],
+        sha256: &str,
+        version: &ObjectVersion,
+    ) -> Result<Replaced> {
+        let VersionForm::Local(version) = &version.0 else {
+            return Err(super::foreign_version(key));
+        };
+        let new = sha256.to_ascii_lowercase();
+        let path = self.key_to_path(key);
+        let lock = self.commit_lock(key);
+        let _commit = lock.lock().await;
+        let stored = match open_object(&path).await {
+            Ok((file, meta)) => digest_of(read_whole(file, &meta).await?).await?,
+            Err(StorageError::NotFound) => return Ok(Replaced::Changed),
+            Err(e) => return Err(e),
+        };
+        if stored != *version && stored != new {
+            return Ok(Replaced::Changed);
+        }
+        self.publish(key, &path, data, &new).await?;
+        Ok(Replaced::Done(ObjectVersion(VersionForm::Local(new))))
     }
 
     async fn pin(&self, key: &str) -> Option<String> {
@@ -1899,6 +1952,28 @@ mod tests {
                 &bodies[created[0]][..]
             );
         }
+    }
+
+    /// A write that failed after its rename leaves its bytes with the pin of the bytes before. The
+    /// same write asked again as a replace is `Done` only with the pin recorded.
+    #[tokio::test]
+    async fn a_replace_with_the_bytes_already_there_records_their_pin() {
+        use crate::storage::{Replaced, StorageBackend};
+        use sha2::Digest as _;
+        let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+        let dir = tempfile::tempdir().unwrap();
+        let storage = super::LocalStorage::new(dir.path().join("s").to_str().unwrap());
+        storage.put("raw/k", b"old", &sha(b"old")).await.unwrap();
+        let (_, _, version) = storage.get_versioned("raw/k").await.unwrap();
+        std::fs::write(storage.key_to_path("raw/k"), b"new").unwrap();
+        assert_eq!(storage.pin("raw/k").await, Some(sha(b"old")));
+
+        let replaced = storage
+            .put_if_match("raw/k", b"new", &sha(b"new"), &version)
+            .await;
+        assert!(matches!(replaced, Ok(Replaced::Done(_))), "{replaced:?}");
+        let (bytes, pin) = storage.get("raw/k").await.unwrap();
+        assert_eq!((&bytes[..], pin), (&b"new"[..], Some(sha(b"new"))));
     }
 
     #[test]
