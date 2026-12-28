@@ -11,7 +11,7 @@ use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    ConditionalCreate, Created, FileMeta, Result, ServerPresence, StorageBackend, StorageError,
+    ConditionalWrite, Created, FileMeta, Result, ServerPresence, StorageBackend, StorageError,
 };
 use crate::hash_pin_store::HashPinStore;
 
@@ -1149,7 +1149,7 @@ impl LocalStorage {
         }
     }
 
-    /// What a conditional create that `linked` a file at `path` found: a name that was taken is
+    /// What a create-if-absent that `linked` a file at `path` found: a name that was taken is
     /// `Existing`, and a new one is pinned and made durable up to the store's root before `New`.
     async fn finish_create(
         &self,
@@ -1285,8 +1285,8 @@ impl StorageBackend for LocalStorage {
         self.record_pin(key, sha256).await
     }
 
-    fn conditional_create(&self) -> ConditionalCreate {
-        ConditionalCreate::Known
+    fn conditional_write(&self) -> ConditionalWrite {
+        ConditionalWrite::Known
     }
 
     /// A new name for a durable temp file, made with `link`, which never replaces a file at the

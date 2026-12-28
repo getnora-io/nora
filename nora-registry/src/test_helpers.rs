@@ -683,10 +683,10 @@ pub struct OpCountingBackend {
 /// number of round-trips whether it lists 1 item or 100.
 pub fn op_counting_storage() -> (Storage, Arc<OpCounts>) {
     let counts = Arc::new(OpCounts::default());
-    // As a store whose conditional create holds, as the in-memory one's does.
+    // As a store whose conditional writes hold, as the in-memory one's does.
     let backend = OpCountingBackend {
         inner: crate::storage::ObjectStorage::in_memory()
-            .with_conditional_create(crate::storage::ConditionalCreate::Known),
+            .with_conditional_write(crate::storage::ConditionalWrite::Known),
         counts: Arc::clone(&counts),
     };
     (Storage::from_backend(Arc::new(backend)), counts)
@@ -694,8 +694,8 @@ pub fn op_counting_storage() -> (Storage, Arc<OpCounts>) {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for OpCountingBackend {
-    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
-        self.inner.conditional_create()
+    fn conditional_write(&self) -> crate::storage::ConditionalWrite {
+        self.inner.conditional_write()
     }
     async fn put_if_absent(
         &self,
@@ -1155,11 +1155,11 @@ pub struct OutageBackend {
 /// An in-memory [`Storage`] to seed while it is up, and its outage switch.
 pub fn outage_storage() -> (Storage, StorageOutage) {
     let outage = StorageOutage(Arc::default(), Arc::default());
-    // As a store whose conditional create holds, as the in-memory one's does.
+    // As a store whose conditional writes hold, as the in-memory one's does.
     let backend = OutageBackend {
         inner: Arc::new(
             crate::storage::ObjectStorage::in_memory()
-                .with_conditional_create(crate::storage::ConditionalCreate::Known),
+                .with_conditional_write(crate::storage::ConditionalWrite::Known),
         ),
         outage: outage.clone(),
     };
@@ -1204,8 +1204,8 @@ impl OutageBackend {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for OutageBackend {
-    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
-        self.inner.conditional_create()
+    fn conditional_write(&self) -> crate::storage::ConditionalWrite {
+        self.inner.conditional_write()
     }
     async fn put_if_absent(
         &self,
@@ -1709,17 +1709,17 @@ pub fn list_counting_storage(
     list_counting(backend, None)
 }
 
-/// [`list_counting_storage`] whose conditional create is taken to be `verdict`.
+/// [`list_counting_storage`] whose conditional writes are taken to be `verdict`.
 pub fn list_counting_storage_with(
     backend: &'static str,
-    verdict: crate::storage::ConditionalCreate,
+    verdict: crate::storage::ConditionalWrite,
 ) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
     list_counting(backend, Some(verdict))
 }
 
 fn list_counting(
     backend: &'static str,
-    verdict: Option<crate::storage::ConditionalCreate>,
+    verdict: Option<crate::storage::ConditionalWrite>,
 ) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
     let inner = Arc::new(object_store::memory::InMemory::new());
     let listings = Arc::new(Listings::default());
@@ -1729,7 +1729,7 @@ fn list_counting(
     };
     let mut backend = crate::storage::ObjectStorage::over_named(Box::new(store), backend);
     if let Some(verdict) = verdict {
-        backend = backend.with_conditional_create(verdict);
+        backend = backend.with_conditional_write(verdict);
     }
     (Storage::from_backend(Arc::new(backend)), inner, listings)
 }
@@ -2521,8 +2521,8 @@ pub fn mutation_probe(path: &str) -> (Storage, ProbeHandle) {
 
 #[async_trait::async_trait]
 impl crate::storage::StorageBackend for MutationProbe {
-    fn conditional_create(&self) -> crate::storage::ConditionalCreate {
-        self.inner.conditional_create()
+    fn conditional_write(&self) -> crate::storage::ConditionalWrite {
+        self.inner.conditional_write()
     }
     async fn put_if_absent(
         &self,

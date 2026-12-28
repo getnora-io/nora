@@ -21,7 +21,7 @@ const READS: &[&str] = &[
     "total_size",
     "backend_name",
     "pin",
-    "conditional_create",
+    "conditional_write",
 ];
 
 fn is_test_only(attrs: &[syn::Attribute]) -> bool {

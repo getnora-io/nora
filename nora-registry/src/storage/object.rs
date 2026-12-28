@@ -183,9 +183,9 @@ pub struct ObjectStorage {
     /// task stalls or dies, the stale flag would otherwise pin readiness forever. A refresh
     /// older than `HEALTH_MAX_STALE_SECS` is treated as unreachable (#872).
     last_refresh_unix: std::sync::atomic::AtomicU64,
-    /// Whether this store's conditional create is known to hold, decided by what the store is
+    /// Whether this store's conditional writes are known to hold, decided by what the store is
     /// (AWS S3 by its endpoint), never by a probe (#1210).
-    conditional_create: super::ConditionalCreate,
+    conditional_write: super::ConditionalWrite,
 }
 
 /// Whether `endpoint` is AWS S3 itself, whose `If-None-Match: *` create is atomic and answers an
@@ -207,12 +207,12 @@ fn is_aws_s3_endpoint(endpoint: &str) -> bool {
         .any(|label| label == "s3" || label.starts_with("s3-"))
 }
 
-/// What an S3 endpoint's conditional create is known to be ([`is_aws_s3_endpoint`]).
-fn s3_conditional_create(endpoint: &str) -> super::ConditionalCreate {
+/// What an S3 endpoint's conditional writes are known to be ([`is_aws_s3_endpoint`]).
+fn s3_conditional_write(endpoint: &str) -> super::ConditionalWrite {
     if is_aws_s3_endpoint(endpoint) {
-        super::ConditionalCreate::Known
+        super::ConditionalWrite::Known
     } else {
-        super::ConditionalCreate::Unknown(
+        super::ConditionalWrite::Unknown(
             "an S3-compatible store other than AWS S3: its create-if-absent is not known to hold \
              when the store cannot reach its quorum"
                 .to_string(),
@@ -272,7 +272,7 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
-            conditional_create: s3_conditional_create(url),
+            conditional_write: s3_conditional_write(url),
         }
     }
 
@@ -331,7 +331,7 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
-            conditional_create: super::ConditionalCreate::Unknown(
+            conditional_write: super::ConditionalWrite::Unknown(
                 "Google Cloud Storage: not on the list of stores whose create-if-absent NORA \
                  relies on"
                     .to_string(),
@@ -350,7 +350,7 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(true),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
-            conditional_create: s3_conditional_create("http://127.0.0.1:9000"),
+            conditional_write: s3_conditional_write("http://127.0.0.1:9000"),
         }
     }
 
@@ -371,14 +371,14 @@ impl ObjectStorage {
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
             last_refresh_unix: std::sync::atomic::AtomicU64::new(0),
-            conditional_create: s3_conditional_create("http://127.0.0.1:9000"),
+            conditional_write: s3_conditional_write("http://127.0.0.1:9000"),
         }
     }
 
-    /// Test-only: the store taken for one whose conditional create is `verdict`, as AWS S3 is.
+    /// Test-only: the store taken for one whose conditional writes are `verdict`, as AWS S3 is.
     #[cfg(test)]
-    pub(crate) fn with_conditional_create(mut self, verdict: super::ConditionalCreate) -> Self {
-        self.conditional_create = verdict;
+    pub(crate) fn with_conditional_write(mut self, verdict: super::ConditionalWrite) -> Self {
+        self.conditional_write = verdict;
         self
     }
 
@@ -574,14 +574,14 @@ impl StorageBackend for ObjectStorage {
         Ok(())
     }
 
-    fn conditional_create(&self) -> super::ConditionalCreate {
-        self.conditional_create.clone()
+    fn conditional_write(&self) -> super::ConditionalWrite {
+        self.conditional_write.clone()
     }
 
     /// `PutMode::Create`: `If-None-Match: *` on S3, `ifGenerationMatch=0` on GCS. The store
     /// answers that an object is there with a failed precondition; that is `Existing`.
     async fn put_if_absent(&self, key: &str, data: &[u8], sha256: &str) -> Result<super::Created> {
-        if let super::ConditionalCreate::Unknown(why) = &self.conditional_create {
+        if let super::ConditionalWrite::Unknown(why) = &self.conditional_write {
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 format!("{key}: {why}"),
@@ -2161,11 +2161,11 @@ mod listing_fails_on_a_later_page {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod conditional_create {
+mod conditional_write {
     //! Which object stores NORA takes for ones whose create-if-absent holds (#1210), and what
     //! `put_if_absent` does on each side of that list.
     use super::*;
-    use crate::storage::{ConditionalCreate, Created};
+    use crate::storage::{ConditionalWrite, Created};
 
     /// AWS S3 endpoints over https are on the list; any other address — a self-hosted S3, AWS
     /// over plain http, a host that only looks like AWS — is not.
@@ -2181,7 +2181,7 @@ mod conditional_create {
             " https://s3.amazonaws.com ",
         ] {
             assert!(is_aws_s3_endpoint(endpoint), "{endpoint}");
-            assert_eq!(s3_conditional_create(endpoint), ConditionalCreate::Known);
+            assert_eq!(s3_conditional_write(endpoint), ConditionalWrite::Known);
         }
         for endpoint in [
             "http://127.0.0.1:9000",
@@ -2198,30 +2198,27 @@ mod conditional_create {
         ] {
             assert!(!is_aws_s3_endpoint(endpoint), "{endpoint}");
             assert!(
-                matches!(
-                    s3_conditional_create(endpoint),
-                    ConditionalCreate::Unknown(_)
-                ),
+                matches!(s3_conditional_write(endpoint), ConditionalWrite::Unknown(_)),
                 "{endpoint}"
             );
         }
     }
 
-    /// A store off the list refuses a conditional create and writes nothing; one on it creates a
+    /// A store off the list refuses a create-if-absent and writes nothing; one on it creates a
     /// key once and tells a later writer the key is there, leaving the first bytes.
     #[tokio::test]
-    async fn a_conditional_create_is_made_only_on_a_store_on_the_list() {
+    async fn a_conditional_write_is_made_only_on_a_store_on_the_list() {
         use sha2::Digest as _;
         let sha = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
         let off = ObjectStorage::in_memory();
         assert!(matches!(
-            off.conditional_create(),
-            ConditionalCreate::Unknown(_)
+            off.conditional_write(),
+            ConditionalWrite::Unknown(_)
         ));
         assert!(off.put_if_absent("raw/k", b"a", &sha(b"a")).await.is_err());
         assert!(off.list("").await.unwrap().is_empty());
 
-        let on = ObjectStorage::in_memory().with_conditional_create(ConditionalCreate::Known);
+        let on = ObjectStorage::in_memory().with_conditional_write(ConditionalWrite::Known);
         assert_eq!(
             on.put_if_absent("raw/k", b"a", &sha(b"a")).await.unwrap(),
             Created::New

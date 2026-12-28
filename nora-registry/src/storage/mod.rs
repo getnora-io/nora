@@ -213,18 +213,18 @@ pub enum RepinOutcome {
     DiskMismatch { disk: String, expected: String },
 }
 
-/// Whether a store's conditional create is known to hold: an object written only when none is
+/// Whether a store's conditional writes are known to hold: an object written only when none is
 /// at its key, atomically against any other writer, and an error — never a write — when the store
 /// cannot tell whether one is there. Known for the local disk and AWS S3; any other store is
 /// `Unknown` with the reason, whatever a probe of it shows: a probe passes on a healthy store and
 /// says nothing of the same store under a fault (#1210).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConditionalCreate {
+pub enum ConditionalWrite {
     Known,
     Unknown(String),
 }
 
-/// What a conditional create ([`StorageBackend::put_if_absent`]) found at its key.
+/// What a create-if-absent ([`StorageBackend::put_if_absent`]) found at its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Created {
     /// Nothing was there: the object written is the one at the key.
@@ -244,17 +244,17 @@ pub trait StorageBackend: Send + Sync {
     /// Store `data` under `key`, pinned to `sha256`. Fails closed: a body whose
     /// pin cannot be recorded is reported as a failed write (#582/#604).
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()>;
-    /// Whether [`put_if_absent`](Self::put_if_absent) of this store is known to hold
-    /// ([`ConditionalCreate`]). A backend that does not say is `Unknown`.
-    fn conditional_create(&self) -> ConditionalCreate {
-        ConditionalCreate::Unknown(format!(
+    /// Whether the conditional writes of this store ([`put_if_absent`](Self::put_if_absent)) are
+    /// known to hold ([`ConditionalWrite`]). A backend that does not say is `Unknown`.
+    fn conditional_write(&self) -> ConditionalWrite {
+        ConditionalWrite::Unknown(format!(
             "the {} store is not one whose conditional create is known to hold",
             self.backend_name()
         ))
     }
     /// Store `data` under `key`, pinned to `sha256`, only if no object is at `key`: an existing
     /// object is left as it is ([`Created::Existing`]). Once `New` is returned the object is
-    /// durable, as after [`sync_key`](Self::sync_key). A store without a conditional create
+    /// durable, as after [`sync_key`](Self::sync_key). A store without conditional writes
     /// refuses.
     async fn put_if_absent(&self, key: &str, _data: &[u8], _sha256: &str) -> Result<Created> {
         Err(StorageError::Io(std::io::Error::new(
@@ -923,9 +923,9 @@ impl Storage {
         }
     }
 
-    /// Whether the store's conditional create is known to hold ([`ConditionalCreate`]).
-    pub fn conditional_create(&self) -> ConditionalCreate {
-        self.inner.conditional_create()
+    /// Whether the store's conditional writes are known to hold ([`ConditionalWrite`]).
+    pub fn conditional_write(&self) -> ConditionalWrite {
+        self.inner.conditional_write()
     }
 
     /// Store `data` under `key` only if no object is there ([`StorageBackend::put_if_absent`]),

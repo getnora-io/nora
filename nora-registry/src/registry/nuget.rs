@@ -3627,7 +3627,7 @@ pub(crate) fn authorize_push(
 }
 
 /// Leave `nuget.push` on only over a store a pushed version can be committed into: one whose
-/// conditional create is known to hold and passes the probe ([`hosted_writes`]). Otherwise push
+/// conditional writes are known to hold and passes the probe ([`hosted_writes`]). Otherwise push
 /// is turned off and the reason logged; NORA serves as it does without push. The server and the
 /// tests settle it the same way, before the routes are built.
 pub(crate) async fn settle_push(
@@ -4592,7 +4592,7 @@ async fn same_as_recorded(
 }
 
 /// Whether NORA may write hosted NuGet packages into `storage`, and if not, why (#1210). Only a store
-/// whose conditional create is known to hold may: the record of a version is created only where
+/// whose conditional writes are known to hold may: the record of a version is created only where
 /// none is, and a store that might replace it under a fault would let a later writer change the
 /// bytes of a version clients already have. The store is then probed — writers at once creating
 /// one key, exactly one of them must, and what is read back by the key and by a listing must be
@@ -4601,7 +4601,7 @@ async fn same_as_recorded(
 pub(crate) async fn hosted_writes(
     storage: &crate::storage::Storage,
 ) -> Result<(), HostedWritesRefused> {
-    if let crate::storage::ConditionalCreate::Unknown(why) = storage.conditional_create() {
+    if let crate::storage::ConditionalWrite::Unknown(why) = storage.conditional_write() {
         return Err(HostedWritesRefused(why));
     }
     const ROUNDS: usize = 3;
@@ -4633,7 +4633,7 @@ pub(crate) struct HostedWritesRefused(pub(crate) String);
 /// Where [`hosted_writes`] probes the store: under `nuget/`, outside every package's prefix.
 const PROBE_PREFIX: &str = "nuget/.conditional-create-probe/";
 
-/// Whether one round of the probe of [`hosted_writes`] found what a conditional create must do.
+/// Whether one round of the probe of [`hosted_writes`] found what a create-if-absent must do.
 async fn probe_verdict(
     storage: &crate::storage::Storage,
     key: &str,
@@ -9097,8 +9097,8 @@ mod review_1233_second_pass {
 
     #[async_trait::async_trait]
     impl StorageBackend for HostedListingFails {
-        fn conditional_create(&self) -> crate::storage::ConditionalCreate {
-            self.inner.conditional_create()
+        fn conditional_write(&self) -> crate::storage::ConditionalWrite {
+            self.inner.conditional_write()
         }
         async fn put_if_absent(
             &self,
@@ -9941,18 +9941,18 @@ mod push {
         assert_eq!(nuget_keys(&ctx).await, Vec::<String>::new());
     }
 
-    /// Readiness 9 (server): push is on only over a store whose conditional create is known to
+    /// Readiness 9 (server): push is on only over a store whose conditional writes are known to
     /// hold and passes the probe. Over any other store NORA serves as without push: the index
     /// names no publish resource and the publish path is not there.
     #[tokio::test]
-    async fn push_is_off_over_a_store_whose_conditional_create_is_not_known() {
+    async fn push_is_off_over_a_store_whose_conditional_writes_are_not_known() {
         let upstream = upstream().await;
         for (verdict, on) in [
             (
-                crate::storage::ConditionalCreate::Unknown("not on the list".to_string()),
+                crate::storage::ConditionalWrite::Unknown("not on the list".to_string()),
                 false,
             ),
-            (crate::storage::ConditionalCreate::Known, true),
+            (crate::storage::ConditionalWrite::Known, true),
         ] {
             let (storage, _, _) =
                 crate::test_helpers::list_counting_storage_with("s3", verdict.clone());
@@ -11275,7 +11275,7 @@ mod push {
             .all(|k| !k.contains("acme.tools")));
     }
 
-    /// Readiness 9 (server): a store whose conditional create is known but that fails the probe
+    /// Readiness 9 (server): a store whose conditional writes are known but that fails the probe
     /// leaves push off, as one not known does — even once the store is healthy again.
     #[tokio::test]
     async fn push_is_off_over_a_known_store_that_fails_the_probe() {
