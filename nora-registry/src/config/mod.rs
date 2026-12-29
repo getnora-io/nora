@@ -10,6 +10,7 @@
 mod audit_cfg;
 mod auth;
 mod circuit_breaker;
+mod coordination;
 mod curation;
 mod gc;
 mod rate_limit;
@@ -32,6 +33,7 @@ pub use self::auth::{
 };
 #[allow(unused_imports)]
 pub use self::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerOverride};
+pub use self::coordination::{CoordinationConfig, CoordinationMode};
 pub use self::curation::{CurationConfig, CurationMode, CurationOnFailure};
 pub use self::gc::GcConfig;
 pub use self::rate_limit::RateLimitConfig;
@@ -385,6 +387,9 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    /// How this process coordinates with other NORA processes on the same storage (#796).
+    #[serde(default)]
+    pub coordination: CoordinationConfig,
     #[serde(default)]
     pub maven: MavenConfig,
     #[serde(default)]
@@ -1317,6 +1322,20 @@ impl Config {
             }
         }
 
+        // 1b. Filesystem coordination is a lock on the volume: it needs that volume, and an
+        // object store has no flock(2) to give it.
+        if self.coordination.mode == CoordinationMode::Filesystem
+            && self.storage.mode != StorageMode::Local
+        {
+            errors.push(
+                "coordination.mode = \"filesystem\" requires storage.mode = \"local\": the locks \
+                 are flock(2) files on the storage volume, and an object backend has none. \
+                 Multi-replica writes on S3/GCS need a store with atomic conditional writes, \
+                 see COMPAT.md, Storage backend notes."
+                    .to_string(),
+            );
+        }
+
         // 2. Storage path must not be empty when mode = Local
         if self.storage.mode == StorageMode::Local && self.storage.path.trim().is_empty() {
             errors.push("storage.path must not be empty when storage mode is local".to_string());
@@ -1901,6 +1920,8 @@ impl Config {
 
         // Storage (fail-closed: unknown NORA_STORAGE_MODE is fatal)
         self.storage.apply_env_overrides()?;
+        // Coordination (fail-closed: an unknown NORA_COORDINATION_MODE is fatal)
+        self.coordination.apply_env_overrides()?;
 
         // Auth
         self.auth.apply_env_overrides();

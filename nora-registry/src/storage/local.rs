@@ -216,7 +216,7 @@ fn walk_listing(
     for entry in entries {
         let entry = entry.map_err(|e| listing_incomplete(dir, base, &e))?;
         let path = entry.path();
-        if is_staging_dir(&path, base) {
+        if is_service_dir(&path, base) {
             continue;
         }
         let Ok(rel_path) = path.strip_prefix(base) else {
@@ -490,9 +490,14 @@ async fn write_failure(base: &Path, path: &Path, e: std::io::Error) -> StorageEr
 }
 
 /// Whether `path` is the staging directory of the storage root `base`.
-fn is_staging_dir(path: &Path, base: &Path) -> bool {
+/// Whether `path` is one of the store root's service directories: the staging area writes are
+/// staged in, and the lock directory coordination keeps its `flock` files in (#796). Neither
+/// holds a key, so neither is listed or counted.
+fn is_service_dir(path: &Path, base: &Path) -> bool {
     path.parent() == Some(base)
-        && path.file_name() == Some(std::ffi::OsStr::new(crate::validation::STAGING_DIR))
+        && path.file_name().is_some_and(|name| {
+            name == crate::validation::STAGING_DIR || name == crate::validation::LOCK_DIR
+        })
 }
 
 fn create_tmp_sync(
@@ -950,9 +955,11 @@ fn dir_size(path: &Path, is_root: bool) -> u64 {
                 total += entry.metadata().map(|m| m.len()).unwrap_or(0);
             } else if path.is_dir() {
                 if is_root
-                    && path
-                        .file_name()
-                        .is_some_and(|n| n == "tmp" || n == crate::validation::STAGING_DIR)
+                    && path.file_name().is_some_and(|n| {
+                        n == "tmp"
+                            || n == crate::validation::STAGING_DIR
+                            || n == crate::validation::LOCK_DIR
+                    })
                 {
                     continue;
                 }
@@ -965,6 +972,16 @@ fn dir_size(path: &Path, is_root: bool) -> u64 {
 
 impl LocalStorage {
     pub fn new(path: &str) -> Self {
+        Self::with_coordination(path, None)
+    }
+
+    /// As [`Self::new`], with the commit locks held on the storage volume as well when
+    /// coordination is on (#796): the lock the handlers take for a key and the one this
+    /// backend takes around the body-plus-pin pair are then the same lock, in every process.
+    pub fn with_coordination(
+        path: &str,
+        coordination_locks: Option<Arc<crate::coordination::FilesystemLocks>>,
+    ) -> Self {
         // One spelling of the store root for every check of it: without trailing separators,
         // `store/` naming a dangling link would read as missing (stat and lstat both follow a
         // trailing slash) where `store` reads as the link it is.
@@ -978,7 +995,10 @@ impl LocalStorage {
         Self {
             base_path,
             pins,
-            commit_locks: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            commit_locks: match coordination_locks {
+                Some(locks) => crate::PublishLocks::on_volume(locks),
+                None => crate::PublishLocks::process_local(),
+            },
             staging: Arc::new(std::sync::OnceLock::new()),
             cached_reachable: AtomicBool::new(false),
             last_refresh_unix: AtomicU64::new(0),
@@ -1006,7 +1026,7 @@ impl LocalStorage {
     /// between the rename and the append still leaves the pair diverged, and an
     /// operator repairs that by rewriting the key (the body is intact, only the pin
     /// is stale).
-    fn commit_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn commit_lock(&self, key: &str) -> Arc<crate::PublishSlot> {
         crate::acquire_publish_lock(&self.commit_locks, key)
     }
 
@@ -1021,11 +1041,10 @@ impl LocalStorage {
         key: &str,
     ) -> Result<(fs::File, std::fs::Metadata, Option<String>)> {
         let path = self.key_to_path(key);
-        let held = || self.commit_locks.lock().get(key).cloned();
-        if held().is_none() {
+        if !self.commit_locks.has_lock(key) {
             let (file, meta) = open_object(&path).await?;
             let pin = self.pins.get(key);
-            if held().is_none() {
+            if !self.commit_locks.has_lock(key) {
                 return Ok((file, meta, pin));
             }
         }
@@ -3679,6 +3698,40 @@ mod tests {
                 "{prefix:?}"
             );
         }
+    }
+
+    /// #796: the wiring, not just the primitive. A coordinated store takes the key's volume
+    /// lock inside its own write, so a body and its pin are one critical section across
+    /// processes even for a writer that never took the handler's publish lock.
+    #[tokio::test]
+    async fn a_coordinated_store_writes_under_the_keys_volume_lock() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let locks = crate::coordination::FilesystemLocks::open(&store).unwrap();
+        let storage = LocalStorage::with_coordination(
+            store.to_str().unwrap(),
+            Some(std::sync::Arc::clone(&locks)),
+        );
+        // A second process: its own registry, so it contends with the one above.
+        let observer = crate::coordination::FilesystemLocks::open(&store).unwrap();
+        let name = crate::coordination::publish_lock_name("raw/k");
+
+        let commit = storage.commit_lock("raw/k");
+        let held = commit.lock().await;
+        assert!(
+            observer.try_exclusive(&name).unwrap().is_none(),
+            "the store's commit lock must be the volume lock for the key"
+        );
+        drop(held);
+        assert!(observer.try_exclusive(&name).unwrap().is_some());
+
+        // The write itself, under the same lock: a body and its pin.
+        let bytes = b"coordinated";
+        let sha = hex::encode(sha2::Sha256::digest(bytes));
+        storage.put("raw/k", bytes, &sha).await.unwrap();
+        assert_eq!(storage.get("raw/k").await.unwrap().0.as_ref(), bytes);
     }
 
     /// #1154: a write without a digest whose tombstone cannot reach the disk reports it, as a

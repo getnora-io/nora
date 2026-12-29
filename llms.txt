@@ -223,7 +223,7 @@ cd nora && cargo build --release
 - No garbage collector pauses (Rust, not Java/Go)
 - Async I/O with Tokio, Axum web framework
 - SHA256 digest verification on every blob upload
-- Availability: one writer per storage. Artifacts live in the storage backend (local disk, S3, GCS); API tokens and the quarantine ledger live in the local data directory. Run one instance under systemd or Kubernetes with a persistent volume; no built-in failover yet (#796)
+- Availability: one writer per storage by default. Artifacts live in the storage backend (local disk, S3, GCS); API tokens and the quarantine ledger live in the local data directory. Run one instance under systemd or Kubernetes with a persistent volume. For several processes on one directory set `[coordination] mode = "filesystem"`: the locks are flock(2) files under `<storage>/.nora-locks/`, enforced across clients by CephFS, NFSv4 and local filesystems (not NFSv3) (#796)
 - License: MIT
 - OpenSSF Scorecard and CII Best Practices badges
 

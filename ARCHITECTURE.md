@@ -464,12 +464,18 @@ added rarely — the explicit approach trades one-time boilerplate for
 permanent simplicity, compile-time completeness checks, and full test
 coverage of each format in isolation.
 
-**No high availability.** NORA runs as a single instance with a single
-RWO volume. This is a design decision, not a missing feature. Artifact
-registries have a read-heavy, write-light workload — a single instance
-with S3 storage handles thousands of pulls per minute. Kubernetes
-`Recreate` strategy ensures zero-downtime upgrades for reads served from
-client-side caches.
+**One writer by default, coordination on request.** NORA runs as a single
+instance with a single RWO volume. This is a design decision, not a missing
+feature. Artifact registries have a read-heavy, write-light workload — a single
+instance with S3 storage handles thousands of pulls per minute, and Kubernetes
+`Recreate` keeps upgrades to a client-side cache miss.
+
+Several processes on one *directory* is supported from 1.5 through
+`[coordination] mode = "filesystem"` (#796): the publish locks and the cleanup
+cycle then live on the volume as `flock(2)` files, so two pods serialize instead
+of each believing it holds the locks, and a `RollingUpdate` with surge is safe.
+It requires a filesystem whose server enforces locks across clients (CephFS,
+NFSv4, local; not NFSv3), which is why it is opt-in rather than the default.
 
 **DRY violations between handlers.** Registry handlers share structural
 patterns (proxy logic, curation calls, config loading) but differ in

@@ -77,6 +77,11 @@ const MAX_KEY_LENGTH: usize = 1024;
 /// restored archive or migrated bucket can place a key there.
 pub const STAGING_DIR: &str = ".nora-staging";
 
+/// Service directory under the local storage root where coordination keeps its `flock(2)`
+/// files, one per lock name (`<storage.path>/.nora-locks/`, see `coordination`). Not a storage
+/// key either: a client that could write there could hold a lock, or replace one (#796).
+pub const LOCK_DIR: &str = ".nora-locks";
+
 /// Maximum Docker name length
 const MAX_DOCKER_NAME_LENGTH: usize = 256;
 
@@ -132,6 +137,16 @@ pub fn validate_storage_key(key: &str) -> Result<(), ValidationError> {
         .is_some_and(|first| first.eq_ignore_ascii_case(STAGING_DIR))
     {
         return Err(ValidationError::ReservedPath(STAGING_DIR));
+    }
+
+    // The coordination lock directory: a key there would let a client create or replace the
+    // file a `flock` is taken on (#796).
+    if key
+        .split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(LOCK_DIR))
+    {
+        return Err(ValidationError::ReservedPath(LOCK_DIR));
     }
 
     // Check for absolute paths

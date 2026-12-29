@@ -3257,7 +3257,7 @@ mod inrelease_proxy_tests {
             .put("deb/debian/pool/main/a/a_1.0_amd64.deb", &[0u8; 64])
             .await
             .unwrap();
-        let locks: crate::PublishLocks = Arc::default();
+        let locks = crate::PublishLocks::process_local();
 
         let gc = crate::gc::run_gc(storage, &locks, false, 0, false, 1).await;
         assert_eq!(gc.proxy_cache_eviction.evicted_files, 1);

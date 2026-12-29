@@ -186,6 +186,7 @@ fn build_context_full(
     let storage_path = tempdir.path().to_str().unwrap().to_string();
 
     let mut config = Config {
+        coordination: crate::config::CoordinationConfig::default(),
         server: ServerConfig {
             host: "127.0.0.1".into(),
             port: 0,
@@ -476,7 +477,7 @@ fn build_context_full(
         http_client_same_origin,
         hf_canonical_ids: Arc::default(),
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
-        publish_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        publish_locks: crate::PublishLocks::process_local(),
         reloadable,
         auth_failures: Arc::new(crate::auth::AuthFailureTracker::new(5, 900)),
         oidc,
