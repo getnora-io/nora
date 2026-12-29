@@ -907,8 +907,9 @@ async fn publish(
     let cksum = hex::encode(sha2::Sha256::digest(crate_data));
 
     // Build sparse index entry (one JSON line per version)
-    // Transform deps: Cargo publish sends `version_req` but index format requires `req`,
-    // and `explicit_name_in_toml` becomes `package` in the index.
+    // The publish body and the index name a dependency differently. Publish: `version_req`, and for a
+    // renamed dependency `name` is the original package and `explicit_name_in_toml` the new name.
+    // Index: `req`, and `name` is the new name and `package` the original package.
     let deps = metadata
         .get("deps")
         .and_then(|d| d.as_array())
@@ -917,14 +918,15 @@ async fn publish(
                 .map(|dep| {
                     let mut d = dep.clone();
                     if let Some(obj) = d.as_object_mut() {
-                        // version_req -> req
                         if let Some(vr) = obj.remove("version_req") {
                             obj.insert("req".to_string(), vr);
                         }
-                        // explicit_name_in_toml -> package
-                        if let Some(ent) = obj.remove("explicit_name_in_toml") {
-                            if !ent.is_null() {
-                                obj.insert("package".to_string(), ent);
+                        let new_name = obj
+                            .remove("explicit_name_in_toml")
+                            .filter(|new_name| !new_name.is_null());
+                        if let Some(new_name) = new_name {
+                            if let Some(original) = obj.insert("name".to_string(), new_name) {
+                                obj.insert("package".to_string(), original);
                             }
                         }
                     }
@@ -2766,34 +2768,14 @@ mod integration_tests {
         assert!(line["cksum"].as_str().unwrap().len() == 64); // sha256 hex
     }
 
-    #[tokio::test]
-    async fn test_cargo_publish_transforms_deps_version_req_to_req() {
+    /// Publishes a crate with these dependencies and returns the dependencies of its index line.
+    async fn publish_and_read_index_deps(deps: serde_json::Value) -> serde_json::Value {
         let ctx = create_test_context();
 
         let metadata = serde_json::json!({
             "name": "dep-test",
             "vers": "1.0.0",
-            "deps": [{
-                "name": "serde",
-                "version_req": "^1.0",
-                "features": ["derive"],
-                "optional": false,
-                "default_features": true,
-                "target": null,
-                "kind": "normal",
-                "registry": null,
-                "explicit_name_in_toml": null
-            }, {
-                "name": "my_serde",
-                "version_req": "^1.0",
-                "features": [],
-                "optional": false,
-                "default_features": true,
-                "target": null,
-                "kind": "normal",
-                "registry": null,
-                "explicit_name_in_toml": "serde_json"
-            }],
+            "deps": deps,
             "features": {},
         });
         let payload = build_publish_payload(&metadata, b"crate-data");
@@ -2807,7 +2789,6 @@ mod integration_tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Read the sparse index entry
         let index = ctx
             .state
             .storage
@@ -2816,29 +2797,52 @@ mod integration_tests {
             .unwrap();
         let line: serde_json::Value =
             serde_json::from_str(String::from_utf8_lossy(&index).lines().next().unwrap()).unwrap();
+        line["deps"].clone()
+    }
 
-        let deps = line["deps"].as_array().unwrap();
-        assert_eq!(deps.len(), 2);
+    #[tokio::test]
+    async fn test_cargo_publish_renamed_dep_has_new_name_and_original_package() {
+        let deps = publish_and_read_index_deps(serde_json::json!([{
+            "name": "serde_json",
+            "version_req": "^1.0",
+            "features": ["raw_value"],
+            "optional": false,
+            "default_features": true,
+            "target": null,
+            "kind": "normal",
+            "explicit_name_in_toml": "json"
+        }]))
+        .await;
 
-        // version_req must be renamed to req
-        assert!(
-            deps[0].get("version_req").is_none(),
-            "version_req should not be in index"
-        );
-        assert_eq!(deps[0]["req"], "^1.0", "version_req must be renamed to req");
-
-        // explicit_name_in_toml=null should be dropped (not become package=null)
-        assert!(deps[0].get("explicit_name_in_toml").is_none());
-        assert!(
-            deps[0].get("package").is_none(),
-            "null explicit_name_in_toml should not create package field"
-        );
-
-        // explicit_name_in_toml="serde_json" should become package="serde_json"
-        assert!(deps[1].get("explicit_name_in_toml").is_none());
         assert_eq!(
-            deps[1]["package"], "serde_json",
-            "explicit_name_in_toml must become package"
+            deps,
+            serde_json::json!([{
+                "name": "json",
+                "package": "serde_json",
+                "req": "^1.0",
+                "features": ["raw_value"],
+                "optional": false,
+                "default_features": true,
+                "target": null,
+                "kind": "normal"
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cargo_publish_dep_with_no_rename_has_no_package() {
+        let deps = publish_and_read_index_deps(serde_json::json!([
+            {"name": "serde", "version_req": "^1.0"},
+            {"name": "rand", "version_req": "^0.8", "explicit_name_in_toml": null}
+        ]))
+        .await;
+
+        assert_eq!(
+            deps,
+            serde_json::json!([
+                {"name": "serde", "req": "^1.0"},
+                {"name": "rand", "req": "^0.8"}
+            ])
         );
     }
 
