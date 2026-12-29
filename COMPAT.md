@@ -206,7 +206,8 @@ path keeps that path; no query string is sent.
 - The upstream validators are kept under `.nora-validators/`, outside `raw/`; a backup carries
   them.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
-  file, never the `Location`.
+  file, never the `Location`. A redirect to an address on the inside of the network NORA runs
+  in is refused: 502 for each read, and no stored copy is served.
 - A `Range` request for a file not stored waits for the whole download, then gets its range of the
   stored file. For a stored file that changed, a download that breaks off gives the range of the
   stored copy with `x-nora-stale: true`.
