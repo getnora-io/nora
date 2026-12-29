@@ -119,8 +119,22 @@ echo "--- 1. Docker Metadata TTL ---"
 
 start_nora env
 
-# Push a minimal manifest
-MANIFEST_JSON='{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":7,"digest":"sha256:abc123"},"layers":[]}'
+# A manifest is accepted only when every blob it names is stored (#656), so the config
+# blob goes up first: an upload session, then a monolithic PUT with its digest.
+push_blob() { # push_blob <repo> <data> -> prints the blob's digest
+    local repo="$1" data="$2" loc digest sep
+    loc=$(curl -s -X POST "$BASE/v2/$repo/blobs/uploads/" -D - -o /dev/null |
+        tr -d '\r' | awk 'tolower($1) == "location:" {print $2}')
+    case "$loc" in /*) loc="${BASE}${loc}" ;; esac
+    case "$loc" in *\?*) sep="&" ;; *) sep="?" ;; esac
+    digest="sha256:$(printf '%s' "$data" | sha256sum | cut -d' ' -f1)"
+    curl -s -o /dev/null -X PUT -H "Content-Type: application/octet-stream" \
+        --data-binary "$data" "${loc}${sep}digest=${digest}"
+    echo "$digest"
+}
+CONFIG_DATA='{"a":1}'
+CONFIG_DIGEST=$(push_blob ttl-test "$CONFIG_DATA")
+MANIFEST_JSON='{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":'"${#CONFIG_DATA}"',"digest":"'"$CONFIG_DIGEST"'"},"layers":[]}'
 
 # Push manifest via PUT
 PUT_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X PUT \
@@ -203,6 +217,7 @@ echo ""
 echo "--- 2. Docker Namespacing ---"
 
 # Push manifest to single-segment name
+push_blob myapp "$CONFIG_DATA" >/dev/null
 curl -s -o /dev/null -X PUT \
     -H "Content-Type: application/vnd.docker.distribution.manifest.v2+json" \
     -d "$MANIFEST_JSON" \
@@ -235,6 +250,7 @@ fi
 
 # Multi-segment name: /v2/org/team/app/manifests/v1
 # NORA supports two-segment (ns/name) routes
+push_blob org/teamapp "$CONFIG_DATA" >/dev/null
 curl -s -o /dev/null -X PUT \
     -H "Content-Type: application/vnd.docker.distribution.manifest.v2+json" \
     -d "$MANIFEST_JSON" \
@@ -285,7 +301,9 @@ kill "$NORA_PID" 2>/dev/null && wait "$NORA_PID" 2>/dev/null || true
 NORA_PID=""
 
 # Use a non-routable address as unreachable upstream
-start_nora env \
+# NORA itself must not reach the upstream through an HTTP(S)_PROXY of the environment:
+# a proxy that accepts and holds the connection hides the refused connect the breaker counts.
+start_nora env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy \
     NORA_CB_ENABLED=true \
     NORA_CB_THRESHOLD=2 \
     NORA_CB_RESET_TIMEOUT=30 \
@@ -326,6 +344,7 @@ else
 fi
 
 # Verify local pushes still work even with broken upstream
+push_blob local-only "$CONFIG_DATA" >/dev/null
 LOCAL_PUSH=$(curl -s -o /dev/null -w "%{http_code}" -X PUT \
     -H "Content-Type: application/vnd.docker.distribution.manifest.v2+json" \
     -d "$MANIFEST_JSON" \
@@ -664,6 +683,7 @@ NORA_PID=""
 start_nora env
 
 # Push a manifest
+push_blob headers-test "$CONFIG_DATA" >/dev/null
 curl -s -o /dev/null -X PUT \
     -H "Content-Type: application/vnd.docker.distribution.manifest.v2+json" \
     -d "$MANIFEST_JSON" \
@@ -914,10 +934,10 @@ import sys,json
 data = json.load(sys.stdin)
 print(data.get('meta', {}).get('api-version', ''))
 " 2>/dev/null || echo "")
-    if [ "$API_VER" = "1.0" ]; then
-        pass "PyPI meta.api-version = 1.0"
+    if [ "$API_VER" = "1.1" ]; then
+        pass "PyPI meta.api-version = 1.1"
     else
-        fail "PyPI meta.api-version = '$API_VER' (expected 1.0)"
+        fail "PyPI meta.api-version = '$API_VER' (expected 1.1)"
     fi
 
     # 10.4 File URLs point to NORA, not pypi.org

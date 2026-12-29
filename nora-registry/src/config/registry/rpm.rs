@@ -10,6 +10,8 @@ use std::env;
 pub struct RpmConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Largest package in bytes, published or proxied: a proxied package above it is answered
+    /// 413 and not stored.
     #[serde(default = "default_rpm_max_file_size")]
     pub max_file_size: u64,
     /// Changelog entries per package kept in other.xml (createrepo_c default: 10).
@@ -26,6 +28,12 @@ pub struct RpmConfig {
     /// not a `.rpm`/`.drpm`); a non-positive value revalidates every pull.
     #[serde(default = "super::super::default_metadata_ttl")]
     pub metadata_ttl: i64,
+    /// An upstream `429` on a miss NORA holds no copy for is answered `429` with `Retry-After`,
+    /// and that upstream is not asked again until then (#1325): the client reads a rate limit,
+    /// not a missing file, and the window is each configured upstream's, not the format's (the
+    /// breaker stays the format's). `false` answers `404`, as 1.4.14 did.
+    #[serde(default = "super::super::default_true")]
+    pub upstream_429_retryable: bool,
 }
 
 fn default_rpm_max_file_size() -> u64 {
@@ -45,6 +53,7 @@ impl Default for RpmConfig {
             proxies: BTreeMap::new(),
             proxy_timeout: 30,
             metadata_ttl: 300,
+            upstream_429_retryable: true,
         }
     }
 }
@@ -72,6 +81,9 @@ impl RpmConfig {
         }
         if let Ok(val) = env::var("NORA_RPM_METADATA_TTL") {
             super::super::parse_env_warn("NORA_RPM_METADATA_TTL", &val, &mut self.metadata_ttl);
+        }
+        if let Ok(val) = env::var("NORA_RPM_UPSTREAM_429_RETRYABLE") {
+            self.upstream_429_retryable = !matches!(val.as_str(), "false" | "0");
         }
     }
 }

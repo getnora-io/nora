@@ -1,7 +1,8 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-//! A temp file an upstream body is written into while responses read it as it grows.
+//! A temp file an upstream body is written into and hashed as it comes; Docker responses read it
+//! as it grows.
 
 use crate::registry::{ProxyError, TempFileGuard};
 use axum::body::Bytes;
@@ -14,7 +15,26 @@ pub(crate) struct SpoolStatus {
     pub written: u64,
     /// `Some` once the spool has finished: the upstream body is complete and verified
     /// (`Ok`) or the fetch failed and the file is being discarded (`Err`).
-    pub done: Option<Result<(), String>>,
+    pub done: Option<Result<(), SpoolFailure>>,
+}
+
+/// Why a spool ended without the blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SpoolFailure {
+    /// The guard refused where the fill was led (a late refusal): the answer of every
+    /// request on the fill, which asks no upstream after it.
+    Refused,
+    /// Any other failure: a request that finds it starts a fill of its own.
+    Failed(String),
+}
+
+impl std::fmt::Display for SpoolFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpoolFailure::Refused => f.write_str("upstream refused"),
+            SpoolFailure::Failed(reason) => f.write_str(reason),
+        }
+    }
 }
 
 /// Temp file a spool writes into. Created by the caller so a follower can open its own
@@ -40,6 +60,34 @@ impl SpoolFile {
     pub(crate) async fn follower(&self) -> std::io::Result<tokio::fs::File> {
         tokio::fs::File::open(&self.path).await
     }
+}
+
+pub(crate) enum Unspooled {
+    TooLarge,
+    Upstream(reqwest::Error),
+    Disk(std::io::Error),
+}
+
+pub(crate) async fn write_spool(
+    mut response: reqwest::Response,
+    mut file: tokio::fs::File,
+    limit: u64,
+) -> Result<String, Unspooled> {
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    let mut hasher = sha2::Sha256::new();
+    let mut written: u64 = 0;
+    while let Some(chunk) = response.chunk().await.map_err(Unspooled::Upstream)? {
+        written = written.saturating_add(chunk.len() as u64);
+        if written > limit {
+            return Err(Unspooled::TooLarge);
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(Unspooled::Disk)?;
+    }
+    // put_from_path commits by rename on the local backend: the bytes reach the disk first.
+    file.sync_all().await.map_err(Unspooled::Disk)?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Read a spool file as it is being written, ending when the spool reports completion.
@@ -226,7 +274,11 @@ mod tests {
         let first = follower.next().await.unwrap().unwrap();
         assert_eq!(first.len(), data.len() - 1);
 
-        tx.send_modify(|s| s.done = Some(Err("SHA-256 mismatch".to_string())));
+        tx.send_modify(|s| {
+            s.done = Some(Err(super::SpoolFailure::Failed(
+                "SHA-256 mismatch".to_string(),
+            )))
+        });
         let err = follower.next().await.unwrap().unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
     }

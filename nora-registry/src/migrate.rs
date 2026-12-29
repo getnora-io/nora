@@ -48,12 +48,17 @@ pub async fn migrate(
         println!("DRY RUN - no data will be copied");
     }
 
+    // The whole source must be there: a missing store is not an empty one.
+    from.require_present()
+        .await
+        .map_err(|e| format!("source storage: {}", e.operator_detail()))?;
+
     // List all keys from source
     println!("Scanning source storage...");
     let mut keys = from
         .list("")
         .await
-        .map_err(|e| format!("failed to list source: {e}"))?;
+        .map_err(|e| format!("failed to list source: {}", e.operator_detail()))?;
     // npm cache provenance (#1055) and first-seen times sit under internal prefixes that
     // list() hides; without them the destination refetches every owned-scope object from
     // its owner, and every npm release age starts over.
@@ -61,7 +66,7 @@ pub async fn migrate(
         keys.extend(
             from.list_internal(prefix)
                 .await
-                .map_err(|e| format!("failed to list source: {e}"))?,
+                .map_err(|e| format!("failed to list source: {}", e.operator_detail()))?,
         );
     }
 

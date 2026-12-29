@@ -370,7 +370,31 @@ pub fn proxy_gate_dated(
         return None;
     }
     use sha2::Digest;
-    let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)));
+    proxy_gate_sha256(
+        store,
+        registry,
+        &hex::encode(sha2::Sha256::digest(bytes)),
+        mode,
+        quarantine_secs,
+        upstream,
+        trusted_first_seen,
+    )
+}
+
+#[must_use = "the returned response blocks a quarantined artifact; dropping it serves the artifact"]
+pub fn proxy_gate_sha256(
+    store: &DigestStore,
+    registry: &str,
+    sha256: &str,
+    mode: &QuarantineMode,
+    quarantine_secs: i64,
+    upstream: &str,
+    trusted_first_seen: Option<i64>,
+) -> Option<Response> {
+    if matches!(mode, QuarantineMode::Off) {
+        return None;
+    }
+    let digest = format!("sha256:{sha256}");
     store.record(registry, &digest, upstream, trusted_first_seen);
     let status = store.check(registry, &digest, quarantine_secs);
     if matches!(status, QuarantineStatus::Mature) {

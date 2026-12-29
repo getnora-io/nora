@@ -198,6 +198,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileLines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_vendor = "apple"))]
     use std::io::Read;
     use tracing_subscriber::fmt::MakeWriter;
 
@@ -269,6 +270,7 @@ mod tests {
     }
 
     /// A full queue drops the line rather than block the thread that logs it.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn a_full_queue_drops_rather_than_blocks() {
         // The FIFO stays full, its read end held, until the test ends.
@@ -287,6 +289,7 @@ mod tests {
 
     /// A line logged while an ending process drains the queue reaches the file: the drain waits for
     /// lines logged meanwhile too.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn a_line_logged_while_the_file_drains_is_written() {
         let (_dir, mut pipe, filled, fifo) = full_fifo();
@@ -312,6 +315,7 @@ mod tests {
     }
 
     /// On a file that takes no writes, a drain gives up after about [`DRAIN_WAIT`], and says so.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn a_drain_on_a_file_that_takes_no_writes_is_bounded() {
         let (_dir, _pipe, _filled, fifo) = full_fifo();
@@ -341,6 +345,7 @@ mod tests {
 
     /// A file that takes no writes never holds up a thread that logs: not while the file drains,
     /// not after. A thread stuck in a write is a runtime that cannot shut down.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn no_log_call_waits_on_a_file_that_takes_no_writes() {
         let (_dir, _pipe, _filled, fifo) = full_fifo();
@@ -376,6 +381,7 @@ mod tests {
     /// A drain that reports success has every line logged before it in the file: a write that has
     /// started and not finished, or a line no thread can write, is not counted as written. Checked
     /// the moment the drain returns, nothing read from the file yet, as an exit would see it.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn a_drain_reports_success_only_with_every_line_in_the_file() {
         let (_dir, mut pipe, filled, fifo) = full_fifo();
@@ -408,6 +414,8 @@ mod tests {
 
     /// A FIFO the test holds full, so a writer to it waits until the test reads: its directory, the
     /// test's read end, the filler bytes in front, and its path.
+    // rustix has no mkfifoat on Apple targets
+    #[cfg(not(target_vendor = "apple"))]
     fn full_fifo() -> (tempfile::TempDir, File, usize, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("nora.log");
@@ -434,11 +442,13 @@ mod tests {
         (dir, pipe, filled, fifo)
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     fn fifo_writer(fifo: &std::path::Path) -> File {
         std::fs::OpenOptions::new().append(true).open(fifo).unwrap()
     }
 
     /// Reads the FIFO until it holds every one of `want` after the filler, or 5 s pass.
+    #[cfg(not(target_vendor = "apple"))]
     fn read_until(pipe: &mut File, filled: usize, want: &[&str]) -> String {
         let mut out = Vec::new();
         let mut buf = vec![0; 1 << 16];

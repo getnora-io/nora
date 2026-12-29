@@ -22,6 +22,8 @@ pub enum TokenError {
     Refused,
     /// The token server could not be reached, or its challenge or answer was unusable.
     Unavailable,
+    /// The realm is an address the guard refuses: NORA's own refusal, not the upstream's.
+    Guard,
 }
 
 /// Docker registry authentication handler
@@ -30,7 +32,7 @@ pub enum TokenError {
 pub struct DockerAuth {
     /// Shared by every clone, so a spool resuming a blob reuses the token that opened it.
     tokens: Arc<RwLock<HashMap<String, CachedToken>>>,
-    client: reqwest::Client,
+    client: crate::upstream_client::UpstreamClient,
     timeout: Duration,
 }
 
@@ -39,7 +41,7 @@ impl DockerAuth {
     ///
     /// The client should be pre-configured with any required TLS settings
     /// (e.g. custom CA certificates). The timeout is applied per-request.
-    pub fn new(client: reqwest::Client, timeout: u64) -> Self {
+    pub fn new(client: crate::upstream_client::UpstreamClient, timeout: u64) -> Self {
         Self {
             tokens: Arc::new(RwLock::new(HashMap::new())),
             client,
@@ -121,7 +123,13 @@ impl DockerAuth {
             tracing::debug!("Using basic auth for token request");
         }
 
-        let response = request.send().await.map_err(|_| TokenError::Unavailable)?;
+        let response = request.send().await.map_err(|e| {
+            if e.is_refused() {
+                TokenError::Guard
+            } else {
+                TokenError::Unavailable
+            }
+        })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -146,9 +154,14 @@ impl DockerAuth {
     }
 }
 
+/// Tests only: production builds `DockerAuth` with the guarded upstream client.
+#[cfg(test)]
 impl Default for DockerAuth {
     fn default() -> Self {
-        Self::new(reqwest::Client::new(), 60)
+        Self::new(
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+            60,
+        )
     }
 }
 
@@ -232,8 +245,35 @@ mod tests {
 
     #[test]
     fn test_docker_auth_new() {
-        let auth = DockerAuth::new(reqwest::Client::new(), 30);
+        let auth = DockerAuth::new(
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+            30,
+        );
         assert!(auth.tokens.read().is_empty());
+    }
+
+    /// A realm the guard refuses (an inside address no one named) is the guard's
+    /// refusal, its own error — not "the token server could not be reached".
+    #[tokio::test]
+    async fn a_realm_the_guard_refuses_is_its_own_error() {
+        let config = crate::config::Config::default();
+        let clients = crate::upstream_client::upstream_clients(
+            &config,
+            crate::upstream_client::ProxySource::Env,
+            &[],
+            |p| reqwest::Client::builder().redirect(p.unwrap_or_default()),
+        )
+        .expect("guarded clients");
+        let auth = DockerAuth::new(clients.follow, 5);
+        let result = auth
+            .get_token(
+                "https://registry.example.com",
+                "library/test",
+                Some(r#"Bearer realm="http://127.0.0.1:9/token",service="x""#),
+                None,
+            )
+            .await;
+        assert_eq!(result, Err(TokenError::Guard));
     }
 
     #[tokio::test]
@@ -325,7 +365,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_token_invalid_url() {
-        let auth = DockerAuth::new(reqwest::Client::new(), 1);
+        let auth = DockerAuth::new(
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+            1,
+        );
         let result = auth
             .get_token(
                 "https://registry.example.com",
@@ -410,7 +453,10 @@ mod tests {
                     .mount(&server)
                     .await;
             }
-            let auth = DockerAuth::new(reqwest::Client::new(), 5);
+            let auth = DockerAuth::new(
+                crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+                5,
+            );
             let got = auth
                 .get_token(
                     "https://registry.example.com",

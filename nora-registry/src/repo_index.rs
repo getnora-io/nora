@@ -306,7 +306,7 @@ async fn list_keys(storage: &Storage, prefix: &str) -> Option<Vec<(String, FileM
     match storage.list_with_meta(prefix).await {
         Ok(keys) => Some(keys),
         Err(e) => {
-            tracing::warn!(prefix, error = %e, "index rebuild: storage list failed");
+            tracing::warn!(prefix, error = %e.operator_detail(), "index rebuild: storage list failed");
             None
         }
     }

@@ -3704,3 +3704,44 @@ fn composer_dates_are_the_http_dates_they_were() {
         Some("Thu, 01 Jan 1970 00:00:00 GMT")
     );
 }
+
+/// A hosted-only root whose hosted packages cannot all be read answers as before, without
+/// `available-packages`, and logs the directory it could not read.
+#[tokio::test]
+async fn a_root_over_an_unreadable_hosted_directory_logs_its_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, _probe) = crate::test_helpers::mutation_probe(dir.path().to_str().unwrap());
+    let ctx = crate::test_helpers::create_test_context_with_storage_and_config(storage, |c| {
+        c.composer.enabled = true
+    });
+    let zip = upload_zip("acme/greeter", Some("v1.0.0"));
+    let resp = send(
+        &ctx.app,
+        Method::PUT,
+        "/composer/packages/upload/acme/greeter/1.0.0",
+        zip,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let blocked = dir.path().join("composer/hosted/acme/blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(&blocked).is_err();
+    let (capture, guard) = crate::test_helpers::LogCapture::start();
+    let resp = send(&ctx.app, Method::GET, "/composer/packages.json", "").await;
+    let status = resp.status();
+    let root = json_of(resp).await;
+    drop(guard);
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(unreadable, "precondition: the test runs as root");
+    assert_eq!(status, StatusCode::OK);
+    assert!(root.get("available-packages").is_none(), "{root}");
+    assert!(!root.to_string().contains("composer/hosted/acme/blocked"));
+    let log = capture.text();
+    assert!(
+        log.lines().any(|l| l.contains("hosted packages not listed")
+            && l.contains("composer/hosted/acme/blocked")),
+        "{log}"
+    );
+}

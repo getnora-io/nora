@@ -62,23 +62,32 @@ jobs:
           echo "NORA_PID=$NORA_PID" >> "$GITHUB_ENV"
 
           # Measure cold start: wall-clock from exec to first successful /health.
+          # No answer within the loop is a failed measurement, not a fast start (#1408).
           START=$(date +%s%N)
+          STARTUP_MS=
           for i in $(seq 1 30); do
             if curl -sf http://localhost:4000/health > /dev/null 2>&1; then
               END=$(date +%s%N)
               STARTUP_MS=$(( (END - START) / 1000000 ))
-              echo "startup_ms=$STARTUP_MS" >> "$GITHUB_OUTPUT"
-              echo "Startup time: ${STARTUP_MS}ms"
               break
             fi
             sleep 0.1
           done
+          if [ -z "$STARTUP_MS" ]; then
+            echo "::error::/health did not answer within 30 attempts, startup time not measured"
+            exit 1
+          fi
+          echo "startup_ms=$STARTUP_MS" >> "$GITHUB_OUTPUT"
+          echo "Startup time: ${STARTUP_MS}ms"
 
       - name: Record idle memory
         id: memory
         run: |
           sleep 2
-          VMRSS=$(grep VmRSS /proc/$NORA_PID/status | awk '{print $2}')
+          VMRSS=$(awk '/^VmRSS:/ {print $2}' "/proc/$NORA_PID/status" 2>/dev/null || true)
+          case "$VMRSS" in
+            ''|*[!0-9]*) echo "::error::idle memory not measured (is NORA still running?)"; exit 1 ;;
+          esac
           echo "idle_kb=$VMRSS" >> "$GITHUB_OUTPUT"
           echo "Idle VmRSS: ${VMRSS} kB"
 
@@ -97,20 +106,25 @@ jobs:
         id: report
         env:
           RUN_TAG: ${{ github.ref_name }}
+          SIZE_BYTES: ${{ steps.binary.outputs.size_bytes }}
+          STARTUP_MS: ${{ steps.start.outputs.startup_ms }}
+          IDLE_KB: ${{ steps.memory.outputs.idle_kb }}
         run: |
-          TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          VERSION="${RUN_TAG:-dev}"
-
-          cat > /tmp/nora-bench-report.json << EOF
-          {
-            "version": "$VERSION",
-            "timestamp": "$TIMESTAMP",
-            "binary_size_bytes": ${{ steps.binary.outputs.size_bytes }},
-            "startup_ms": ${{ steps.start.outputs.startup_ms || '0' }},
-            "memory_idle_kb": ${{ steps.memory.outputs.idle_kb || '0' }}
-          }
-          EOF
+          # No fallback values: a missing measurement fails here instead of reaching the release (#1408).
+          jq -n \
+            --arg version "${RUN_TAG:-dev}" \
+            --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson binary_size_bytes "$SIZE_BYTES" \
+            --argjson startup_ms "$STARTUP_MS" \
+            --argjson memory_idle_kb "$IDLE_KB" \
+            '{version: $version, timestamp: $timestamp, binary_size_bytes: $binary_size_bytes,
+              startup_ms: $startup_ms, memory_idle_kb: $memory_idle_kb}' > /tmp/nora-bench-report.json
           cat /tmp/nora-bench-report.json
+          if ! jq -e '[.binary_size_bytes, .startup_ms, .memory_idle_kb]
+                      | all(type == "number" and . > 0 and . == floor)' /tmp/nora-bench-report.json > /dev/null; then
+            echo "::error::the report has a missing, zero or fractional measurement"
+            exit 1
+          fi
 
       - name: Stop NORA
         if: always()

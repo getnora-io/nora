@@ -7,11 +7,12 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::{RepoProxyEntry, UpstreamAuth};
 use crate::proxy_coalesce::{Flight, Lease};
-use crate::registry::spool::{spool_follower, SpoolFile, SpoolStatus};
+use crate::registry::spool::{spool_follower, SpoolFailure, SpoolFile, SpoolStatus};
 use crate::registry::{
     content_length, method_not_allowed, proxied_repo_conflict, proxy_fetch_response,
-    read_validators, sha256_of_file, stream_body_to_file, validators_key, write_validator_sidecar,
-    ProxyError, Retry, StreamOutcome, TempFileGuard, Timeouts, UpstreamMiss, Validators,
+    read_validators, sha256_of_file, stream_body_to_file, stream_temp_dir, upstream_too_large,
+    validators_key, write_validator_sidecar, On429, On4xx, ProxyError, Retry, StreamOutcome,
+    TempFileGuard, Timeouts, UpstreamMiss, Validators,
 };
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -110,54 +111,12 @@ fn upstream_url(base: &str, rest: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
-/// What curation makes of a read of a path.
-enum Curated {
-    /// Refused, with this answer.
-    Refused(Response),
-    /// In an internal namespace (#733): operator-owned, so not curated, and never asked of the
-    /// upstream of a proxied prefix.
-    Internal,
-    /// Allowed.
-    Open,
-}
-
-/// The curation check of a read of `path`, raw files being name = path with no version.
-fn curated(
-    state: &AppState,
-    path: &str,
-    headers: &axum::http::HeaderMap,
-    publish_date: Option<i64>,
-) -> Curated {
-    let internal = crate::curation::is_internal_namespace(
+fn in_internal_namespace(state: &AppState, path: &str) -> bool {
+    crate::curation::is_internal_namespace(
         &state.curation().curation_engine,
         crate::curation::RegistryType::Raw,
         path,
-    );
-    if internal {
-        return Curated::Internal;
-    }
-    match crate::curation::check_download(
-        &state.curation().curation_engine,
-        state.bypass_token().as_deref(),
-        headers,
-        crate::curation::RegistryType::Raw,
-        path,
-        crate::curation::RequestVersion::Unspecified,
-        publish_date,
-    ) {
-        Some(response) => Curated::Refused(response),
-        None => Curated::Open,
-    }
-}
-
-/// 413 for an upstream file that declares a length above `limit`.
-fn upstream_too_large(url: &reqwest::Url, limit: u64) -> Response {
-    tracing::warn!(registry = "raw", url = %url, limit, "upstream file exceeds raw.max_file_size, not stored");
-    (
-        StatusCode::PAYLOAD_TOO_LARGE,
-        format!("Upstream file is larger than raw.max_file_size ({limit} bytes)"),
     )
-        .into_response()
 }
 
 /// How a served download is counted.
@@ -197,6 +156,84 @@ impl Pull {
     }
 }
 
+/// What [`raw_gate`] learned about the stored file while deciding.
+enum RawSnapshot {
+    /// The decision needed no release date: storage was not asked.
+    NotRead,
+    /// The decision read the file's date, and `stat` found nothing — absent, or the call failed.
+    /// The file is not opened in this request: the decision was made without its date.
+    Missing,
+    /// The decision read this metadata; a HEAD describes the file by it.
+    Meta(crate::storage::FileMeta),
+}
+
+impl RawSnapshot {
+    async fn meta(self, state: &AppState, key: &str) -> Option<crate::storage::FileMeta> {
+        match self {
+            RawSnapshot::NotRead => state.storage.stat(key).await,
+            RawSnapshot::Missing => None,
+            RawSnapshot::Meta(meta) => Some(meta),
+        }
+    }
+}
+
+/// The curation decision for the raw file at `path` (storage key `key`), made once for GET
+/// (`download`) and HEAD (`check_exists`), so HEAD never tells more about a file than GET would
+/// serve (#1368). `Err(refusal)` when curation refuses it.
+///
+/// One version of the curation config decides, and storage is asked at most once: not at all
+/// when the decision needs no release date (a refusal by name reads nothing), else one `stat`,
+/// whose metadata is the file's description for HEAD.
+///
+/// Raw files are treated as name=path, no version, publish date = the stored mtime. #733: an
+/// internal-namespace file is operator-owned — curation is skipped and the local copy served; a
+/// missing one 404s, and the upstream of a proxied prefix is never asked for it.
+async fn raw_gate(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+    key: &str,
+) -> Result<RawSnapshot, Response> {
+    use crate::curation::{RegistryType, RequestVersion};
+    let rc = state.curation_snapshot();
+    let engine = &rc.curation_engine;
+    if crate::curation::is_internal_namespace(engine, RegistryType::Raw, path) {
+        return Ok(RawSnapshot::NotRead);
+    }
+    let needs_date = crate::curation::download_needs_release_date(
+        engine,
+        rc.bypass(),
+        headers,
+        RegistryType::Raw,
+        path,
+        RequestVersion::Unspecified,
+    );
+    let snapshot = if needs_date {
+        match state.storage.stat(key).await {
+            Some(meta) => RawSnapshot::Meta(meta),
+            None => RawSnapshot::Missing,
+        }
+    } else {
+        RawSnapshot::NotRead
+    };
+    let publish_date = match &snapshot {
+        RawSnapshot::Meta(meta) => Some(crate::curation::publish_date_of(meta)),
+        RawSnapshot::NotRead | RawSnapshot::Missing => None,
+    };
+    match crate::curation::check_download(
+        engine,
+        rc.bypass(),
+        headers,
+        RegistryType::Raw,
+        path,
+        RequestVersion::Unspecified,
+        publish_date,
+    ) {
+        Some(refusal) => Err(refusal),
+        None => Ok(snapshot),
+    }
+}
+
 async fn download(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -211,17 +248,20 @@ async fn download(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    let publish_date = crate::curation::extract_mtime_as_publish_date(&state.storage, &key).await;
-
-    let internal = match curated(&state, &path, &headers, publish_date) {
-        Curated::Refused(response) => return response,
-        Curated::Internal => true,
-        Curated::Open => false,
+    let internal = in_internal_namespace(&state, &path);
+    let upstream = proxied(&state, &path);
+    let snapshot = match raw_gate(&state, &headers, &path, &key).await {
+        Err(refusal) => return refusal,
+        // A hosted file decided without its date because none could be read: not opened now
+        // (#1368). Under a proxied prefix the file is fetched below, as a first download is.
+        Ok(RawSnapshot::Missing) if upstream.is_none() || internal => {
+            return StatusCode::NOT_FOUND.into_response()
+        }
+        Ok(snapshot) => snapshot,
     };
 
-    let upstream = proxied(&state, &path);
     if let Some(upstream) = upstream.filter(|_| !internal) {
-        let stored = state.storage.stat(&key).await.is_some();
+        let stored = snapshot.meta(&state, &key).await.is_some();
         return pull_through(&state, &key, path.clone(), &headers, upstream, stored).await;
     }
     let pull = match upstream {
@@ -408,6 +448,7 @@ async fn check(
             let (share, own) = start_fill(state, &url, response).await?;
             Ok((RawAnswer::Fill(share), Some(own)))
         }
+        Err(ProxyError::Refused) => Err(crate::upstream_client::refused_response()),
         Err(e) => {
             let checked = check_answer(state, key, &e, validators.is_some()).await;
             Ok((RawAnswer::Checked(checked), None))
@@ -469,7 +510,7 @@ async fn fetch(
     proxy_fetch_response(
         &state.http_client,
         (method, url.as_str()),
-        (timeouts, retry),
+        (timeouts, retry, On429::RateLimited, On4xx::Status),
         entry.auth().map(UpstreamAuth::Basic),
         condition,
         (
@@ -522,9 +563,9 @@ async fn start_fill(
 ) -> Result<(RawSpool, OwnFill), Response> {
     let limit = state.config.raw.max_file_size;
     if response.content_length().is_some_and(|len| len > limit) {
-        return Err(upstream_too_large(url, limit));
+        return Err(upstream_too_large("raw", url.as_str(), limit));
     }
-    let spool = SpoolFile::create(&raw_upload_temp_dir(&state.config.storage.path))
+    let spool = SpoolFile::create(&stream_temp_dir(&state.config.storage.path))
         .await
         .map_err(|e| {
             tracing::error!(error = ?e, "Failed to create raw upstream spool file");
@@ -590,7 +631,7 @@ fn spawn_fill(
                 // Released before the failure is announced, so a request that sees it opens a
                 // new fill instead of joining this one.
                 drop(lease);
-                progress.send_modify(|s| s.done = Some(Err(reason)));
+                progress.send_modify(|s| s.done = Some(Err(SpoolFailure::Failed(reason))));
             }
         }
     });
@@ -749,16 +790,14 @@ async fn serve(
         if let Some(tag) = etag {
             extra.push((header::ETAG, tag));
         }
-        // A raw client checks no digest of its own, so a range of a pinned file is cut from
-        // bytes that passed the pin (GHSA-x5jx-6r5j-hjj9). A pinned file above the size limit is not
-        // read whole for a range: the range is ignored and the full response streams through
-        // the pin check below.
+        // A raw client checks no digest of its own, so a range of a pinned file is sent only
+        // once the whole file passed its pin (GHSA-x5jx-6r5j-hjj9).
         let ranged = match pin.as_deref() {
-            Some(pin) if len <= state.config.raw.max_file_size => {
+            Some(pin) => {
                 crate::registry::range::verified_range_response(
                     &state.storage,
                     "raw",
-                    key,
+                    (key, &stream_temp_dir(&state.config.storage.path)),
                     headers,
                     (len, pin),
                     content_type,
@@ -766,7 +805,6 @@ async fn serve(
                 )
                 .await
             }
-            Some(_) => None,
             None => {
                 crate::registry::range::range_response_of(
                     &state.storage,
@@ -914,7 +952,7 @@ async fn upload(
     // is enforced incrementally as frames arrive. Streamed BEFORE taking the
     // publish lock so a slow client cannot hold the key's lock for the
     // duration of a multi-GB transfer.
-    let temp_dir = raw_upload_temp_dir(&state.config.storage.path);
+    let temp_dir = stream_temp_dir(&state.config.storage.path);
     let temp_path = temp_dir.join(uuid::Uuid::new_v4().to_string());
     let mut temp_guard = TempFileGuard::new(temp_path.clone());
     let mut file = match tokio::fs::File::create(&temp_path).await {
@@ -1214,21 +1252,20 @@ async fn check_exists(
     if validate_storage_key(&key).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match state.storage.stat(&key).await {
-        Some(meta) => match proxied(&state, &path) {
-            Some(upstream) if matches!(curated(&state, &path, &headers, None), Curated::Open) => {
-                checked_head(&state, &key, upstream, meta).await
-            }
-            _ => stored_head(&state, &key, meta).await,
-        },
-        None => match proxied(&state, &path) {
-            Some((entry, rest)) => match curated(&state, &path, &headers, None) {
-                Curated::Open => upstream_head(&state, &key, &path, entry, rest).await,
-                Curated::Internal => StatusCode::NOT_FOUND.into_response(),
-                Curated::Refused(response) => response,
-            },
-            None => StatusCode::NOT_FOUND.into_response(),
-        },
+    // Same decision as GET, before the file is described (#1368): a refused HEAD is GET's
+    // refusal - axum drops the body of a HEAD response and keeps its headers - and says nothing
+    // about the file's size, pin or mtime. The file is described by the one `stat` the decision
+    // read, or by one `stat` now when it read none.
+    let meta = match raw_gate(&state, &headers, &path, &key).await {
+        Err(refusal) => return refusal,
+        Ok(snapshot) => snapshot.meta(&state, &key).await,
+    };
+    let upstream = proxied(&state, &path).filter(|_| !in_internal_namespace(&state, &path));
+    match (meta, upstream) {
+        (Some(meta), Some(upstream)) => checked_head(&state, &key, upstream, meta).await,
+        (Some(meta), None) => stored_head(&state, &key, meta).await,
+        (None, Some((entry, rest))) => upstream_head(&state, &key, &path, entry, rest).await,
+        (None, None) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -1314,7 +1351,7 @@ fn relayed_head(
     let declared = content_length(response.headers());
     let limit = state.config.raw.max_file_size;
     if declared.is_some_and(|len| len > limit) {
-        return upstream_too_large(url, limit);
+        return upstream_too_large("raw", url.as_str(), limit);
     }
     let mut builder = axum::http::Response::builder()
         .status(StatusCode::OK)
@@ -1326,35 +1363,6 @@ fn relayed_head(
     builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-/// Where streamed raw uploads are written before commit, under the storage path.
-const RAW_UPLOAD_TEMP_SUBDIR: &str = "tmp/raw-uploads";
-
-/// Idle age after which a streamed raw upload's temp file is an orphan: the same
-/// bound as Docker proxy temp files (#580).
-const RAW_UPLOAD_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
-
-/// Remove streamed raw upload temp files orphaned by a crash mid-upload (SIGKILL,
-/// OOM) or a failed commit — nothing else ever removes them. Called at startup and
-/// every 5 minutes; an upload in progress keeps writing its file, so it is never
-/// this old.
-pub fn cleanup_upload_temp_dir(data_dir: &str) {
-    let dir = std::path::PathBuf::from(data_dir).join(RAW_UPLOAD_TEMP_SUBDIR);
-    let removed = super::remove_stale_temp_files(&dir, RAW_UPLOAD_TEMP_MAX_AGE);
-    if removed > 0 {
-        tracing::info!(removed, dir = %dir.display(), "Cleaned up stale raw upload temp files");
-    }
-}
-
-/// Temp directory for streamed raw uploads, created on demand. Lives inside
-/// the storage path so the local backend's commit is a same-filesystem rename.
-fn raw_upload_temp_dir(data_dir: &str) -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(data_dir).join(RAW_UPLOAD_TEMP_SUBDIR);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        tracing::error!(path = %dir.display(), error = %e, "failed to create raw upload temp directory");
-    }
-    dir
 }
 
 /// Format a Unix timestamp as an HTTP-date (RFC 7231 §7.1.1.1).
@@ -1428,34 +1436,6 @@ mod tests {
         );
         assert_eq!(format_http_date(8_210_266_876_800), "");
         assert_eq!(format_http_date(u64::MAX), "Wed, 31 Dec 1969 23:59:59 GMT");
-    }
-
-    /// A streamed upload orphaned by a crash is reaped once idle past the bound; a
-    /// file still being written is kept (#1055: a SIGKILL mid-PUT left them
-    /// forever).
-    #[test]
-    fn test_cleanup_upload_temp_dir_reaps_only_idle_files() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().to_str().unwrap();
-        let dir = raw_upload_temp_dir(root);
-        let orphan = dir.join("orphan");
-        let live = dir.join("live");
-        std::fs::write(&orphan, b"partial").unwrap();
-        std::fs::write(&live, b"partial").unwrap();
-        let idle = std::time::SystemTime::now()
-            - RAW_UPLOAD_TEMP_MAX_AGE
-            - std::time::Duration::from_secs(60);
-        std::fs::File::options()
-            .write(true)
-            .open(&orphan)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(idle))
-            .unwrap();
-
-        cleanup_upload_temp_dir(root);
-
-        assert!(!orphan.exists(), "an idle orphan must be reaped");
-        assert!(live.exists(), "a file still being written must be kept");
     }
 
     #[test]
@@ -1752,7 +1732,7 @@ mod integration_tests {
         assert_eq!(got.len(), body.len());
         assert_eq!(&got[..], &body[..]);
 
-        let tmp = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        let tmp = crate::registry::stream_temp_dir(&ctx.state.config.storage.path);
         let leftovers = std::fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0);
         assert_eq!(
             leftovers, 0,
@@ -1768,7 +1748,7 @@ mod integration_tests {
         let put = send(&ctx.app, Method::PUT, "/raw/big.bin", body).await;
         assert_eq!(put.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(ctx.state.storage.stat("raw/big.bin").await.is_none());
-        let tmp = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/raw-uploads");
+        let tmp = crate::registry::stream_temp_dir(&ctx.state.config.storage.path);
         let leftovers = std::fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0);
         assert_eq!(leftovers, 0, "aborted stream must not leak its temp file");
     }
@@ -1963,6 +1943,152 @@ mod integration_tests {
         assert_eq!(put2.status(), StatusCode::OK);
         let get2 = send(&ctx.app, Method::GET, "/raw/public.txt", "").await;
         assert_eq!(get2.status(), StatusCode::OK);
+    }
+
+    /// Enforce mode with `secret*` and `internal*` blocklisted for raw, `internal*` an
+    /// internal namespace, and an optional bypass token.
+    fn curated_context(
+        bypass: Option<&str>,
+    ) -> (crate::test_helpers::TestContext, tempfile::TempDir) {
+        use crate::config::CurationMode;
+        let blocklist_dir = tempfile::TempDir::new().unwrap();
+        let blocklist_path = blocklist_dir.path().join("blocklist.json");
+        std::fs::write(
+            &blocklist_path,
+            r#"{"version": 1, "rules": [
+                {"registry": "raw", "name": "secret*", "version": "*", "reason": "blocked"},
+                {"registry": "raw", "name": "internal*", "version": "*", "reason": "blocked"}
+            ]}"#,
+        )
+        .unwrap();
+        let bp = blocklist_path.to_str().unwrap().to_string();
+        let bypass = bypass.map(crate::secrets::ProtectedString::from);
+        let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
+            cfg.curation.mode = CurationMode::Enforce;
+            cfg.curation.blocklist_path = Some(bp);
+            cfg.curation.internal_namespaces = vec!["internal*".to_string()];
+            cfg.curation.bypass_token = bypass;
+        });
+        (ctx, blocklist_dir)
+    }
+
+    // #1368: HEAD on a path curation blocks answers exactly what GET answers - same status,
+    // and none of the file's own metadata (size, pin, mtime).
+    #[tokio::test]
+    async fn head_on_a_curation_blocked_path_refuses_like_get() {
+        let (ctx, _dir) = curated_context(None);
+        let content = b"thirty-seven bytes of a blocked file!".to_vec();
+        let put = send(&ctx.app, Method::PUT, "/raw/secret.bin", content.clone()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let get = send(&ctx.app, Method::GET, "/raw/secret.bin", "").await;
+        let head = send(&ctx.app, Method::HEAD, "/raw/secret.bin", "").await;
+        assert_eq!(get.status(), StatusCode::FORBIDDEN, "GET must be refused");
+        assert_eq!(head.status(), get.status(), "HEAD must answer as GET does");
+        for name in ["content-type", "content-length"] {
+            assert_eq!(
+                head.headers().get(name),
+                get.headers().get(name),
+                "a refused HEAD carries GET's {name}"
+            );
+        }
+        for name in ["etag", "last-modified"] {
+            assert!(
+                head.headers().get(name).is_none(),
+                "a refused HEAD must not carry the file's {name}"
+            );
+        }
+        let len = content.len().to_string();
+        assert_ne!(
+            head.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(len.as_str()),
+            "a refused HEAD must not carry the file's size"
+        );
+        assert!(body_bytes(head).await.is_empty(), "HEAD has no body");
+
+        // A nested blocked path and a missing blocked path are refused the same way:
+        // HEAD tells nothing about whether the file exists.
+        let missing = send(&ctx.app, Method::HEAD, "/raw/secret-never-uploaded.bin", "").await;
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+    }
+
+    // #1368: the internal-namespace exception is the same for HEAD as for GET (#733): an
+    // operator-owned file is served locally, even when a blocklist rule names it.
+    #[tokio::test]
+    async fn head_on_an_internal_namespace_path_is_served_like_get() {
+        let (ctx, _dir) = curated_context(None);
+        let put = send(&ctx.app, Method::PUT, "/raw/internal.bin", b"ours".to_vec()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let get = send(&ctx.app, Method::GET, "/raw/internal.bin", "").await;
+        let head = send(&ctx.app, Method::HEAD, "/raw/internal.bin", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.headers().get("etag").is_some());
+        assert_eq!(head.headers().get("content-length").unwrap(), "4");
+    }
+
+    // #1368: a path curation lets through answers HEAD as before.
+    #[tokio::test]
+    async fn head_on_an_allowed_path_is_unchanged_under_curation() {
+        let (ctx, _dir) = curated_context(None);
+        let put = send(&ctx.app, Method::PUT, "/raw/public.bin", b"hello".to_vec()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let head = send(&ctx.app, Method::HEAD, "/raw/public.bin", "").await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.headers().get("etag").is_some());
+        assert!(head.headers().get("last-modified").is_some());
+        assert_eq!(head.headers().get("content-length").unwrap(), "5");
+        let missing = send(&ctx.app, Method::HEAD, "/raw/public-missing.bin", "").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    // #1368: audit mode logs and serves - for HEAD as for GET.
+    #[tokio::test]
+    async fn head_in_audit_mode_is_served_like_get() {
+        use crate::config::CurationMode;
+        let blocklist_dir = tempfile::TempDir::new().unwrap();
+        let blocklist_path = blocklist_dir.path().join("blocklist.json");
+        std::fs::write(
+            &blocklist_path,
+            r#"{"version": 1, "rules": [{"registry": "raw", "name": "secret*", "version": "*", "reason": "blocked"}]}"#,
+        )
+        .unwrap();
+        let bp = blocklist_path.to_str().unwrap().to_string();
+        let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
+            cfg.curation.mode = CurationMode::Audit;
+            cfg.curation.blocklist_path = Some(bp);
+        });
+        let put = send(&ctx.app, Method::PUT, "/raw/secret.bin", b"hello".to_vec()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+        let get = send(&ctx.app, Method::GET, "/raw/secret.bin", "").await;
+        let head = send(&ctx.app, Method::HEAD, "/raw/secret.bin", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.headers().get("etag").is_some());
+    }
+
+    // #1368: the bypass token opens HEAD exactly as it opens GET.
+    #[tokio::test]
+    async fn head_with_the_bypass_token_is_served_like_get() {
+        let (ctx, _dir) = curated_context(Some("let-me-in"));
+        let put = send(&ctx.app, Method::PUT, "/raw/secret.bin", b"hello".to_vec()).await;
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let token = vec![("x-nora-bypass-token", "let-me-in")];
+        let get =
+            send_with_headers(&ctx.app, Method::GET, "/raw/secret.bin", token.clone(), "").await;
+        let head = send_with_headers(&ctx.app, Method::HEAD, "/raw/secret.bin", token, "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.headers().get("etag").is_some());
+
+        let wrong = vec![("x-nora-bypass-token", "wrong")];
+        let head = send_with_headers(&ctx.app, Method::HEAD, "/raw/secret.bin", wrong, "").await;
+        assert_eq!(head.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -2473,7 +2599,9 @@ mod integration_tests {
     /// #1153: a ranged GET answers from the version its headers describe. An object replaced
     /// between the read that set the ETag and the ranged read is served whole from the first
     /// read, under that read's ETag — never one version's ETag over another's bytes; an object
-    /// rewritten with the same bytes, and an unchanged one, are served as a 206.
+    /// rewritten with the same bytes, and an unchanged one, are served as a 206. An object
+    /// replaced after the ranged read opened its reader sends the 206 of the version read, or
+    /// no byte.
     #[tokio::test]
     async fn a_range_is_served_only_from_the_version_its_etag_names() {
         use crate::storage::{FileMeta, ObjectStorage, Result as SResult, StorageBackend};
@@ -2481,25 +2609,31 @@ mod integration_tests {
         use sha2::Digest;
         use std::path::Path;
         use std::pin::Pin;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         use tokio::io::AsyncRead;
 
-        /// Writes `next` under the key just before a ranged read, once armed.
-        struct WrittenBeforeRange(ObjectStorage, AtomicBool, Mutex<Vec<u8>>);
-        #[async_trait::async_trait]
-        impl StorageBackend for WrittenBeforeRange {
-            async fn put(&self, k: &str, d: &[u8], s: &str) -> SResult<()> {
-                self.0.put(k, d, s).await
-            }
-            // The ranged read of a pinned raw file is a whole, checked read (GHSA-x5jx-6r5j-hjj9): the
-            // replacement lands just before it as it lands before a `get_range`.
-            async fn get(&self, k: &str) -> SResult<(Bytes, Option<String>)> {
-                if self.1.swap(false, Ordering::SeqCst) {
+        /// Writes `next` under the key just before, or just after, the n-th `get_reader` from
+        /// when it is armed.
+        struct Replaced(ObjectStorage, AtomicUsize, Mutex<Vec<u8>>, AtomicUsize);
+        impl Replaced {
+            async fn on(&self, countdown: &AtomicUsize, k: &str) -> SResult<()> {
+                if countdown.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    == Ok(1)
+                {
                     let next = self.2.lock().unwrap().clone();
                     let sha = hex::encode(sha2::Sha256::digest(&next));
                     self.0.put(k, &next, &sha).await?;
                 }
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl StorageBackend for Replaced {
+            async fn put(&self, k: &str, d: &[u8], s: &str) -> SResult<()> {
+                self.0.put(k, d, s).await
+            }
+            async fn get(&self, k: &str) -> SResult<(Bytes, Option<String>)> {
                 self.0.get(k).await
             }
             async fn pin(&self, k: &str) -> Option<String> {
@@ -2534,27 +2668,17 @@ mod integration_tests {
                 k: &str,
             ) -> SResult<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)>
             {
-                self.0.get_reader(k).await
-            }
-            async fn get_range(
-                &self,
-                k: &str,
-                start: u64,
-                end: u64,
-            ) -> SResult<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)>
-            {
-                if self.1.swap(false, Ordering::SeqCst) {
-                    let next = self.2.lock().unwrap().clone();
-                    let sha = hex::encode(sha2::Sha256::digest(&next));
-                    self.0.put(k, &next, &sha).await?;
-                }
-                self.0.get_range(k, start, end).await
+                self.on(&self.1, k).await?;
+                let opened = self.0.get_reader(k).await?;
+                self.on(&self.3, k).await?;
+                Ok(opened)
             }
         }
-        let backend = Arc::new(WrittenBeforeRange(
+        let backend = Arc::new(Replaced(
             ObjectStorage::in_memory(),
-            AtomicBool::new(false),
+            AtomicUsize::new(0),
             Mutex::new(Vec::new()),
+            AtomicUsize::new(0),
         ));
         let ctx = crate::test_helpers::create_test_context_with_storage(Storage::from_backend(
             backend.clone(),
@@ -2580,14 +2704,14 @@ mod integration_tests {
 
         // Replaced by other bytes between the two reads: the first read is served whole.
         *backend.2.lock().unwrap() = v2.to_vec();
-        backend.1.store(true, Ordering::SeqCst);
+        backend.1.store(2, Ordering::SeqCst);
         let (status, tag, body) = ranged().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(tag, etag(v1));
         assert_eq!(&body[..], v1);
 
         // Rewritten with the same bytes: the same version, a 206.
-        backend.1.store(true, Ordering::SeqCst);
+        backend.1.store(2, Ordering::SeqCst);
         let (status, tag, body) = ranged().await;
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(tag, etag(v2));
@@ -2598,6 +2722,25 @@ mod integration_tests {
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(tag, etag(v2));
         assert_eq!(&body[..], &v2[..7]);
+
+        // Replaced after the ranged read opened its reader: the 206 of the version read, or no
+        // byte. Never a byte of the new object.
+        let v3: &[u8] = b"third version !!!";
+        *backend.2.lock().unwrap() = v3.to_vec();
+        backend.3.store(2, Ordering::SeqCst);
+        let (status, tag, body) = ranged().await;
+        assert_eq!(
+            backend.3.load(Ordering::SeqCst),
+            0,
+            "the object was replaced"
+        );
+        if status == StatusCode::PARTIAL_CONTENT {
+            assert_eq!(tag, etag(v2));
+            assert_eq!(&body[..], &v2[..7]);
+        } else {
+            assert!(!body.windows(7).any(|w| w == &v3[..7]), "{body:?}");
+            assert!(!body.windows(7).any(|w| w == &v2[..7]), "{body:?}");
+        }
     }
 
     /// on an object store a name is never taken, so a write that fails for
@@ -3069,6 +3212,84 @@ mod ranged_read_checks_pin_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn a_range_whose_temp_file_cannot_be_written_is_the_full_checked_file() {
+        let ctx = create_test_context();
+        ctx.state
+            .storage
+            .put("raw/f.bin", b"0123456789")
+            .await
+            .unwrap();
+        let blocked = std::path::Path::new(&ctx.state.config.storage.path).join("tmp/streams");
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, b"").unwrap();
+
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/f.bin",
+            vec![("range", "bytes=2-5")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pin = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"0123456789"));
+        assert_eq!(resp.headers()["etag"], format!("\"{pin}\"").as_str());
+        assert_eq!(&body_bytes(resp).await[..], b"0123456789");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_file_above_the_size_limit_answers_a_range() {
+        let ctx = create_test_context();
+        let content = vec![b'a'; ctx.state.config.raw.max_file_size as usize + 1];
+        ctx.state
+            .storage
+            .put("raw/big.bin", &content)
+            .await
+            .unwrap();
+
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/big.bin",
+            vec![("range", "bytes=0-7")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(resp).await[..], b"aaaaaaaa");
+    }
+
+    #[tokio::test]
+    async fn a_ranged_read_of_a_pinned_file_makes_no_buffered_read_of_it() {
+        let (storage, counts) = crate::test_helpers::op_counting_storage();
+        let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+        let put = send(&ctx.app, Method::PUT, "/raw/f.bin", b"0123456789".to_vec()).await;
+        assert!(put.status().is_success(), "upload: {}", put.status());
+
+        counts.reset();
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/raw/f.bin",
+            vec![("range", "bytes=2-5")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body_bytes(resp).await[..], b"2345");
+        assert!(
+            !counts.snapshot().contains_key("get"),
+            "{:?}",
+            counts.snapshot()
+        );
+        assert!(
+            !counts.snapshot().contains_key("get_range"),
+            "{:?}",
+            counts.snapshot()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3112,7 +3333,7 @@ mod proxy_tests {
 
     /// The fill temp files left in the storage path.
     fn temp_files(ctx: &TestContext) -> usize {
-        std::fs::read_dir(super::raw_upload_temp_dir(&ctx.state.config.storage.path))
+        std::fs::read_dir(super::stream_temp_dir(&ctx.state.config.storage.path))
             .unwrap()
             .count()
     }
@@ -4045,6 +4266,29 @@ mod proxy_tests {
             }
             upstream.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_check_redirected_to_an_inside_address_is_502_for_each_waiting_read() {
+        let upstream = MockServer::start().await;
+        Mock::given(path("/tool.zip"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "http://10.0.0.1/tool.zip")
+                    .set_delay(std::time::Duration::from_millis(300)),
+            )
+            .mount(&upstream)
+            .await;
+        let ctx = proxied(&upstream.uri(), |cfg| cfg.server.proxy_coalesce = true);
+        stored_copy(&ctx, "tool.zip", b"old", Some("\"v1\"")).await;
+
+        let reads = [Method::GET, Method::GET, Method::GET, Method::HEAD]
+            .map(|m| send(&ctx.app, m, "/raw/up/tool.zip", ""));
+        for resp in futures::future::join_all(reads).await {
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+            assert!(!is_stale(&resp));
+        }
+        assert!(ctx.state.storage.stat("raw/up/tool.zip").await.is_some());
     }
 
     #[tokio::test]

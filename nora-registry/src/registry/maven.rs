@@ -329,7 +329,7 @@ fn maven_upstream_is_central(state: &AppState) -> bool {
 /// API. Maven's repo protocol exposes no per-artifact date, so this is the only
 /// source; any failure → `None` (the quarantine falls back to NORA's own clock).
 async fn fetch_maven_central_date(
-    client: &reqwest::Client,
+    client: &crate::upstream_client::UpstreamClient,
     group: &str,
     artifact: &str,
     version: &str,
@@ -784,6 +784,11 @@ async fn download(
                     }
                 }
                 return with_content_type(&path, response_data).into_response();
+            }
+            // The guard refused where this upstream sent NORA: final for the request — no
+            // next upstream, and no stale copy served or recorded by the quarantine.
+            Err(crate::registry::ProxyError::Refused) => {
+                return crate::upstream_client::refused_response();
             }
             // An open breaker skips this upstream for the next, as a failure does (#1198).
             Err(e) => {
@@ -1308,19 +1313,22 @@ async fn merge_and_cache_proxy_metadata(
         .filter_map(parse_artifact_metadata)
         .filter_map(|metadata| metadata.last_updated)
         .max();
-    let data = if let Ok(stored_versions) =
-        stored_artifact_versions(state, group_path, artifact_id).await
-    {
-        merge_artifact_metadata(
+    let data = match stored_artifact_versions(state, group_path, artifact_id).await {
+        Ok(stored_versions) => merge_artifact_metadata(
             &group_path.replace('/', "."),
             artifact_id,
             Some(upstream),
             &stored_versions,
             last_updated.as_deref(),
         )
-        .map_or_else(|| Bytes::copy_from_slice(upstream), Bytes::from)
-    } else {
-        Bytes::copy_from_slice(upstream)
+        .map_or_else(|| Bytes::copy_from_slice(upstream), Bytes::from),
+        // The versions stored here could not be listed: the client gets the upstream's
+        // document, as before, and the document cached here — which may name versions stored
+        // here — is not overwritten with one that does not.
+        Err(e) => {
+            tracing::warn!(key = %key, error = %e.operator_detail(), "maven: stored versions not listed; upstream metadata served, not cached");
+            return Bytes::copy_from_slice(upstream);
+        }
     };
 
     // Skip the write when the merged document is byte-identical to the cached
@@ -3611,6 +3619,56 @@ mod upstream_failure_cases {
         assert!(cb.check(&upstream_key("maven", &serving.uri())).is_ok());
     }
 
+    /// An upstream that sends NORA inside ends the request there. The stale copy is not
+    /// served and not looked at: no quarantine first-seen is recorded for it, and the next
+    /// upstream is not asked — a refusal is no failure to fall back from.
+    #[tokio::test]
+    async fn a_refusal_ends_before_failover_and_the_stale_copy() {
+        let inside = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let refusing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                format!("http://localhost:{port}/inside").as_str(),
+            ))
+            .mount(&refusing)
+            .await;
+        let next = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("from-next"))
+            .expect(0)
+            .mount(&next)
+            .await;
+        let (first, second) = (refusing.uri(), next.uri());
+        let ctx = create_test_context_with_config(move |c| {
+            c.maven.metadata_ttl = 0;
+            c.curation.quarantine = Some(crate::digest_quarantine::QuarantineMode::Enforce);
+            c.maven.proxies = vec![
+                MavenProxyEntry::Simple(first),
+                MavenProxyEntry::Simple(second),
+            ];
+        });
+        let path = "/maven2/com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar";
+        ctx.state
+            .storage
+            .put(
+                &super::storage_key("com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar"),
+                b"cached-copy",
+            )
+            .await
+            .unwrap();
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(resp.headers().get("x-nora-stale").is_none());
+        assert_eq!(
+            ctx.state.digest_store.len(),
+            0,
+            "a quarantine first-seen was recorded for the stale copy after a refusal"
+        );
+        drop(inside);
+    }
+
     /// #1198: a copy whose revalidation found every upstream skipped is served stale, as when
     /// every upstream failed.
     #[tokio::test]
@@ -4138,5 +4196,86 @@ mod stored_copy_fails_pin_tests {
             b"tampered",
             "the stored copy is not replaced"
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_over_unlisted_versions {
+    //! A proxied artifact's document is merged with the versions stored here and cached. When
+    //! those versions cannot be listed, the upstream's document is served, as before, and the
+    //! cached document — which names versions stored here — is not overwritten.
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage_and_config, mutation_probe, send,
+    };
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const UPSTREAM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata>
+  <groupId>com.example</groupId>
+  <artifactId>collision</artifactId>
+  <versioning>
+    <latest>2.0.0</latest>
+    <release>2.0.0</release>
+    <versions>
+      <version>1.0.0</version>
+      <version>2.0.0</version>
+    </versions>
+    <lastUpdated>20260728010000</lastUpdated>
+  </versioning>
+</metadata>
+"#;
+
+    #[tokio::test]
+    async fn the_cached_merged_document_is_not_overwritten_when_stored_versions_are_unlisted() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/com/example/collision/maven-metadata.xml"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(UPSTREAM, "application/xml"))
+            .mount(&upstream)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, probe) = mutation_probe(dir.path().to_str().unwrap());
+        let upstream_url = upstream.uri();
+        let ctx = create_test_context_with_storage_and_config(storage, move |config| {
+            config.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(upstream_url)];
+            config.maven.metadata_ttl = 0;
+        });
+        let upload = send(
+            &ctx.app,
+            Method::PUT,
+            "/maven2/com/example/collision/9.0.0-internal/collision-9.0.0-internal.jar",
+            Body::from("hosted"),
+        )
+        .await;
+        assert_eq!(upload.status(), StatusCode::CREATED);
+        let doc = "/maven2/com/example/collision/maven-metadata.xml";
+        let first = send(&ctx.app, Method::GET, doc, "").await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let key = "maven/com/example/collision/maven-metadata.xml";
+        let cached = ctx.state.storage.get(key).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&cached).contains("9.0.0-internal"),
+            "control"
+        );
+
+        probe.forget_mutations().await;
+        probe.fail_listings_of("maven/com/example/collision/").await;
+        let again = send(&ctx.app, Method::GET, doc, "").await;
+        assert_eq!(again.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(again).await).into_owned();
+        assert!(body.contains("<version>2.0.0</version>"), "{body}");
+        let written: Vec<_> = probe
+            .mutations()
+            .await
+            .into_iter()
+            .filter(|(_, k)| k.starts_with(key))
+            .collect();
+        assert!(written.is_empty(), "{written:?}");
+        probe.heal().await;
+        let kept = ctx.state.storage.get(key).await.unwrap();
+        assert!(String::from_utf8_lossy(&kept).contains("9.0.0-internal"));
     }
 }
