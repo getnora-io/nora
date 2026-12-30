@@ -2878,12 +2878,12 @@ mod package_proxy_tests {
     }
 
     #[tokio::test]
-    async fn a_package_whose_upstream_breaks_off_is_not_found_and_leaves_no_temp_file() {
+    async fn a_package_whose_upstream_breaks_off_is_502_and_leaves_no_temp_file() {
         let up = breaking_upstream(BODY).await;
         let ctx = create_test_context_with_config(proxying(up, |_| {}));
 
         let resp = send(&ctx.app, Method::GET, URI, "").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         assert!(ctx.state.storage.stat(KEY).await.is_none());
         assert_eq!(temp_files(&ctx), 0);
 

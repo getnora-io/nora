@@ -1310,11 +1310,11 @@ impl RepoProxyFile<'_> {
         sha256: Option<&repo_pin::Sha256Hex>,
     ) -> Result<Bytes, Response> {
         let data = self.fetch().await.map_err(|e| match e {
-            e @ (ProxyError::CircuitOpen(_) | ProxyError::RateLimited { .. }) => self.unfetched(e),
-            e => {
-                tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed");
+            ProxyError::NotFound => {
+                tracing::debug!(registry = self.registry, url = %self.url, "the upstream has no such file");
                 StatusCode::BAD_GATEWAY.into_response()
             }
+            e => self.unfetched(e),
         })?;
         if sha256.is_some_and(|sha256| repo_pin::Sha256Hex::of(&data) != *sha256) {
             tracing::debug!(registry = self.registry, url = %self.url, "upstream bytes do not match the expected sha256");
@@ -1409,7 +1409,7 @@ impl RepoProxyFile<'_> {
             Filled::Refused(Refusal::TooLarge) => {
                 upstream_too_large(self.registry, &self.url, max_file_size)
             }
-            Filled::Refused(Refusal::Unfetched) => StatusCode::NOT_FOUND.into_response(),
+            Filled::Refused(Refusal::Unfetched) => StatusCode::BAD_GATEWAY.into_response(),
             Filled::Refused(Refusal::NotStored) => {
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
@@ -1444,17 +1444,21 @@ impl RepoProxyFile<'_> {
         ));
     }
 
+    /// The answer for a file NORA holds no copy of: 404 only when the upstream says that it has
+    /// none, so that a client does not read an outage as a missing file.
     fn unfetched(&self, e: ProxyError) -> Response {
+        tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed with no cached copy");
         match e {
+            ProxyError::NotFound => StatusCode::NOT_FOUND.into_response(),
             ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
             // A 429 with what is left of the upstream's window, never a 404 (#1325).
             e @ ProxyError::RateLimited { .. } => {
                 UpstreamMiss::of(&e).response(self.registry, &self.display)
             }
-            e => {
-                tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed with no cached copy");
-                StatusCode::NOT_FOUND.into_response()
-            }
+            ProxyError::Upstream(_)
+            | ProxyError::Network(_)
+            | ProxyError::CredentialsRefused
+            | ProxyError::Refused => StatusCode::BAD_GATEWAY.into_response(),
         }
     }
 
@@ -4498,7 +4502,7 @@ mod upstream_failure_matrix {
     #![allow(clippy::unwrap_used)]
 
     use crate::circuit_breaker::upstream_key;
-    use crate::config::{Config, DockerUpstream, MavenProxyEntry};
+    use crate::config::{Config, DockerUpstream, MavenProxyEntry, RepoProxyEntry};
     use crate::test_helpers::{create_test_context_with_config, send};
     use axum::body::Body;
     use axum::http::{Method, StatusCode};
@@ -4633,7 +4637,13 @@ mod upstream_failure_matrix {
                 ctx.state.circuit_breaker.open_for_test(key);
             }
             let resp = send(&ctx.app, Method::GET, path, Body::empty()).await;
-            assert_eq!(resp.status(), expected(shapes, format), "{path} {shapes:?}");
+            let expected = expected(shapes, format);
+            assert_eq!(resp.status(), expected, "{path} {shapes:?}");
+            assert_eq!(
+                resp.headers().contains_key("retry-after"),
+                expected == StatusCode::SERVICE_UNAVAILABLE,
+                "{path} {shapes:?}"
+            );
             drop(servers);
         }
     }
@@ -4673,6 +4683,20 @@ mod upstream_failure_matrix {
         cfg.terraform.enabled = true;
         cfg.terraform.proxy = urls.into_iter().next();
         cfg.terraform.proxy_timeout = 1;
+    }
+
+    fn rpm(cfg: &mut Config, urls: Vec<String>) {
+        cfg.rpm.enabled = true;
+        let entries = urls.into_iter().map(RepoProxyEntry::Simple);
+        cfg.rpm.proxies = entries.map(|entry| ("up".to_string(), entry)).collect();
+        cfg.rpm.proxy_timeout = 1;
+    }
+
+    fn deb(cfg: &mut Config, urls: Vec<String>) {
+        cfg.deb.enabled = true;
+        let entries = urls.into_iter().map(RepoProxyEntry::Simple);
+        cfg.deb.proxies = entries.map(|entry| ("up".to_string(), entry)).collect();
+        cfg.deb.proxy_timeout = 1;
     }
 
     fn maven_key(url: &str) -> String {
@@ -4721,6 +4745,71 @@ mod upstream_failure_matrix {
         several: false,
         open_beside_an_answer: StatusCode::NOT_FOUND,
     };
+
+    const RPM: Format = Format {
+        configure: rpm,
+        key: Some(|_| "rpm".to_string()),
+        several: false,
+        open_beside_an_answer: StatusCode::NOT_FOUND,
+    };
+
+    const DEB: Format = Format {
+        configure: deb,
+        key: Some(|_| "deb".to_string()),
+        several: false,
+        open_beside_an_answer: StatusCode::NOT_FOUND,
+    };
+
+    fn sha256_hex() -> String {
+        "ab".repeat(32)
+    }
+
+    #[tokio::test]
+    async fn rpm_index() {
+        run("/rpm/up/repodata/repomd.xml", &RPM).await;
+    }
+
+    #[tokio::test]
+    async fn rpm_index_file_named_by_its_sha256() {
+        let file = format!("/rpm/up/repodata/{}-primary.xml.gz", sha256_hex());
+        run(&file, &RPM).await;
+    }
+
+    #[tokio::test]
+    async fn rpm_package() {
+        run("/rpm/up/Packages/a-1.0-1.noarch.rpm", &RPM).await;
+    }
+
+    #[tokio::test]
+    async fn rpm_package_below_a_pin() {
+        let pin = format!(
+            "/rpm/up/@sha256:{}/Packages/a-1.0-1.noarch.rpm",
+            sha256_hex()
+        );
+        run(&pin, &RPM).await;
+    }
+
+    #[tokio::test]
+    async fn deb_index() {
+        run("/deb/up/dists/stable/InRelease", &DEB).await;
+    }
+
+    #[tokio::test]
+    async fn deb_by_hash_index_file() {
+        let dir = "/deb/up/dists/stable/main/binary-amd64/by-hash/SHA256";
+        run(&format!("{dir}/{}", sha256_hex()), &DEB).await;
+    }
+
+    #[tokio::test]
+    async fn deb_package() {
+        run("/deb/up/pool/main/a/a_1.0_all.deb", &DEB).await;
+    }
+
+    #[tokio::test]
+    async fn deb_package_below_a_pin() {
+        let pin = format!("/deb/up/@sha256:{}/pool/main/a/a_1.0_all.deb", sha256_hex());
+        run(&pin, &DEB).await;
+    }
 
     #[tokio::test]
     async fn maven_artifact() {
