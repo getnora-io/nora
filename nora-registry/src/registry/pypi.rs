@@ -6015,6 +6015,24 @@ mod requires_python_tests {
         assert_eq!(files[0].requires_python.as_deref(), Some(">=3.11"));
     }
 
+    /// An attribute value without quotes ends at a space or at the end of the tag.
+    #[test]
+    fn requires_python_values_without_quotes() {
+        let html = "<a href=pkg-1.0.tar.gz data-requires-python=&gt;=3.9>1</a>\
+                    <a data-requires-python=&gt;=3.10 href=pkg-2.0.tar.gz>2</a>";
+        let files: Vec<_> = parse_upstream_files(html)
+            .into_iter()
+            .map(|f| (f.filename, f.requires_python))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("pkg-1.0.tar.gz".to_string(), Some(">=3.9".to_string())),
+                ("pkg-2.0.tar.gz".to_string(), Some(">=3.10".to_string())),
+            ]
+        );
+    }
+
     /// Of a repeated attribute the first counts, as in HTML, for the index and the download.
     #[test]
     fn requires_python_first_of_a_repeated_attribute_counts() {
