@@ -1,5 +1,6 @@
 use crate::storage::PIN_METADATA_KEY;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::response::AppendHeaders;
 use serde::{Deserialize, Serialize, Serializer};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -132,8 +133,8 @@ impl Annotations {
             .map(|(key, value)| (key.as_str(), value.as_str()))
     }
 
-    pub fn headers(&self) -> impl Iterator<Item = (&HeaderName, &str)> {
-        self.0.iter().map(|(key, value)| (&key.0, value.as_str()))
+    pub fn headers(&self) -> AppendHeaders<impl Iterator<Item = (&HeaderName, &str)>> {
+        AppendHeaders(self.0.iter().map(|(key, value)| (&key.0, value.as_str())))
     }
 }
 
@@ -171,6 +172,7 @@ mod tests {
         assert_eq!(
             parsed
                 .headers()
+                .0
                 .map(|(name, value)| (name.as_str(), value))
                 .collect::<Vec<_>>(),
             [

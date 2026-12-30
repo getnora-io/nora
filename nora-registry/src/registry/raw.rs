@@ -488,7 +488,12 @@ async fn serve(
     ) {
         let etag_val = format!("\"{}\"", stored_hash);
         if inm.trim() == etag_val || inm.trim() == "*" {
-            return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag_val)]).into_response();
+            return (
+                StatusCode::NOT_MODIFIED,
+                [(header::ETAG, etag_val)],
+                annotations.headers(),
+            )
+                .into_response();
         }
     }
 
@@ -517,9 +522,6 @@ async fn serve(
         }
         if let Some(tag) = etag {
             extra.push((header::ETAG, tag));
-        }
-        for (name, value) in annotations.headers() {
-            extra.push((name.clone(), value.to_string()));
         }
         // A raw client checks no digest of its own, so a range of a pinned file is sent only
         // once the whole file passed its pin (GHSA-x5jx-6r5j-hjj9).
@@ -552,6 +554,7 @@ async fn serve(
         if let Some(response) = ranged {
             if response.status() == StatusCode::PARTIAL_CONTENT {
                 state.metrics.record_download("raw");
+                return (annotations.headers(), response).into_response();
             }
             return response;
         }
@@ -571,15 +574,12 @@ async fn serve(
     if let Some(ref hash) = pin {
         builder = builder.header(header::ETAG, format!("\"{}\"", hash));
     }
-    for (name, value) in annotations.headers() {
-        builder = builder.header(name, value);
-    }
-    builder
+    let response = builder
         .body(nora_registry::verified::stream_body(
             verify_while_streaming(reader, pin, key.to_string()),
         ))
-        .expect("valid response")
-        .into_response()
+        .expect("valid response");
+    (annotations.headers(), response).into_response()
 }
 
 /// Verify an RFC 9530 `Repr-Digest` header against the server-computed sha-256.
@@ -1011,16 +1011,13 @@ async fn check_exists(
             if let Some(hash) = pin {
                 builder = builder.header(header::ETAG, format!("\"{}\"", hash));
             }
-            for (name, value) in annotations.headers() {
-                builder = builder.header(name, value);
-            }
             if meta.modified > 0 {
                 builder = builder.header(header::LAST_MODIFIED, format_http_date(meta.modified));
             }
-            builder
+            let response = builder
                 .body(axum::body::Body::empty())
-                .expect("valid response")
-                .into_response()
+                .expect("valid response");
+            (annotations.headers(), response).into_response()
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -2787,7 +2784,7 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn annotations_come_back_on_head_get_and_a_range_but_not_on_a_304() {
+    async fn annotations_come_back_on_head_get_a_range_and_a_304() {
         let dir = tempfile::tempdir().unwrap();
         for (backend, storage) in crate::test_helpers::storage_on_each_backend(dir.path()) {
             let ctx = crate::test_helpers::create_test_context_with_storage(storage);
@@ -2826,9 +2823,23 @@ mod integration_tests {
             assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT, "{backend}");
             assert_eq!(annotation_headers(&range), stored, "{backend} range");
 
+            let cached = request(Method::GET, vec![("if-none-match", etag.clone())]).await;
+            assert_eq!(cached.status(), StatusCode::NOT_MODIFIED, "{backend}");
+            assert_eq!(annotation_headers(&cached), stored, "{backend} 304");
+
+            let same_bytes = vec![
+                ("if-match", etag.clone()),
+                ("x-nora-meta-commit", "def 456".to_string()),
+            ];
+            let again = request(Method::PUT, same_bytes).await;
+            assert_eq!(again.status(), StatusCode::OK, "{backend}");
             let cached = request(Method::GET, vec![("if-none-match", etag)]).await;
             assert_eq!(cached.status(), StatusCode::NOT_MODIFIED, "{backend}");
-            assert!(annotation_headers(&cached).is_empty(), "{backend} 304");
+            assert_eq!(
+                annotation_headers(&cached),
+                [("x-nora-meta-commit", "def 456")],
+                "{backend} 304 after the same bytes with other annotations"
+            );
         }
     }
 

@@ -835,7 +835,10 @@ pub async fn go_module_zip() {}
             ("X-Nora-Meta-{key}" = String, description = "One header per annotation stored with the file")
         )),
         (status = 206, description = "Byte range of the file, with the headers of a 200"),
-        (status = 304, description = "If-None-Match matches the ETag; no X-Nora-Meta-{key} headers"),
+        (status = 304, description = "If-None-Match matches the ETag, which does not cover the annotations", headers(
+            ("ETag" = String, description = "Quoted SHA-256 of the file"),
+            ("X-Nora-Meta-{key}" = String, description = "One header per annotation stored with the file")
+        )),
         (status = 400, description = "Invalid input", body = ErrorResponse),
         (status = 404, description = "File not found (here, or at the upstream of a `[raw.proxies]` prefix)"),
         (status = 413, description = "Upstream file larger than raw.max_file_size; not stored"),
