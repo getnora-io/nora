@@ -10,7 +10,8 @@
 //! bypassing NORA).
 //!
 //! Persistence: append-only NDJSON file (`.nora-pins.ndjson`) compacted on
-//! startup. Each line: `{"k":"storage/key","h":"sha256hex"}`. An empty `h`
+//! startup. Each line: `{"k":"storage/key","h":"sha256hex"}`, with
+//! `"a":{"key":"value"}` after `h` when the key has annotations. An empty `h`
 //! marks a deletion (tombstone).
 //!
 //! Durability: every pin write **propagates** its I/O result to the caller,
