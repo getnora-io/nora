@@ -6015,6 +6015,19 @@ mod requires_python_tests {
         assert_eq!(files[0].requires_python.as_deref(), Some(">=3.11"));
     }
 
+    /// Of a repeated attribute the first counts, as in HTML, for the index and the download.
+    #[test]
+    fn requires_python_first_of_a_repeated_attribute_counts() {
+        let html = r#"<a href="pkg-1.0.tar.gz" href="pkg-2.0.tar.gz" data-requires-python="&gt;=3.9" data-requires-python="&gt;=3.12">pkg</a>"#;
+        let files = parse_upstream_files(html);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "pkg-1.0.tar.gz");
+        assert_eq!(files[0].requires_python.as_deref(), Some(">=3.9"));
+        let page = "https://mirror.example/simple/pkg/";
+        assert!(find_file_url(html, "pkg-1.0.tar.gz", page).is_some());
+        assert!(find_file_url(html, "pkg-2.0.tar.gz", page).is_none());
+    }
+
     /// Untrusted quotes and tags remain inside one attribute, and decoding occurs once.
     #[tokio::test]
     async fn requires_python_escapes_injection() {
