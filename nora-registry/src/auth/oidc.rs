@@ -284,7 +284,12 @@ impl OidcValidator {
         validation.leeway = self.config.leeway_secs;
 
         match provider.audience_check() {
-            AudienceCheck::Expect(audience) => validation.set_audience(&[audience]),
+            AudienceCheck::Expect(audience) => {
+                validation.set_audience(&[audience]);
+                // The library compares `aud` only when the token has one: without this a token
+                // that names no audience passes the audience check.
+                validation.set_required_spec_claims(&["exp", "aud"]);
+            }
             AudienceCheck::Any => validation.validate_aud = false,
             // Config validation refuses such a provider; one that reaches the
             // validator anyway admits nothing rather than any audience.
@@ -1360,5 +1365,108 @@ mod tests {
             v.validate_token(&tb).await.is_ok(),
             "healthy issuer B was blocked by issuer A's backoff"
         );
+    }
+}
+
+#[cfg(test)]
+mod required_claims_tests {
+    use super::*;
+    use crate::auth::oidc_integration_tests::{TEST_JWKS_JSON, TEST_RSA_PRIVATE_KEY};
+    use crate::config::OidcRoleRule;
+    use jsonwebtoken::{encode, EncodingKey, Header};
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+
+    /// The answer for a signed token whose claims `edit` changed.
+    async fn answer(edit: impl FnOnce(&mut serde_json::Value)) -> Result<OidcIdentity, String> {
+        answer_of(false, edit).await
+    }
+
+    async fn answer_of(
+        any_audience: bool,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<OidcIdentity, String> {
+        let server = MockServer::start().await;
+        Mock::given(path("/keys"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(TEST_JWKS_JSON, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let config = OidcConfig {
+            enabled: true,
+            leeway_secs: 60,
+            jwks_cache_secs: 300,
+            providers: vec![OidcProvider {
+                name: "ci".to_string(),
+                issuer: server.uri(),
+                jwks_uri: Some(format!("{}/keys", server.uri())),
+                audience: if any_audience { "" } else { "nora" }.to_string(),
+                any_audience,
+                algorithms: vec!["RS256".to_string()],
+                max_token_lifetime_secs: 900,
+                namespace_scope: vec!["*".to_string()],
+                namespace_scope_enforcement: crate::config::ScopeEnforcement::Enforce,
+                enabled: true,
+                role_rules: vec![OidcRoleRule {
+                    pattern: "repo:myorg/*".to_string(),
+                    role: "read".to_string(),
+                    namespace_scope: None,
+                }],
+            }],
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = serde_json::json!({
+            "iss": server.uri(), "sub": "repo:myorg/app", "aud": "nora", "iat": now, "exp": now + 600,
+        });
+        edit(&mut claims);
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("test-key-1".to_string());
+        let key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_KEY.as_bytes()).unwrap();
+        let token = encode(&header, &claims, &key).unwrap();
+        OidcValidator::new(
+            config,
+            crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new()),
+        )
+        .validate_token(&token)
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_complete_token_is_accepted() {
+        assert!(answer(|_| {}).await.is_ok());
+    }
+    #[tokio::test]
+    async fn a_foreign_audience_is_refused() {
+        assert!(answer(|c| c["aud"] = "other".into()).await.is_err());
+    }
+    #[tokio::test]
+    async fn a_token_without_an_issuer_is_refused() {
+        assert!(answer(|c| drop(c.as_object_mut().unwrap().remove("iss")))
+            .await
+            .is_err());
+    }
+    #[tokio::test]
+    async fn a_token_without_an_audience_is_refused() {
+        assert!(answer(|c| drop(c.as_object_mut().unwrap().remove("aud")))
+            .await
+            .is_err());
+    }
+    #[tokio::test]
+    async fn a_token_with_a_null_audience_is_refused() {
+        assert!(answer(|c| c["aud"] = serde_json::Value::Null)
+            .await
+            .is_err());
+    }
+    #[tokio::test]
+    async fn a_token_with_an_empty_audience_list_is_refused() {
+        assert!(answer(|c| c["aud"] = serde_json::json!([])).await.is_err());
+    }
+    #[tokio::test]
+    async fn any_audience_accepts_a_token_without_one() {
+        let got = answer_of(true, |c| drop(c.as_object_mut().unwrap().remove("aud"))).await;
+        assert!(got.is_ok(), "{got:?}");
     }
 }
