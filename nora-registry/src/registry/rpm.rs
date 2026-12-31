@@ -21,7 +21,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::UpstreamAuth;
-use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::repo_pin::{self, KeptIndex, LiveIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -1210,34 +1210,39 @@ async fn download(
             }
             // repomd.xml is rewritten in place on every publish — clients must
             // revalidate it. Hashed repodata blobs and .rpm files are immutable.
-            let pin = if path == REPOMD {
+            if path == REPOMD {
                 builder = builder.header(header::CACHE_CONTROL, "no-cache");
-                let lock = state.publish_lock(&repo_publish_lock_key(&repo));
-                let index = Repomd(&repo);
-                repo_pin::keep_live(
-                    &state.storage,
-                    &lock,
-                    "rpm",
-                    &index,
-                    &key,
-                    &data,
-                    std::future::ready(Ok(())),
-                )
-                .await
-            } else {
-                None
+            }
+            let respond = |body: Bytes| {
+                builder
+                    .body(axum::body::Body::from(body))
+                    .expect("valid response")
+                    .into_response()
             };
-            let response = builder
-                .body(axum::body::Body::from(data))
-                .expect("valid response")
-                .into_response();
-            match pin {
-                Some(digest) => repo_pin::name_pin(response, &Repomd(&repo), &digest),
-                None => response,
+            if path != REPOMD {
+                return respond(data);
+            }
+            let lock = state.publish_lock(&repo_publish_lock_key(&repo));
+            let index = Repomd(&repo);
+            let no_copies = |_| std::future::ready(Ok(()));
+            match repo_pin::keep_live(&state.storage, &lock, "rpm", &index, &key, data, no_copies)
+                .await
+            {
+                Ok(LiveIndex::Pinned(body, digest)) => {
+                    repo_pin::name_pin(respond(body), &index, &digest)
+                }
+                Ok(LiveIndex::Unpinned(body)) => respond(body),
+                Err(e) => unread(&key, e),
             }
         }
-        Err(crate::storage::StorageError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
+        Err(e) => unread(&key, e),
+    }
+}
+
+fn unread(key: &str, e: crate::storage::StorageError) -> Response {
+    match e {
+        crate::storage::StorageError::NotFound => StatusCode::NOT_FOUND.into_response(),
+        e => {
             tracing::error!(error = %e, key = %key, "rpm: failed to read artifact");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -3958,16 +3963,10 @@ mod repodata_proxy_tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_repomd_read_before_a_rebuild_is_kept_by_no_pin() {
-        let (ctx, _) = context(&asking_nothing().await, |_| {});
-        upload(&ctx, "a").await;
-        let v1 = ctx
-            .state
-            .storage
-            .get("rpm/hosted/repodata/repomd.xml")
-            .await
-            .unwrap();
+    async fn overtaken_read(
+        ctx: &TestContext,
+        change: impl std::future::Future<Output = ()>,
+    ) -> axum::http::Response<axum::body::Body> {
         let lock = ctx
             .state
             .publish_lock(&super::repo_publish_lock_key("hosted"));
@@ -3983,32 +3982,66 @@ mod repodata_proxy_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        ctx.state
-            .storage
-            .delete(&super::sidecar_key("hosted", "Packages/a-1.0-1.x86_64.rpm"))
-            .await
-            .unwrap();
-        super::regenerate_repodata(&ctx.state.storage, ctx.state.signer.as_deref(), "hosted")
-            .await
-            .unwrap();
+        change.await;
         drop(rebuild);
+        read.await.unwrap()
+    }
 
-        let resp = read.await.unwrap();
-        assert_eq!(location(&resp), None);
-        assert_eq!(body_bytes(resp).await, v1);
+    #[tokio::test]
+    async fn a_repomd_read_that_a_rebuild_overtakes_answers_with_the_new_index_and_its_pin() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        upload(&ctx, "a").await;
+        let storage = &ctx.state.storage;
+        let live_key = "rpm/hosted/repodata/repomd.xml";
+        let v1 = storage.get(live_key).await.unwrap();
+
+        let resp = overtaken_read(&ctx, async {
+            storage
+                .delete(&super::sidecar_key("hosted", "Packages/a-1.0-1.x86_64.rpm"))
+                .await
+                .unwrap();
+            super::regenerate_repodata(storage, ctx.state.signer.as_deref(), "hosted")
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let v2 = storage.get(live_key).await.unwrap();
+        assert_ne!(v2, v1);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-type"], "application/xml");
+        assert_eq!(resp.headers()["cache-control"], "no-cache");
+        let pin = format!("/rpm/hosted/{}", pinned(&v2, REPOMD));
+        assert_eq!(location(&resp), Some(pin.clone()));
+        assert_eq!(body_bytes(resp).await, v2);
+        assert_pin_serves(&ctx, &pin, &v2).await;
         let old = format!("/rpm/hosted/{}", pinned(&v1, REPOMD));
         assert_eq!(
             send(&ctx.app, Method::GET, &old, "").await.status(),
             StatusCode::NOT_FOUND
         );
-        let (v2, pin) = live(&ctx).await;
-        assert_eq!(
-            send(&ctx.app, Method::GET, &pin.unwrap(), "")
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        assert_ne!(&v2[..], &v1[..]);
+    }
+
+    #[tokio::test]
+    async fn a_repomd_gone_while_its_read_waits_is_404_and_a_damaged_one_500() {
+        let ctx = crate::test_helpers::create_test_context();
+        upload(&ctx, "a").await;
+        let live_key = "rpm/hosted/repodata/repomd.xml";
+
+        let damaged = overtaken_read(&ctx, async {
+            std::fs::write(ctx._tempdir.path().join(live_key), b"damaged").unwrap();
+        })
+        .await;
+        assert_eq!(damaged.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        super::regenerate_repodata(&ctx.state.storage, ctx.state.signer.as_deref(), "hosted")
+            .await
+            .unwrap();
+        let gone = overtaken_read(&ctx, async {
+            ctx.state.storage.delete(live_key).await.unwrap();
+        })
+        .await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

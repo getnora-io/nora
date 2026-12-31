@@ -29,7 +29,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::UpstreamAuth;
-use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::repo_pin::{self, KeptIndex, LiveIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -1275,33 +1275,36 @@ async fn download(
             if RESERVED.contains(&path) || path.starts_with("dists/") {
                 builder = builder.header(header::CACHE_CONTROL, "no-cache");
             }
-            let index = InReleaseAt { repo: &repo, path };
-            let pin = if matches!(ProxiedFile::of(path), ProxiedFile::InRelease) {
-                let lock = state.publish_lock(&repo_publish_lock_key(&repo));
-                repo_pin::keep_live(
-                    &state.storage,
-                    &lock,
-                    "deb",
-                    &index,
-                    &key,
-                    &data,
-                    copy_by_hash(&state.storage, &repo, path, &data),
-                )
-                .await
-            } else {
-                None
+            let respond = |body: Bytes| {
+                builder
+                    .body(axum::body::Body::from(body))
+                    .expect("valid response")
+                    .into_response()
             };
-            let response = builder
-                .body(axum::body::Body::from(data))
-                .expect("valid response")
-                .into_response();
-            match pin {
-                Some(digest) => repo_pin::name_pin(response, &index, &digest),
-                None => response,
+            if !matches!(ProxiedFile::of(path), ProxiedFile::InRelease) {
+                return respond(data);
+            }
+            let lock = state.publish_lock(&repo_publish_lock_key(&repo));
+            let index = InReleaseAt { repo: &repo, path };
+            let (storage, repo) = (&state.storage, &repo);
+            let copies =
+                |body: Bytes| async move { copy_by_hash(storage, repo, path, &body).await };
+            match repo_pin::keep_live(storage, &lock, "deb", &index, &key, data, copies).await {
+                Ok(LiveIndex::Pinned(body, digest)) => {
+                    repo_pin::name_pin(respond(body), &index, &digest)
+                }
+                Ok(LiveIndex::Unpinned(body)) => respond(body),
+                Err(e) => unread(&key, e),
             }
         }
-        Err(crate::storage::StorageError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
+        Err(e) => unread(&key, e),
+    }
+}
+
+fn unread(key: &str, e: crate::storage::StorageError) -> Response {
+    match e {
+        crate::storage::StorageError::NotFound => StatusCode::NOT_FOUND.into_response(),
+        e => {
             tracing::error!(error = %e, key = %key, "deb: failed to read artifact");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -4143,11 +4146,10 @@ mod inrelease_proxy_tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_inrelease_read_before_a_rebuild_is_kept_by_no_pin() {
-        let (ctx, _) = context(&asking_nothing().await, |_| {});
-        assert_eq!(upload(&ctx, "a", "").await, StatusCode::CREATED);
-        let v1 = hosted_stored(&ctx, "InRelease").await.unwrap();
+    async fn overtaken_read(
+        ctx: &TestContext,
+        change: impl std::future::Future<Output = ()>,
+    ) -> axum::http::Response<axum::body::Body> {
         let lock = ctx
             .state
             .publish_lock(&super::repo_publish_lock_key("hosted"));
@@ -4164,28 +4166,68 @@ mod inrelease_proxy_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        ctx.state
-            .storage
-            .delete(&super::sidecar_key("hosted", "pool/a_1.0_amd64.deb"))
-            .await
-            .unwrap();
+        change.await;
+        drop(rebuild);
+        read.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_inrelease_read_that_a_rebuild_overtakes_answers_with_the_new_index_and_its_pin() {
+        let (ctx, _) = context(&asking_nothing().await, |_| {});
+        assert_eq!(upload(&ctx, "a", "").await, StatusCode::CREATED);
+        assert_eq!(upload(&ctx, "b", "").await, StatusCode::CREATED);
+        let storage = &ctx.state.storage;
+        let v1 = hosted_stored(&ctx, "InRelease").await.unwrap();
+
+        let resp = overtaken_read(&ctx, async {
+            storage
+                .delete(&super::sidecar_key("hosted", "pool/a_1.0_amd64.deb"))
+                .await
+                .unwrap();
+            super::regenerate_indexes(storage, ctx.state.signer.as_deref(), "hosted")
+                .await
+                .unwrap();
+            let packages = hosted_stored(&ctx, "Packages").await.unwrap();
+            let copy = format!("by-hash/SHA256/{}", digest(&packages));
+            assert_eq!(hosted_stored(&ctx, &copy).await, None);
+        })
+        .await;
+
+        let v2 = hosted_stored(&ctx, "InRelease").await.unwrap();
+        assert_ne!(v2, v1);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "no-cache");
+        let pin = format!("/deb/hosted/{}", pinned(&v2, "InRelease"));
+        assert_eq!(location(&resp), Some(pin.clone()));
+        assert_eq!(&body_bytes(resp).await[..], &v2[..]);
+        assert_listed_serves(&ctx, &pin, &v2).await;
+        let packages = hosted_stored(&ctx, "Packages").await.unwrap();
+        let copy = format!("by-hash/SHA256/{}", digest(&packages));
+        assert_eq!(hosted_stored(&ctx, &copy).await, Some(packages));
+        let old = format!("/deb/hosted/{}", pinned(&v1, "InRelease"));
+        assert_eq!(status(&ctx, Method::GET, &old).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_inrelease_gone_while_its_read_waits_is_404_and_a_damaged_one_500() {
+        let ctx = crate::test_helpers::create_test_context();
+        assert_eq!(upload(&ctx, "a", "").await, StatusCode::CREATED);
+        let live_key = "deb/hosted/InRelease";
+
+        let damaged = overtaken_read(&ctx, async {
+            std::fs::write(ctx._tempdir.path().join(live_key), b"damaged").unwrap();
+        })
+        .await;
+        assert_eq!(damaged.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
         super::regenerate_indexes(&ctx.state.storage, ctx.state.signer.as_deref(), "hosted")
             .await
             .unwrap();
-        drop(rebuild);
-
-        let resp = read.await.unwrap();
-        assert_eq!(location(&resp), None);
-        assert_eq!(&body_bytes(resp).await[..], &v1[..]);
-        let old = format!("/deb/hosted/{}", pinned(&v1, "InRelease"));
-        assert_eq!(status(&ctx, Method::GET, &old).await, StatusCode::NOT_FOUND);
-        let keys = ctx.state.storage.list("deb/hosted/").await.unwrap();
-        assert!(keys.iter().all(|k| !k.contains("by-hash")), "{keys:?}");
-        let (_, pin) = live(&ctx, "InRelease").await;
-        assert_eq!(
-            status(&ctx, Method::GET, &pin.unwrap()).await,
-            StatusCode::OK
-        );
+        let gone = overtaken_read(&ctx, async {
+            ctx.state.storage.delete(live_key).await.unwrap();
+        })
+        .await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

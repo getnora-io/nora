@@ -72,29 +72,39 @@ pub(crate) async fn keep_copy(
     }
 }
 
-pub(crate) async fn keep_live(
+pub(crate) enum LiveIndex {
+    Pinned(Bytes, Sha256Hex),
+    Unpinned(Bytes),
+}
+
+/// The index to answer with: `read` when its copy is kept, else the one that is live under the
+/// publish lock, since a rebuild can replace `read` while this waits for the lock.
+pub(crate) async fn keep_live<Copies>(
     storage: &Storage,
     rebuild_lock: &tokio::sync::Mutex<()>,
     registry: &'static str,
     index: &impl KeptIndex,
     live_key: &str,
-    body: &[u8],
-    copies: impl std::future::Future<Output = Result<(), String>>,
-) -> Option<Sha256Hex> {
-    let digest = Sha256Hex::of(body);
+    read: Bytes,
+    copies: impl FnOnce(Bytes) -> Copies,
+) -> Result<LiveIndex, StorageError>
+where
+    Copies: std::future::Future<Output = Result<(), String>>,
+{
+    let digest = Sha256Hex::of(&read);
     if is_kept(storage, index, &digest).await {
-        return Some(digest);
+        return Ok(LiveIndex::Pinned(read, digest));
     }
     let _guard = rebuild_lock.lock().await;
-    let live = storage.get(live_key).await.ok()?;
-    if Sha256Hex::of(&live) != digest {
-        return None;
-    }
-    if let Err(e) = copies.await {
+    let live = storage.get_verified(live_key).await?.accept_open_world();
+    if let Err(e) = copies(live.clone()).await {
         tracing::error!(registry, error = %e, "failed to copy the files a kept index names");
-        return None;
+        return Ok(LiveIndex::Unpinned(live));
     }
-    keep_copy(storage, registry, index, body).await
+    Ok(match keep_copy(storage, registry, index, &live).await {
+        Some(digest) => LiveIndex::Pinned(live, digest),
+        None => LiveIndex::Unpinned(live),
+    })
 }
 
 pub(crate) fn name_pin(
