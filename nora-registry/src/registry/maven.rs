@@ -4830,6 +4830,28 @@ mod hosted_snapshot_tests {
         assert_eq!(asked(&up).await, 0);
     }
 
+    /// The version may become NORA's own between the check of the upstream's answer and the
+    /// write of its document: the write looks again.
+    #[tokio::test]
+    async fn an_upstream_document_is_not_written_into_a_deployed_version() {
+        let ctx = create_test_context();
+        let jar = format!("{DIR}/lib-1.0-SNAPSHOT.jar");
+        assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
+        let path = format!("{DIR}/maven-metadata.xml");
+        let theirs = document("20260101.000000");
+        let merged = super::merge_and_cache_proxy_metadata(
+            &ctx.state,
+            "com/example/team/lib",
+            "1.0-SNAPSHOT",
+            &path,
+            theirs.as_bytes(),
+        )
+        .await;
+        assert!(merged.is_none());
+        let stored = ctx.state.storage.stat(&super::storage_key(&path)).await;
+        assert!(stored.is_none());
+    }
+
     /// The checksums NORA stored for the upstream's document do not outlive it, in a version
     /// whose earlier files nothing is known of (nothing is removed there).
     #[tokio::test]

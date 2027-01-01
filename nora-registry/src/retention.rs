@@ -7986,7 +7986,9 @@ mod hosted_release_tests {
     async fn keep_last_counts_deployed_and_cached_versions_apart() {
         use Origin::{Cached, Hosted, LegacyHosted, Unknown};
         let one = serde_json::json!({"registry": "maven", "keep_last": 1});
-        let runs: [(&[(&str, Origin)], &[&str]); 6] = [
+        let runs: [(&[(&str, Origin)], &[&str]); 7] = [
+            // Nothing tells which of them may go: one place does not decide between them.
+            (&[("1", Unknown), ("2", Unknown)], &["1", "2"]),
             (&[("1", Hosted), ("2", Cached), ("3", Cached)], &["1", "3"]),
             (&[("1", Cached), ("2", Hosted), ("3", Hosted)], &["1", "3"]),
             // Taken for deployed by its checksums only: pushes out nothing.
