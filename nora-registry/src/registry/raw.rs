@@ -381,6 +381,7 @@ async fn fill(
             tracing::error!(error = ?e, "Failed to write raw upstream temp file");
             Refusal::TempFile
         })?;
+    let annotations = upstream_annotations(&url, response.headers());
     let sha256 = match spool::write_spool(response, file, limit).await {
         Ok(sha256) => sha256,
         Err(spool::Unspooled::TooLarge) => return Err(too_large()),
@@ -401,9 +402,13 @@ async fn fill(
         return Ok(());
     }
     hold_to_recorded_sha256(state, path, &sha256).await?;
+    let record = PinRecord {
+        sha256,
+        annotations,
+    };
     match state
         .storage
-        .put_from_path(key, &temp_path, Some(&sha256))
+        .put_from_path_annotated(key, &temp_path, &record)
         .await
     {
         Ok(()) => {
@@ -417,6 +422,15 @@ async fn fill(
             Err(Refusal::Store)
         }
     }
+}
+
+/// The annotations an upstream sent with a file; none when one breaks the rules of a `PUT`, so
+/// that the headers of a foreign upstream cannot make its file unfetchable.
+fn upstream_annotations(url: &reqwest::Url, headers: &axum::http::HeaderMap) -> Annotations {
+    Annotations::from_headers(headers).unwrap_or_else(|e| {
+        tracing::warn!(registry = "raw", url = %url, error = %e, "upstream annotations break the rules, dropped");
+        Annotations::default()
+    })
 }
 
 /// Refuse an upstream file of `path` whose sha-256 is not the one recorded at its first
@@ -2772,7 +2786,7 @@ mod integration_tests {
         assert!(ctx.state.storage.get("raw/releases/x.bin").await.is_err());
     }
 
-    fn annotation_headers(resp: &axum::response::Response) -> Vec<(&str, &str)> {
+    pub(super) fn annotation_headers(resp: &axum::response::Response) -> Vec<(&str, &str)> {
         let mut found: Vec<_> = resp
             .headers()
             .iter()
@@ -3077,7 +3091,8 @@ mod ranged_read_checks_pin_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
-    use crate::test_helpers::{body_bytes, send, send_with_headers, TestContext};
+    use super::integration_tests::annotation_headers;
+    use crate::test_helpers::{body_bytes, send, send_with_headers, LogCapture, TestContext};
     use axum::http::{Method, StatusCode};
     use sha2::Digest;
     use wiremock::matchers::{method, path};
@@ -3687,5 +3702,101 @@ mod proxy_tests {
             let resp = send(&ctx.app, Method::GET, uri, "").await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
         }
+    }
+
+    /// An upstream that answers one GET with the file `tool` and `headers`.
+    async fn annotated_upstream(headers: &[(&str, &str)]) -> MockServer {
+        let upstream = MockServer::start().await;
+        let file = ResponseTemplate::new(200).set_body_bytes(b"tool".to_vec());
+        let answer = headers.iter().fold(file, |answer, (name, value)| {
+            answer.append_header(*name, *value)
+        });
+        Mock::given(method("GET"))
+            .and(path("/tool.zip"))
+            .respond_with(answer)
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
+    #[tokio::test]
+    async fn a_download_keeps_the_upstream_annotations_and_each_later_answer_sends_them() {
+        let sent = [
+            ("x-nora-meta-build-id", "42"),
+            ("x-nora-meta-commit", "abc 123"),
+        ];
+        let upstream = annotated_upstream(&sent).await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        let etag = format!("\"{}\"", hex::encode(sha2::Sha256::digest(b"tool")));
+
+        for (verb, headers, status) in [
+            (Method::GET, vec![], StatusCode::OK),
+            (Method::GET, vec![], StatusCode::OK),
+            (Method::HEAD, vec![], StatusCode::OK),
+            (
+                Method::GET,
+                vec![("range", "bytes=1-2")],
+                StatusCode::PARTIAL_CONTENT,
+            ),
+            (
+                Method::GET,
+                vec![("if-none-match", etag.as_str())],
+                StatusCode::NOT_MODIFIED,
+            ),
+        ] {
+            let case = format!("{verb} {headers:?}");
+            let resp = send_with_headers(&ctx.app, verb, "/raw/up/tool.zip", headers, "").await;
+            assert_eq!(resp.status(), status, "{case}");
+            assert_eq!(annotation_headers(&resp), sent, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_after_a_delete_keeps_the_annotations_the_upstream_sends_then() {
+        let upstream = annotated_upstream(&[("x-nora-meta-commit", "a")]).await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(annotation_headers(&get), [("x-nora-meta-commit", "a")]);
+        let delete = send(&ctx.app, Method::DELETE, "/raw/up/tool.zip", "").await;
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+
+        upstream.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"tool".to_vec())
+                    .insert_header("x-nora-meta-commit", "b"),
+            )
+            .mount(&upstream)
+            .await;
+        let get = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(annotation_headers(&get), [("x-nora-meta-commit", "b")]);
+        let head = send(&ctx.app, Method::HEAD, "/raw/up/tool.zip", "").await;
+        assert_eq!(annotation_headers(&head), [("x-nora-meta-commit", "b")]);
+    }
+
+    #[tokio::test]
+    async fn upstream_annotations_that_break_the_rules_are_dropped_and_the_file_is_stored() {
+        let sent = [("x-nora-meta-commit", "a"), ("x-nora-meta-sha256", "x")];
+        let upstream = annotated_upstream(&sent).await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        let (log, _guard) = LogCapture::start();
+
+        for attempt in ["miss", "hit"] {
+            let resp = send(&ctx.app, Method::GET, "/raw/up/tool.zip", "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{attempt}");
+            assert_eq!(annotation_headers(&resp), [], "{attempt}");
+            assert_eq!(&body_bytes(resp).await[..], b"tool", "{attempt}");
+        }
+        let text = log.text();
+        let warnings: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains("annotations"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{text}");
+        let url = format!("{}/tool.zip", upstream.uri());
+        assert!(warnings[0].contains(&url), "{text}");
     }
 }
