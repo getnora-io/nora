@@ -386,11 +386,16 @@ fn version_of(path: &str) -> Option<(VersionDir, String)> {
     }
 }
 
+/// Held while an import claims a version. One import transfers several files at once: a claim that
+/// overlaps another of the same version would take the file stored after the first for a cached one.
+static IMPORT_CLAIM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Make the version of the imported file at `key` NORA's own ([`VersionDir::claim`]).
 pub(crate) async fn claim_imported(
     storage: &crate::storage::Storage,
     key: &str,
 ) -> Result<(), StorageError> {
+    let _claim = IMPORT_CLAIM.lock().await;
     match key.strip_prefix("maven/").and_then(version_of) {
         Some((version, _)) => version.claim(storage).await,
         None => Ok(()),
@@ -405,16 +410,54 @@ pub(crate) async fn is_marked_hosted(storage: &crate::storage::Storage, key: &st
     }
 }
 
+/// What a stored file of a version passes before it is answered: the integrity pinned for the
+/// version, then the quarantine.
+struct FileGate<'a> {
+    /// The `group:artifact` and the version; `None` for a document, which neither check covers.
+    coords: Option<&'a (String, String)>,
+    mode: &'a crate::digest_quarantine::QuarantineMode,
+    secs: i64,
+    publish_date: Option<i64>,
+}
+
+impl FileGate<'_> {
+    fn refusal(&self, state: &AppState, data: &[u8]) -> Option<Response> {
+        let (name, version) = self.coords?;
+        crate::curation::verify_integrity(
+            &state.curation().curation_engine,
+            crate::curation::RegistryType::Maven,
+            name,
+            Some(version),
+            data,
+        )
+        .or_else(|| {
+            crate::digest_quarantine::proxy_gate_dated(
+                &state.digest_store,
+                "maven",
+                data,
+                self.mode,
+                self.secs,
+                "cache",
+                self.publish_date,
+            )
+        })
+    }
+}
+
 /// The answer for a file of a version of NORA's own that must not come from an upstream: the
 /// stored file, a checksum computed from the stored file it is of, or 404.
-async fn serve_own(state: &AppState, path: &str, origin: Origin) -> Response {
+async fn serve_own(state: &AppState, path: &str, origin: Origin, gate: &FileGate<'_>) -> Response {
     let key = storage_key(path);
     if origin == Origin::Unfinished {
         tracing::warn!(key = %key, "maven: a deploy into this version has not finished; deploy it again");
         return crate::registry::storage_unavailable("maven", &key);
     }
     match state.storage.get(&key).await {
-        Ok(data) => return with_content_type(path, data).into_response(),
+        Ok(data) => {
+            return gate
+                .refusal(state, &data)
+                .unwrap_or_else(|| with_content_type(path, data).into_response())
+        }
         Err(StorageError::NotFound) => {}
         Err(e) => return crate::registry::local_copy_unreadable("maven", &key, &e),
     }
@@ -438,13 +481,14 @@ async fn became_own(
     state: &AppState,
     path: &str,
     version: Option<&(VersionDir, String)>,
+    gate: &FileGate<'_>,
 ) -> Option<Response> {
     let (dir, lock_key) = version?;
     let lock = state.publish_lock(lock_key);
     let _guard = lock.lock().await;
     match dir.origin(&state.storage).await {
         Ok(origin) if origin.is_own() || origin == Origin::Unfinished => {
-            Some(serve_own(state, path, origin).await)
+            Some(serve_own(state, path, origin, gate).await)
         }
         Ok(_) => None,
         Err(_) => Some(crate::registry::storage_unavailable(
@@ -596,13 +640,22 @@ async fn download(
             .or(state.config.curation.quarantine_ttl.as_deref()),
     );
 
+    let gate = FileGate {
+        coords: curation_coords.as_ref(),
+        mode: &q_mode,
+        secs: q_secs,
+        publish_date,
+    };
+
     // Whose the version is comes before any answer: of a version deployed here no byte is an
     // upstream's, and none is asked for one.
     let version = version_of(&path).filter(|_| !state.config.maven.proxies.is_empty());
     let mut own = None;
     if let Some((dir, _)) = &version {
         match dir.origin(&state.storage).await {
-            Ok(Origin::Unfinished) => return serve_own(&state, &path, Origin::Unfinished).await,
+            Ok(Origin::Unfinished) => {
+                return serve_own(&state, &path, Origin::Unfinished, &gate).await
+            }
             Ok(origin) if origin.is_own() => own = Some(origin),
             Ok(_) => {}
             Err(_) => return crate::registry::storage_unavailable("maven", &key),
@@ -730,7 +783,7 @@ async fn download(
     }
 
     if let Some(origin) = own {
-        return serve_own(&state, &path, origin).await;
+        return serve_own(&state, &path, origin, &gate).await;
     }
 
     // #68 namespace isolation: the maven-metadata.xml (ArtifactMeta) path is not
@@ -832,7 +885,7 @@ async fn download(
         .await
         {
             Ok(data) => {
-                if let Some(response) = became_own(&state, &path, version.as_ref()).await {
+                if let Some(response) = became_own(&state, &path, version.as_ref(), &gate).await {
                     return response;
                 }
                 // The allowlist's pinned integrity holds on the first download too, before anything is cached:
@@ -873,7 +926,7 @@ async fn download(
                         )
                         .await;
                         let Some(metadata) = metadata else {
-                            return became_own(&state, &path, version.as_ref())
+                            return became_own(&state, &path, version.as_ref(), &gate)
                                 .await
                                 .unwrap_or_else(|| {
                                     crate::registry::storage_unavailable("maven", &key)
@@ -940,7 +993,7 @@ async fn download(
         }
     }
 
-    if let Some(response) = became_own(&state, &path, version.as_ref()).await {
+    if let Some(response) = became_own(&state, &path, version.as_ref(), &gate).await {
         return response;
     }
 
@@ -1027,7 +1080,8 @@ async fn upload(
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
 
-    // Enforce OIDC namespace_scope on the artifact coordinate (group/artifactId).
+    // Enforce OIDC namespace_scope on the artifact coordinate (group/artifactId). The document of
+    // a SNAPSHOT version is a file of the artifact the version is of.
     // An unrecognized (Opaque) path yields an empty coordinate → fail-closed (#583).
     let maven_namespace = match classify_path(&path) {
         MavenPathKind::VersionFile(c) => format!("{}/{}", c.group_path, c.artifact_id),
@@ -1035,7 +1089,10 @@ async fn upload(
             group_path,
             artifact_id,
             ..
-        } => format!("{}/{}", group_path, artifact_id),
+        } => match version_document_owner(&group_path, &artifact_id) {
+            Some((group, artifact)) => format!("{group}/{artifact}"),
+            None => format!("{group_path}/{artifact_id}"),
+        },
         MavenPathKind::Opaque => String::new(),
     };
     if enforce_namespace_scope(&authority, &maven_namespace).is_err() {
@@ -1112,9 +1169,12 @@ async fn upload(
             let _guard = lock.lock().await;
 
             let version = VersionDir::new(&coords.group_path, &coords.artifact_id, &coords.version);
-            // A deploy that stopped before it had removed the cached copies is finished first:
-            // one of them is no deployed release.
-            if matches!(version.origin(&state.storage).await, Ok(Origin::Unfinished)) {
+            // The cached copies of an upstream's version go first, also those a deploy that stopped
+            // halfway has left: one of them is no deployed release.
+            if matches!(
+                version.origin(&state.storage).await,
+                Ok(Origin::Cached | Origin::Unfinished)
+            ) {
                 if let Err(e) = version.claim(&state.storage).await {
                     tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -4865,6 +4925,169 @@ mod hosted_snapshot_tests {
         assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
         assert_eq!(get(&ctx, &jar).await, ok("ours"));
         assert_eq!(get(&ctx, &sources).await.0, StatusCode::NOT_FOUND);
+    }
+
+    /// The document of `com.example.team:lib:1.0-SNAPSHOT` belongs to `lib`, whatever its path
+    /// reads like: the scope that admits the version's files admits it, and no other does.
+    #[tokio::test]
+    async fn a_snapshot_document_needs_the_scope_of_its_artifact() {
+        use crate::auth::NamespaceAuthority;
+        use axum::extract::{Path, State};
+        let document = format!("{DIR}/maven-metadata.xml");
+        for (scope, want) in [
+            ("com/example/team/lib/*", StatusCode::FORBIDDEN),
+            ("com/example/team/lib/**/x", StatusCode::FORBIDDEN),
+            ("com/example/team/lib", StatusCode::CREATED),
+            ("com/example/team/*", StatusCode::CREATED),
+            ("com/example/**", StatusCode::CREATED),
+        ] {
+            let ctx = create_test_context();
+            let scoped = NamespaceAuthority::from_oidc_scope(
+                "ci",
+                &[scope.to_string()],
+                crate::config::ScopeEnforcement::Enforce,
+            );
+            for file in [
+                format!("{DIR}/lib-1.0-SNAPSHOT.jar"),
+                document.clone(),
+                format!("{document}.sha1"),
+            ] {
+                let got = super::upload(
+                    State(ctx.state.clone()),
+                    Path(file.clone()),
+                    axum::Extension(scoped.clone()),
+                    None,
+                    axum::body::Bytes::from(self::document("20260102.000000")),
+                )
+                .await;
+                assert_eq!(got.status(), want, "{scope}: {file}");
+            }
+            let (version, _) = super::version_of(&document).unwrap();
+            let origin = version.origin(&ctx.state.storage).await.unwrap();
+            let refused = want == StatusCode::FORBIDDEN;
+            assert_eq!(origin == super::Origin::Empty, refused, "{scope}");
+        }
+    }
+
+    /// A deploy takes the place of the very file that was cached, not only of the files beside
+    /// it; the deployed release is immutable from then on.
+    #[tokio::test]
+    async fn a_deploy_takes_the_place_of_the_cached_file_once() {
+        let up = upstream("theirs").await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        let jar = format!("{RELEASE}/lib-1.0.jar");
+        assert_eq!(get(&ctx, &jar).await, ok("theirs"));
+        cached(&ctx, &jar).await;
+        assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
+        assert_eq!(get(&ctx, &jar).await, ok("ours"));
+        assert_eq!(put(&ctx, &jar, "again").await, StatusCode::CONFLICT);
+        assert_eq!(get(&ctx, &jar).await, ok("ours"));
+    }
+
+    /// Two files of one cached version imported at once: what the first stored is not taken for
+    /// a cached copy by the second.
+    #[tokio::test]
+    async fn files_imported_together_into_a_cached_version_all_stay() {
+        let (storage, outage) = outage_storage();
+        let jar = super::storage_key(&format!("{RELEASE}/lib-1.0.jar"));
+        let pom = super::storage_key(&format!("{RELEASE}/lib-1.0.pom"));
+        let old = super::storage_key(&format!("{RELEASE}/lib-1.0-sources.jar"));
+        let (version, _) = super::version_of(&format!("{RELEASE}/lib-1.0.jar")).unwrap();
+        version.admit(&storage).await.unwrap();
+        storage.put(&old, b"theirs").await.unwrap();
+
+        let held = outage.hold_write_of(".hosted", b"1.0");
+        let import = |key: String| {
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                super::claim_imported(&storage, &key).await.unwrap();
+                storage.put(&key, b"ours").await.unwrap();
+            })
+        };
+        let second = import(pom.clone());
+        let deadline = std::time::Duration::from_secs(60);
+        tokio::time::timeout(deadline, held.reached())
+            .await
+            .expect("the second import never marked the version");
+        let first = import(jar.clone());
+        // The first either finishes while the second is held or waits for it.
+        for _ in 0..50_000 {
+            if first.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        held.release();
+        first.await.unwrap();
+        second.await.unwrap();
+        for key in [&jar, &pom] {
+            assert!(storage.stat(key).await.is_some(), "{key} is gone");
+        }
+        assert!(storage.stat(&old).await.is_none());
+        assert_eq!(
+            version.origin(&storage).await.unwrap(),
+            super::Origin::Hosted
+        );
+    }
+
+    /// A file deployed while an upstream was asked for it is answered as the next request for it
+    /// is: the pinned integrity and the quarantine hold for it too.
+    #[tokio::test]
+    async fn a_deploy_during_a_download_passes_the_same_checks() {
+        for up_status in [200, 404] {
+            for (rule, want) in [
+                ("none", StatusCode::OK),
+                ("quarantine", StatusCode::FORBIDDEN),
+                ("integrity", StatusCode::FORBIDDEN),
+            ] {
+                let up = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .respond_with(
+                        ResponseTemplate::new(up_status)
+                            .set_body_string("theirs")
+                            .set_delay(std::time::Duration::from_millis(1000)),
+                    )
+                    .mount(&up)
+                    .await;
+                let lists = tempfile::tempdir().unwrap();
+                let allow = lists.path().join("allow.json");
+                std::fs::write(
+                    &allow,
+                    serde_json::json!({"version": 1, "entries": [{
+                        "registry": "maven", "name": "com.example.team:lib", "version": "1.0",
+                        "integrity": format!("sha256:{}", "0".repeat(64))}]})
+                    .to_string(),
+                )
+                .unwrap();
+                let url = up.uri();
+                let ctx = create_test_context_with_config(move |c| {
+                    c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+                    match rule {
+                        "quarantine" => {
+                            c.curation.quarantine =
+                                Some(crate::digest_quarantine::QuarantineMode::Enforce);
+                            c.curation.quarantine_ttl = Some("1h".to_string());
+                        }
+                        "integrity" => {
+                            c.curation.mode = crate::config::CurationMode::Enforce;
+                            c.curation.allowlist_path = Some(allow.display().to_string());
+                        }
+                        _ => {}
+                    }
+                });
+                let jar = format!("{RELEASE}/lib-1.0.jar");
+                let (during, status) = tokio::join!(get(&ctx, &jar), async {
+                    while asked(&up).await == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    put(&ctx, &jar, "ours").await
+                });
+                assert_eq!(status, StatusCode::CREATED);
+                let after = get(&ctx, &jar).await;
+                assert_eq!(after.0, want, "{rule}, next request");
+                assert_eq!(during.0, want, "{rule}, upstream {up_status}");
+            }
+        }
     }
 
     #[tokio::test]
