@@ -379,7 +379,7 @@ async fn fill(
             tracing::error!(error = ?e, "Failed to write raw upstream temp file");
             Refusal::TempFile
         })?;
-    let sha256 = match spool::write_spool(response, file, limit).await {
+    let sha256 = match spool::write_spool(response, file, limit, None).await {
         Ok(sha256) => sha256,
         Err(spool::Unspooled::TooLarge) => return Err(too_large()),
         Err(spool::Unspooled::Upstream(e)) => {

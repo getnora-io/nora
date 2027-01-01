@@ -1678,7 +1678,7 @@ async fn fill_package(
     store: bool,
 ) -> Filled {
     let spool::SpoolFile { path, file, guard } = spool;
-    let sha256 = match spool::write_spool(response, file, limit).await {
+    let sha256 = match spool::write_spool(response, file, limit, None).await {
         Ok(sha256) => sha256,
         Err(spool::Unspooled::TooLarge) => return Filled::Refused(Refusal::TooLarge),
         Err(spool::Unspooled::Upstream(e)) => {
