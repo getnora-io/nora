@@ -1357,6 +1357,29 @@ impl RepoProxyFile<'_> {
         }
     }
 
+    /// A metadata file whose name begins with its sha256, as `createrepo_c` names them. The name is
+    /// a convention, and the client checks the file against `repomd.xml`: other bytes are passed
+    /// on, and not stored, as a stored copy is never asked for again.
+    pub(crate) async fn hashed_metadata(self, sha256: &repo_pin::Sha256Hex) -> Response {
+        if let Ok(data) = self.state.storage.get(&self.key).await {
+            self.record(RepoPull::CacheHit);
+            return metadata_response(self.content_type, data);
+        }
+        match self.fetch().await {
+            Ok(data) => {
+                self.record(RepoPull::ProxyFetch);
+                if repo_pin::Sha256Hex::of(&data) == *sha256 {
+                    self.state
+                        .spawn_cache_immutable(self.registry, self.key, data.clone());
+                } else {
+                    tracing::warn!(registry = self.registry, url = %self.url, "upstream bytes do not match the sha256 in the file name; served, not stored");
+                }
+                metadata_response(self.content_type, data)
+            }
+            Err(e) => self.unfetched(e),
+        }
+    }
+
     pub(crate) async fn metadata(self, ttl: i64) -> Response {
         let content_type = self.content_type;
         match self.served_metadata(ttl).await {
