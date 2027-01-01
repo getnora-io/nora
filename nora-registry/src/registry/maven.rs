@@ -336,9 +336,12 @@ async fn fetch_maven_central_date(
     version: &str,
     timeout_secs: u64,
 ) -> Option<i64> {
+    let central = "https://search.maven.org";
+    #[cfg(test)]
+    let central = &hosted_snapshot_tests::CENTRAL
+        .with_borrow(|url| url.clone().unwrap_or_else(|| central.into()));
     let url = format!(
-        "https://search.maven.org/solrsearch/select?q=g:%22{}%22+AND+a:%22{}%22+AND+v:%22{}%22&core=gav&rows=1&wt=json",
-        group, artifact, version
+        "{central}/solrsearch/select?q=g:%22{group}%22+AND+a:%22{artifact}%22+AND+v:%22{version}%22&core=gav&rows=1&wt=json"
     );
     let resp = client
         .get(&url)
@@ -775,7 +778,9 @@ async fn download(
                     &q_mode,
                     q_secs,
                     "cache",
-                    publish_date,
+                    // A file that was not stored when the upstream's date was asked for may have
+                    // been deployed since: the date is the upstream file's alone.
+                    publish_date.filter(|_| state.config.maven.proxies.is_empty()),
                 ) {
                     return resp;
                 }
@@ -5265,6 +5270,49 @@ mod hosted_snapshot_tests {
             }
             assert_eq!(get(&ctx, &jar).await.0, want, "{rule} {pin}, the file");
         }
+    }
+
+    thread_local! {
+        /// The search of Maven Central, for the one test that answers it.
+        pub(super) static CENTRAL: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A release deployed while NORA asks Central for the date of the upstream's copy is held from
+    /// its deploy: the old date is not the deployed file's.
+    #[tokio::test]
+    async fn a_release_deployed_while_its_upstream_date_is_asked_is_held() {
+        let up = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/solrsearch/select"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(1))
+                    .set_body_json(
+                        serde_json::json!({"response": {"docs": [{"timestamp": 1_000_000_000_000_i64}]}}),
+                    ),
+            )
+            .expect(1)
+            .mount(&up)
+            .await;
+        CENTRAL.set(Some(up.uri()));
+        let url = format!("{}/repo1.maven.org", up.uri());
+        let ctx = create_test_context_with_config(|c| {
+            proxied(url)(c);
+            c.server.trust_upstream_dates = true;
+            c.curation.quarantine = Some(crate::digest_quarantine::QuarantineMode::Enforce);
+            c.curation.quarantine_ttl = Some("1h".to_string());
+        });
+        let jar = format!("{RELEASE}/lib-1.0.jar");
+
+        let ((status, _), deployed) = tokio::join!(get(&ctx, &jar), async {
+            while asked(&up).await == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            put(&ctx, &jar, "ours").await
+        });
+        assert_eq!(deployed, StatusCode::CREATED);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(get(&ctx, &jar).await.0, StatusCode::FORBIDDEN);
     }
 
     /// A deploy refused because the release is stored changes nothing of whose the version is.
