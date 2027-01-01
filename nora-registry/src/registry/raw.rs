@@ -418,41 +418,21 @@ impl Refusal {
     }
 }
 
-/// Ask the upstream for the file of `rest` and create the spool its body goes into. Nothing is
+/// Ask the upstream for the file at `path` and create the spool its body goes into. Nothing is
 /// opened when the upstream fails or declares a file above `raw.max_file_size`.
 async fn open_download(
     state: &AppState,
     key: &str,
     path: &str,
-    (entry, rest): (&RepoProxyEntry, &str),
+    upstream: (&RepoProxyEntry, &str),
 ) -> Result<(RawFill, Download), Refusal> {
-    let url = upstream_url(entry.url(), rest).ok_or(Refusal::BadUrl)?;
     let release = match recorded_sha256(state, path).await? {
         Some(_) => Release::OnceStored,
         None => Release::AsItComes,
     };
-    // The breaker is the prefix's own, named by the prefix: its key is a `/metrics` label.
-    let prefix = path.split_once('/').map_or(path, |(prefix, _)| prefix);
-    let response = proxy_fetch_response(
-        &state.http_client,
-        (&reqwest::Method::GET, url.as_str()),
-        (
-            std::time::Duration::from_secs(state.config.raw.proxy_timeout),
-            On429::RateLimited,
-        ),
-        entry.auth().map(UpstreamAuth::Basic),
-        (
-            &state.circuit_breaker,
-            BreakerScope::named(crate::registry_type::RegistryType::Raw, prefix),
-        ),
-    )
-    .await
-    .map_err(|e| Refusal::Upstream(UpstreamMiss::of(&e)))?;
+    let response = ask_upstream(state, &reqwest::Method::GET, path, upstream).await?;
     let content_length = response.content_length();
-    let limit = state.config.raw.max_file_size;
-    if content_length.is_some_and(|len| len > limit) {
-        return Err(too_large(key, limit));
-    }
+    hold_to_size_limit(state, key, content_length)?;
     let spool = SpoolFile::create(&stream_temp_dir(&state.config.storage.path))
         .await
         .map_err(|e| {
@@ -480,6 +460,42 @@ async fn open_download(
         stored,
     };
     Ok((fill, download))
+}
+
+/// The upstream's response to a `method` request of the file at `path`, which is `rest` there.
+async fn ask_upstream(
+    state: &AppState,
+    method: &reqwest::Method,
+    path: &str,
+    (entry, rest): (&RepoProxyEntry, &str),
+) -> Result<reqwest::Response, Refusal> {
+    let url = upstream_url(entry.url(), rest).ok_or(Refusal::BadUrl)?;
+    // The breaker is the prefix's own, named by the prefix: its key is a `/metrics` label.
+    let prefix = path.split_once('/').map_or(path, |(prefix, _)| prefix);
+    proxy_fetch_response(
+        &state.http_client,
+        (method, url.as_str()),
+        (
+            std::time::Duration::from_secs(state.config.raw.proxy_timeout),
+            On429::RateLimited,
+        ),
+        entry.auth().map(UpstreamAuth::Basic),
+        (
+            &state.circuit_breaker,
+            BreakerScope::named(crate::registry_type::RegistryType::Raw, prefix),
+        ),
+    )
+    .await
+    .map_err(|e| Refusal::Upstream(UpstreamMiss::of(&e)))
+}
+
+/// Refuse an upstream file whose declared length is above `raw.max_file_size`.
+fn hold_to_size_limit(state: &AppState, key: &str, declared: Option<u64>) -> Result<(), Refusal> {
+    let limit = state.config.raw.max_file_size;
+    match declared {
+        Some(len) if len > limit => Err(too_large(key, limit)),
+        Some(_) | None => Ok(()),
+    }
 }
 
 fn too_large(key: &str, limit: u64) -> Refusal {
@@ -1171,15 +1187,18 @@ async fn check_exists(
     // Same decision as GET, before the file is described (#1368): a refused HEAD is GET's
     // refusal - axum drops the body of a HEAD response and keeps its headers - and says nothing
     // about the file's size, pin or mtime. The file is described by the one `stat` the decision
-    // read, or by one `stat` now when it read none.
-    let meta = match raw_gate(&state, &headers, &path, &key).await {
+    // read, or by one `stat` now when it read none. The upstream of a proxied prefix is asked for
+    // a file that is not stored, and never for one in an internal namespace.
+    let upstream = proxied(&state, &path);
+    let (meta, upstream) = match raw_gate(&state, &headers, &path, &key).await {
         Err(refusal) => return refusal,
-        Ok(RawSnapshot::Missing) => None,
-        Ok(RawSnapshot::Meta(meta)) => Some(meta),
-        Ok(RawSnapshot::Internal | RawSnapshot::NotRead) => state.storage.stat(&key).await,
+        Ok(RawSnapshot::Missing) => (None, upstream),
+        Ok(RawSnapshot::Meta(meta)) => (Some(meta), upstream),
+        Ok(RawSnapshot::NotRead) => (state.storage.stat(&key).await, upstream),
+        Ok(RawSnapshot::Internal) => (state.storage.stat(&key).await, None),
     };
-    match meta {
-        Some(meta) => {
+    match (meta, upstream) {
+        (Some(meta), _) => {
             let mut builder = axum::http::Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_LENGTH, meta.size.to_string())
@@ -1196,8 +1215,37 @@ async fn check_exists(
                 .expect("valid response")
                 .into_response()
         }
-        None => StatusCode::NOT_FOUND.into_response(),
+        (None, Some(upstream)) => upstream_head(&state, &key, &path, upstream)
+            .await
+            .unwrap_or_else(|refusal| refusal.response(&path)),
+        (None, None) => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// Describe a file under a proxied prefix that is not stored by a `HEAD` of its upstream file.
+/// Nothing is stored or recorded.
+async fn upstream_head(
+    state: &AppState,
+    key: &str,
+    path: &str,
+    upstream: (&RepoProxyEntry, &str),
+) -> Result<Response, Refusal> {
+    let response = ask_upstream(state, &reqwest::Method::HEAD, path, upstream).await?;
+    // `reqwest::Response::content_length` is the size of the body, and a `HEAD` answer has none.
+    let declared = content_length(response.headers());
+    hold_to_size_limit(state, key, declared)?;
+    let mut builder = axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, guess_content_type(key))
+        .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
+    if let Some(len) = declared {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    // A body of no known size: for an empty one the router would declare a length of 0.
+    let body = nora_registry::verified::open_world_stream_body(futures::stream::empty());
+    Ok(builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 /// Format a Unix timestamp as an HTTP-date (RFC 7231 §7.1.1.1).
@@ -3151,10 +3199,10 @@ mod proxy_tests {
         })
     }
 
-    /// An upstream that answers every GET and must not be asked.
+    /// An upstream that answers every request and must not be asked.
     async fn never_asked() -> MockServer {
         let upstream = MockServer::start().await;
-        Mock::given(method("GET"))
+        Mock::given(wiremock::matchers::any())
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream".to_vec()))
             .expect(0)
             .mount(&upstream)
@@ -3863,8 +3911,10 @@ mod proxy_tests {
             cfg.curation.internal_namespaces = vec!["up/corp-*".to_string()];
         });
 
-        let resp = send(&ctx.app, Method::GET, "/raw/up/corp-tool.zip", "").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        for verb in [Method::GET, Method::HEAD] {
+            let resp = send(&ctx.app, verb.clone(), "/raw/up/corp-tool.zip", "").await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{verb}");
+        }
     }
 
     #[tokio::test]
@@ -3883,8 +3933,10 @@ mod proxy_tests {
             cfg.curation.blocklist_path = Some(blocklist);
         });
 
-        let resp = send(&ctx.app, Method::GET, "/raw/up/blocked.zip", "").await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        for verb in [Method::GET, Method::HEAD] {
+            let resp = send(&ctx.app, verb.clone(), "/raw/up/blocked.zip", "").await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{verb}");
+        }
     }
 
     #[tokio::test]
@@ -3911,13 +3963,84 @@ mod proxy_tests {
         assert!(ctx.state.storage.stat("raw/up/range.bin").await.is_some());
     }
 
+    /// An upstream that answers `response` to a HEAD and must not get a GET.
+    async fn head_only(response: ResponseTemplate) -> MockServer {
+        let upstream = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(response)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        upstream
+    }
+
     #[tokio::test]
-    async fn a_head_of_a_cold_path_is_404_and_does_not_ask_the_upstream() {
-        let upstream = never_asked().await;
+    async fn a_head_of_a_file_not_stored_is_answered_from_the_upstream_and_stores_nothing() {
+        let file = ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec());
+        let upstream = head_only(file).await;
         let ctx = proxied(&upstream.uri(), |_| {});
 
-        let resp = send(&ctx.app, Method::HEAD, "/raw/up/cold.zip", "").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = send(&ctx.app, Method::HEAD, "/raw/up/tool.zip", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-length"], "10");
+        assert_eq!(resp.headers()["content-type"], "application/zip");
+        assert!(resp.headers().get("etag").is_none());
+        assert!(body_bytes(resp).await.is_empty());
+        assert_nothing_kept(&ctx, "up/tool.zip").await;
+    }
+
+    #[tokio::test]
+    async fn a_head_of_a_file_whose_upstream_declares_no_length_names_none() {
+        let upstream = chunked_upstream(b"0123456789").await;
+        let ctx = proxied(&upstream, |_| {});
+
+        let resp = send(&ctx.app, Method::HEAD, "/raw/up/tool.zip", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("content-length").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_head_of_a_file_not_stored_is_refused_as_a_get_is() {
+        let too_large = ResponseTemplate::new(200).set_body_bytes(b"0123456789".to_vec());
+        let limited = ResponseTemplate::new(429).insert_header("Retry-After", "17");
+        for (answer, status) in [
+            (ResponseTemplate::new(404), StatusCode::NOT_FOUND),
+            (ResponseTemplate::new(500), StatusCode::BAD_GATEWAY),
+            (limited, StatusCode::TOO_MANY_REQUESTS),
+            (too_large, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let upstream = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(answer)
+                .mount(&upstream)
+                .await;
+            let ctx = proxied(&upstream.uri(), |cfg| cfg.raw.max_file_size = 4);
+
+            for verb in [Method::HEAD, Method::GET] {
+                let resp = send(&ctx.app, verb.clone(), "/raw/up/tool.zip", "").await;
+                assert_eq!(resp.status(), status, "{verb}");
+            }
+            assert_nothing_kept(&ctx, "up/tool.zip").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_of_a_stored_file_asks_no_upstream() {
+        let upstream = never_asked().await;
+        let ctx = proxied(&upstream.uri(), |_| {});
+        ctx.state
+            .storage
+            .put("raw/up/tool.zip", b"stored")
+            .await
+            .unwrap();
+
+        let resp = send(&ctx.app, Method::HEAD, "/raw/up/tool.zip", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-length"], "6");
     }
 
     #[tokio::test]
@@ -3926,8 +4049,10 @@ mod proxy_tests {
         let ctx = proxied(&upstream.uri(), |_| {});
 
         for uri in ["/raw/other/file.zip", "/raw/up", "/raw/upx/file.zip"] {
-            let resp = send(&ctx.app, Method::GET, uri, "").await;
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+            for verb in [Method::GET, Method::HEAD] {
+                let resp = send(&ctx.app, verb.clone(), uri, "").await;
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{verb} {uri}");
+            }
         }
     }
 }
