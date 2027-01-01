@@ -1224,8 +1224,8 @@ pub fn rule_label(rule: &RetentionRule) -> String {
     }
 }
 
-/// What one retention run applies: the rules, whether it only plans, and the `[raw.proxies]`
-/// prefixes whose files it leaves.
+/// What one retention run applies: the rules, whether it only plans, and the proxies it leaves:
+/// files under `[raw.proxies]`, and `[rpm.proxies]` and `[deb.proxies]` repositories when empty.
 #[derive(Clone, Copy)]
 pub struct RetentionRun<'a> {
     pub rules: &'a [RetentionRule],
