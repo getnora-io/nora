@@ -126,6 +126,12 @@ impl VersionDir {
         })
     }
 
+    /// Whether a deploy into this version has not finished ([`Origin::Unfinished`]), told by the
+    /// marks alone: no listing is paid for, and `hosted` is read only beside a `cached`.
+    pub(crate) async fn is_unfinished(&self, storage: &Storage) -> Result<bool, StorageError> {
+        Ok(self.has_mark(storage, "cached").await? && self.has_mark(storage, "hosted").await?)
+    }
+
     /// Make the version NORA's own, before anything of it is written. The caller holds the
     /// artifact's publish lock where there is one to hold (an import runs in its own process).
     /// On an error nothing may be written.

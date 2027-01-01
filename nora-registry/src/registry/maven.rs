@@ -576,7 +576,16 @@ async fn download(
     // #754: the Central query only happens on a cache MISS. On a cache hit the digest
     // is already recorded (quarantine `record` is idempotent → the date is ignored),
     // so a cheap local stat skips the upstream round-trip — a cache hit never pays it.
-    let cached_meta = state.storage.stat(&key).await;
+    //
+    // Whether a deploy into the version has not finished is read at the same time: every answer
+    // waits for it, and a hit must not pay for it with a round-trip of its own.
+    let version = version_of(&path).filter(|_| !state.config.maven.proxies.is_empty());
+    let (cached_meta, unfinished) = tokio::join!(state.storage.stat(&key), async {
+        match &version {
+            Some((dir, _)) => dir.is_unfinished(&state.storage).await,
+            None => Ok(false),
+        }
+    });
     let already_cached = cached_meta.is_some();
     let publish_date: Option<i64> =
         if let Some((ref maven_name, ref maven_version)) = curation_coords {
@@ -648,19 +657,10 @@ async fn download(
         secs: q_secs,
     };
 
-    // Whose the version is comes before any answer: of a version deployed here no byte is an
-    // upstream's, and none is asked for one.
-    let version = version_of(&path).filter(|_| !state.config.maven.proxies.is_empty());
-    let mut own = None;
-    if let Some((dir, _)) = &version {
-        match dir.origin(&state.storage).await {
-            Ok(Origin::Unfinished) => {
-                return serve_own(&state, &path, Origin::Unfinished, &gate).await
-            }
-            Ok(origin) if origin.is_own() => own = Some(origin),
-            Ok(_) => {}
-            Err(_) => return crate::registry::storage_unavailable("maven", &key),
-        }
+    match unfinished {
+        Ok(false) => {}
+        Ok(true) => return serve_own(&state, &path, Origin::Unfinished, &gate).await,
+        Err(_) => return crate::registry::storage_unavailable("maven", &key),
     }
 
     // Resumable download (#657): serve the requested bytes from the backend and skip
@@ -717,22 +717,29 @@ async fn download(
     // maven-metadata.xml and SNAPSHOT artifacts are MUTABLE (rewritten as versions deploy); a
     // proxied mutable path must be revalidated against upstream unless within a positive
     // metadata_ttl window — otherwise newly deployed versions / SNAPSHOT updates never appear.
-    // Release artifacts are immutable and served from cache; a hosted artifact is authoritative.
-    let cache_fresh = match &cached {
-        None => false,
-        Some(_) if own.is_some() || !is_mutable_maven_path(&path) => true,
-        Some(_) => {
-            let modified = cached_meta.as_ref().map(|m| m.modified);
-            crate::cache_ttl::mutable_ref_fresh(
+    // Release artifacts are immutable and served from cache.
+    let fresh = cached.is_some()
+        && (!is_mutable_maven_path(&path)
+            || crate::cache_ttl::mutable_ref_fresh(
                 !state.config.maven.proxies.is_empty(),
                 state.config.maven.metadata_ttl,
-                modified,
-            )
+                cached_meta.as_ref().map(|m| m.modified),
+            ));
+
+    // Whose the version is matters once an upstream would be asked: of a version deployed here no
+    // byte is an upstream's, and none is asked for one. A fresh copy is the same answer either
+    // way, and does not pay for the question, which may list the version's directory.
+    let mut own = None;
+    if let Some((dir, _)) = version.as_ref().filter(|_| !fresh) {
+        match dir.origin(&state.storage).await {
+            Ok(origin) => own = Some(origin).filter(|origin| origin.is_own()),
+            Err(_) => return crate::registry::storage_unavailable("maven", &key),
         }
-    };
+    }
 
     if let Some(ref data) = cached {
-        if cache_fresh {
+        // A hosted artifact is authoritative at any age.
+        if fresh || own.is_some() {
             // Curation integrity verification (issue #189)
             if let Some((ref maven_name, ref maven_version)) = curation_coords {
                 if let Some(response) = crate::curation::verify_integrity(
@@ -4965,6 +4972,95 @@ mod hosted_snapshot_tests {
         assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
         assert_eq!(get(&ctx, &jar).await, ok("ours"));
         assert_eq!(get(&ctx, &sources).await.0, StatusCode::NOT_FOUND);
+    }
+
+    /// A stored file that is fresh is answered with the same bytes whoever the version belongs to,
+    /// so no listing of its directory is paid for, which on an object store costs more than the
+    /// file. A stale one pays for it: an upstream is asked next, unless the version is ours.
+    #[tokio::test]
+    async fn a_fresh_stored_file_is_served_without_a_listing() {
+        let up = upstream("theirs").await;
+        let (storage, ops) = crate::test_helpers::op_counting_storage();
+        let url = up.uri();
+        let ctx = create_test_context_with_storage_and_config(storage, |c| {
+            proxied(url)(c);
+            c.maven.metadata_ttl = 3600;
+        });
+        let mut n = 0;
+        for name in ["lib.jar", "lib.jar.sha1", "maven-metadata.xml"] {
+            for snapshot in ["", "-SNAPSHOT"] {
+                if snapshot.is_empty() && name == "maven-metadata.xml" {
+                    continue;
+                }
+                for (mark, reads) in [(None, 2), (Some("hosted"), 2), (Some("cached"), 3)] {
+                    n += 1;
+                    let file = format!("com/example/team/lib/{n}{snapshot}/{name}");
+                    let key = super::storage_key(&file);
+                    ctx.state.storage.put(&key, b"stored").await.unwrap();
+                    if let Some(mark) = mark {
+                        let (dir, _) = super::version_of(&file).unwrap();
+                        dir.set_mark(&ctx.state.storage, mark).await.unwrap();
+                    }
+                    ops.reset();
+                    assert_eq!(get(&ctx, &file).await, ok("stored"), "{file} {mark:?}");
+                    let want = [("get", reads), ("stat", 1)].into();
+                    assert_eq!(ops.snapshot(), want, "{file} {mark:?}");
+                }
+            }
+        }
+        assert_eq!(asked(&up).await, 0);
+    }
+
+    /// The bytes of a stored file cannot be read: whose the version is decides, and that was not
+    /// asked while the file was expected to answer.
+    #[tokio::test]
+    async fn a_release_file_that_cannot_be_read_is_not_asked_of_the_upstream_when_ours() {
+        for (marks, sums, status, asked_up) in [
+            (&["hosted"][..], 0, StatusCode::SERVICE_UNAVAILABLE, 0),
+            (&[], 4, StatusCode::SERVICE_UNAVAILABLE, 0),
+            (&["hosted", "cached"], 0, StatusCode::SERVICE_UNAVAILABLE, 0),
+            (&["cached"], 0, StatusCode::OK, 1),
+        ] {
+            let up = upstream("theirs").await;
+            let (storage, outage) = outage_storage();
+            let ctx = create_test_context_with_storage_and_config(storage, proxied(up.uri()));
+            let jar = format!("{RELEASE}/lib-1.0.jar");
+            let key = super::storage_key(&jar);
+            ctx.state.storage.put(&key, b"stored").await.unwrap();
+            for suffix in ["md5", "sha1", "sha256", "sha512"].iter().take(sums) {
+                let sum = format!("{key}.{suffix}");
+                ctx.state.storage.put(&sum, b"0").await.unwrap();
+            }
+            let (version, _) = super::version_of(&jar).unwrap();
+            for mark in marks {
+                version.set_mark(&ctx.state.storage, mark).await.unwrap();
+            }
+            let case = format!("{marks:?}, {sums} checksums");
+            // With a mark that cannot be read the deploy may be unfinished: the file, which can be
+            // read, does not answer.
+            outage.begin();
+            outage.fail_reads_of(".cached");
+            assert_eq!(
+                get(&ctx, &jar).await.0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{case}"
+            );
+            outage.end();
+            outage.begin();
+            outage.fail_reads_of("lib-1.0.jar");
+            assert_eq!(get(&ctx, &jar).await.0, status, "{case}");
+            assert_eq!(asked(&up).await, asked_up, "{case}");
+            // A mark that cannot be read tells nothing: neither the file nor an upstream answers.
+            for mark in [".hosted", ".cached"] {
+                outage.fail_reads_of(mark);
+                assert_eq!(
+                    get(&ctx, &jar).await.0,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{case}, {mark}"
+                );
+                assert_eq!(asked(&up).await, asked_up, "{case}, {mark}");
+            }
+        }
     }
 
     /// The document of `com.example.team:lib:1.0-SNAPSHOT` belongs to `lib`, whatever its path
