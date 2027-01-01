@@ -209,10 +209,11 @@ release path to a second host name), `raw.max_file_size` 1 MiB. With both client
   200 and the file, no `Location`. Without that entry the redirect is refused: 502, one upstream
   `GET`, nothing stored, a warning naming the refused host.
 
-With curl 7.88.1 and `github = "https://github.com"`, a GitHub release asset
+With curl 8.14.1 and `github = "https://github.com"`, a GitHub release asset
 (`/raw/github/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz.sha256`,
-which GitHub redirects to its asset host): 200 with the 114-byte file; the second `GET` is the same
-file from storage, with its sha-256 `ETag`.
+which GitHub redirects to its asset host): `HEAD` before the first `GET` is 200 with
+`Content-Length: 114` and no `ETag`, and stores nothing; the first `GET` is 200 with the 114-byte
+file and no `ETag`; the second `GET` is the same file from storage, with its sha-256 `ETag`.
 
 - A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
   with `.`, and not `-`. Any other key stops the start.
