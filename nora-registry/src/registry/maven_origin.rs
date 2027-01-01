@@ -175,3 +175,102 @@ async fn delete(storage: &Storage, key: &str) -> Result<(), StorageError> {
         Err(e) => Err(e),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const DIR: &str = "maven/com/example/lib/1-SNAPSHOT";
+
+    fn version() -> VersionDir {
+        VersionDir::new("com/example", "lib", "1-SNAPSHOT")
+    }
+
+    /// A store that holds the named files of the version and its marks.
+    async fn holding(files: &[&str], marks: &[&str]) -> Storage {
+        let storage = crate::test_helpers::outage_storage().0;
+        for file in files {
+            storage.put(&format!("{DIR}/{file}"), b"x").await.unwrap();
+        }
+        for mark in marks {
+            version().set_mark(&storage, mark).await.unwrap();
+        }
+        storage
+    }
+
+    async fn holds(storage: &Storage, file: &str) -> bool {
+        storage.stat(&format!("{DIR}/{file}")).await.is_some()
+    }
+
+    const DEPLOYED: [&str; 5] = [
+        "lib.jar",
+        "lib.jar.md5",
+        "lib.jar.sha1",
+        "lib.jar.sha256",
+        "lib.jar.sha512",
+    ];
+    /// As an upstream's document is cached: with the four checksums too.
+    const DOCUMENT: [&str; 5] = [
+        "maven-metadata.xml",
+        "maven-metadata.xml.md5",
+        "maven-metadata.xml.sha1",
+        "maven-metadata.xml.sha256",
+        "maven-metadata.xml.sha512",
+    ];
+
+    #[tokio::test]
+    async fn an_upstream_answer_is_stored_only_in_a_version_that_is_not_ours() {
+        let runs: [(&[&str], &[&str], Origin, Admit); 7] = [
+            (&[], &[], Origin::Empty, Admit::Store),
+            (&["lib.jar"], &["cached"], Origin::Cached, Admit::Store),
+            (&["lib.jar"], &[], Origin::Unknown, Admit::Store),
+            (&DOCUMENT, &[], Origin::Unknown, Admit::Store),
+            (&[], &["hosted"], Origin::Hosted, Admit::Own(Origin::Hosted)),
+            (
+                &DEPLOYED,
+                &[],
+                Origin::LegacyHosted,
+                Admit::Own(Origin::LegacyHosted),
+            ),
+            (
+                &["lib.jar"],
+                &["hosted", "cached"],
+                Origin::Unfinished,
+                Admit::Own(Origin::Unfinished),
+            ),
+        ];
+        for (files, marks, origin, admit) in runs {
+            let storage = holding(files, marks).await;
+            let case = format!("{files:?} {marks:?}");
+            assert_eq!(version().origin(&storage).await.unwrap(), origin, "{case}");
+            assert_eq!(version().admit(&storage).await.unwrap(), admit, "{case}");
+        }
+    }
+
+    /// A key in a deeper directory is a file of another artifact's version.
+    #[tokio::test]
+    async fn a_file_of_a_nested_version_is_not_the_versions() {
+        let nested = DEPLOYED.map(|file| format!("2.0/{file}"));
+        let nested = nested.each_ref().map(String::as_str);
+        let storage = holding(&nested, &[]).await;
+        assert_eq!(version().origin(&storage).await.unwrap(), Origin::Empty);
+
+        let storage = holding(&["lib.jar", "2.0/lib.jar"], &["cached"]).await;
+        version().claim(&storage).await.unwrap();
+        assert!(!holds(&storage, "lib.jar").await);
+        assert!(holds(&storage, "2.0/lib.jar").await);
+    }
+
+    /// The mark of a cached version goes only when none of its files is left: without it the
+    /// files that stay would be of unknown origin.
+    #[tokio::test]
+    async fn a_cached_version_is_forgotten_only_when_it_is_empty() {
+        let storage = holding(&["lib.jar"], &["cached"]).await;
+        version().forget_cached(&storage).await.unwrap();
+        assert_eq!(version().origin(&storage).await.unwrap(), Origin::Cached);
+        storage.delete(&format!("{DIR}/lib.jar")).await.unwrap();
+        version().forget_cached(&storage).await.unwrap();
+        assert_eq!(version().origin(&storage).await.unwrap(), Origin::Empty);
+    }
+}
