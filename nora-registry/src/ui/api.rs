@@ -1491,7 +1491,7 @@ async fn get_rpm_detail(storage: &Storage, repo: &str, show_all: bool) -> Packag
                 s("name"),
                 s("version"),
                 s("release"),
-                s("arch")
+                crate::registry::rpm::listed_arch(&s("arch"), &s("sourcerpm"))
             ),
             size: rec
                 .get("size_package")

@@ -4244,6 +4244,55 @@ mod format_retention_tests {
         assert_eq!(keys.iter().filter(|k| k.ends_with(".rpm")).count(), 2);
     }
 
+    async fn upload_rpm(ctx: &crate::test_helpers::TestContext, path: &str, body: Vec<u8>) {
+        let r = send(&ctx.app, Method::PUT, &format!("/rpm/prod/{path}"), body).await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+
+    async fn assert_one_x86_64_group(storage: &Storage) {
+        let groups: Vec<(String, Vec<String>)> = collect_rpm_versions(storage)
+            .await
+            .unwrap_or_else(|_| panic!("rpm/ is listed"))
+            .into_iter()
+            .map(|(group, versions)| (group, versions.into_iter().map(|v| v.name).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            [(
+                "rpm:prod/x86_64/pkg".to_string(),
+                vec!["1.0-1.x86_64".to_string(); 2]
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rpm_uploaded_source_package_is_in_the_group_of_its_header_arch() {
+        let ctx = create_test_context();
+        let source =
+            crate::registry::rpm::source_package_tests::source_rpm(build_rpm("pkg", "1.0"));
+        upload_rpm(&ctx, "pkg-1.0.src.rpm", source).await;
+        upload_rpm(&ctx, "pkg-1.0.x86_64.rpm", build_rpm("pkg", "1.0")).await;
+
+        assert_one_x86_64_group(&ctx.state.storage).await;
+    }
+
+    #[tokio::test]
+    async fn test_rpm_stored_source_record_is_in_the_group_of_its_header_arch() {
+        let ctx = create_test_context();
+        for path in ["pkg-1.0.src.rpm", "pkg-1.0.x86_64.rpm"] {
+            upload_rpm(&ctx, path, build_rpm("pkg", "1.0")).await;
+        }
+        let key = "rpm/prod/.nora-meta/pkg-1.0.src.rpm.json";
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&ctx.state.storage.get(key).await.unwrap()).unwrap();
+        assert_eq!(record["arch"], "x86_64");
+        record["sourcerpm"] = "".into();
+        let stored = serde_json::to_vec(&record).unwrap();
+        ctx.state.storage.put(key, &stored).await.unwrap();
+
+        assert_one_x86_64_group(&ctx.state.storage).await;
+    }
+
     /// `keep_last` counts per distribution, not per repo: a distribution's
     /// sole version must survive even when a sibling distribution holds a
     /// newer version of the same package (each distribution is an
