@@ -582,7 +582,7 @@ async fn download(
     let version = version_of(&path).filter(|_| !state.config.maven.proxies.is_empty());
     let (cached_meta, unfinished) = tokio::join!(state.storage.stat(&key), async {
         match &version {
-            Some((dir, _)) => dir.is_unfinished(&state.storage).await,
+            Some((dir, _)) => state.maven_settled.is_unfinished(dir, &state.storage).await,
             None => Ok(false),
         }
     });
@@ -1131,7 +1131,7 @@ async fn upload(
             let _guard = lock.lock().await;
 
             let version = VersionDir::new(&coords.group_path, &coords.artifact_id, &coords.version);
-            if let Err(e) = version.claim(&state.storage).await {
+            if let Err(e) = state.maven_settled.claim(&version, &state.storage).await {
                 tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
@@ -1183,7 +1183,7 @@ async fn upload(
                 version.origin(&state.storage).await,
                 Ok(Origin::Cached | Origin::Unfinished)
             ) {
-                if let Err(e) = version.claim(&state.storage).await {
+                if let Err(e) = state.maven_settled.claim(&version, &state.storage).await {
                     tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
@@ -1203,7 +1203,7 @@ async fn upload(
                     .into_response();
             }
 
-            if let Err(e) = version.claim(&state.storage).await {
+            if let Err(e) = state.maven_settled.claim(&version, &state.storage).await {
                 tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
@@ -1279,7 +1279,7 @@ async fn upload(
             }
 
             if let Some((version, _)) = version_of(&path) {
-                if let Err(e) = version.claim(&state.storage).await {
+                if let Err(e) = state.maven_settled.claim(&version, &state.storage).await {
                     tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
@@ -4966,12 +4966,56 @@ mod hosted_snapshot_tests {
             .set_mark(&ctx.state.storage, "hosted")
             .await
             .unwrap();
+        pass(crate::registry::maven_origin::Settled::AT_MOST).await;
         for file in [&jar, &sources] {
             assert_eq!(get(&ctx, file).await.0, StatusCode::SERVICE_UNAVAILABLE);
         }
         assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
         assert_eq!(get(&ctx, &jar).await, ok("ours"));
         assert_eq!(get(&ctx, &sources).await.0, StatusCode::NOT_FOUND);
+    }
+
+    /// A deploy that fails halfway is known at once in the process it failed in, however recently
+    /// the marks told of none; one of another process (an import) is known once they are read again.
+    #[tokio::test]
+    async fn an_unfinished_deploy_is_known_however_recently_the_marks_were_read() {
+        let up = upstream("theirs").await;
+        let (storage, outage) = outage_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, proxied(up.uri()));
+        let jar = format!("{RELEASE}/lib-1.0.jar");
+        assert_eq!(get(&ctx, &jar).await, ok("theirs"));
+        cached(&ctx, &jar).await;
+        assert_eq!(get(&ctx, &jar).await, ok("theirs"));
+        outage.fail_listings_of(&format!("maven/{RELEASE}/"));
+        let sum = format!("{jar}.sha1");
+        assert_eq!(
+            put(&ctx, &sum, "0").await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        outage.end();
+        for _ in 0..2 {
+            assert_eq!(get(&ctx, &jar).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
+        assert_eq!(get(&ctx, &jar).await, ok("ours"));
+
+        let other = "com/example/team/lib/2.0/lib-2.0.jar";
+        assert_eq!(get(&ctx, other).await, ok("theirs"));
+        cached(&ctx, other).await;
+        assert_eq!(get(&ctx, other).await, ok("theirs"));
+        let (version, _) = super::version_of(other).unwrap();
+        version
+            .set_mark(&ctx.state.storage, "hosted")
+            .await
+            .unwrap();
+        pass(crate::registry::maven_origin::Settled::AT_MOST).await;
+        assert_eq!(get(&ctx, other).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    async fn pass(time: std::time::Duration) {
+        tokio::time::pause();
+        tokio::time::advance(time).await;
+        tokio::time::resume();
     }
 
     /// A stored file that is fresh is answered with the same bytes whoever the version belongs to,
@@ -5001,10 +5045,13 @@ mod hosted_snapshot_tests {
                         let (dir, _) = super::version_of(&file).unwrap();
                         dir.set_mark(&ctx.state.storage, mark).await.unwrap();
                     }
-                    ops.reset();
-                    assert_eq!(get(&ctx, &file).await, ok("stored"), "{file} {mark:?}");
-                    let want = [("get", reads), ("stat", 1)].into();
-                    assert_eq!(ops.snapshot(), want, "{file} {mark:?}");
+                    // The marks are read for the first request and not for the ones that follow.
+                    for reads in [reads, 1, 1] {
+                        ops.reset();
+                        assert_eq!(get(&ctx, &file).await, ok("stored"), "{file} {mark:?}");
+                        let want = [("get", reads), ("stat", 1)].into();
+                        assert_eq!(ops.snapshot(), want, "{file} {mark:?}");
+                    }
                 }
             }
         }

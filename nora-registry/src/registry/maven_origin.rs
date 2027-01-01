@@ -17,6 +17,9 @@
 
 use crate::storage::{Storage, StorageError};
 use sha2::Digest;
+use std::collections::HashSet;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Internal prefix of the marks. The directory is hashed: two directories, one inside the
 /// other, never need a file and a folder of one name.
@@ -58,7 +61,7 @@ pub(crate) enum Admit {
 }
 
 /// The directory of `<group>/<artifact>/<version>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct VersionDir(String);
 
 impl VersionDir {
@@ -128,7 +131,7 @@ impl VersionDir {
 
     /// Whether a deploy into this version has not finished ([`Origin::Unfinished`]), told by the
     /// marks alone: no listing is paid for, and `hosted` is read only beside a `cached`.
-    pub(crate) async fn is_unfinished(&self, storage: &Storage) -> Result<bool, StorageError> {
+    async fn is_unfinished(&self, storage: &Storage) -> Result<bool, StorageError> {
         Ok(self.has_mark(storage, "cached").await? && self.has_mark(storage, "hosted").await?)
     }
 
@@ -171,6 +174,89 @@ impl VersionDir {
         if self.files(storage).await?.is_empty() && self.has_mark(storage, "cached").await? {
             delete(storage, &self.mark("cached")).await?;
         }
+        Ok(())
+    }
+}
+
+/// The versions whose marks told of no unfinished deploy a moment ago, so that a stored file is
+/// served without reading them again: on an object store that read is a request, and a store near
+/// its limit does not take one more for every file.
+///
+/// A deploy of this process is never missed: [`Self::claim`] takes the version out before the
+/// first mark changes, and it stays out until a claim has succeeded. What another process does to
+/// the marks (an import) is seen within [`Self::AT_MOST`].
+#[derive(Default)]
+pub(crate) struct Settled(parking_lot::Mutex<Seen>);
+
+#[derive(Default)]
+struct Seen {
+    /// Seen since `since`, and in the period before it.
+    now: HashSet<VersionDir>,
+    before: HashSet<VersionDir>,
+    since: Option<Instant>,
+    /// A claim runs, or the last one failed.
+    claimed: HashSet<VersionDir>,
+}
+
+impl Settled {
+    pub(crate) const AT_MOST: Duration = Duration::from_secs(10);
+    /// Versions remembered per period; the marks of those beyond it are read every time.
+    const MOST: usize = 50_000;
+
+    fn seen<T>(&self, of: impl FnOnce(&mut Seen) -> T) -> T {
+        let period = Self::AT_MOST / 2;
+        let mut seen = self.0.lock();
+        let now = Instant::now();
+        match seen.since {
+            Some(since) if now < since + period => {}
+            Some(since) if now < since + Self::AT_MOST => {
+                seen.before = std::mem::take(&mut seen.now);
+                seen.since = Some(since + period);
+            }
+            _ => {
+                seen.before.clear();
+                seen.now.clear();
+                seen.since = Some(now);
+            }
+        }
+        of(&mut seen)
+    }
+
+    /// Whether a deploy into the version has not finished ([`Origin::Unfinished`]).
+    pub(crate) async fn is_unfinished(
+        &self,
+        version: &VersionDir,
+        storage: &Storage,
+    ) -> Result<bool, StorageError> {
+        if self.seen(|seen| seen.now.contains(version) || seen.before.contains(version)) {
+            return Ok(false);
+        }
+        let unfinished = version.is_unfinished(storage).await?;
+        if !unfinished {
+            self.seen(|seen| {
+                if !seen.claimed.contains(version) && seen.now.len() < Self::MOST {
+                    seen.now.insert(version.clone());
+                }
+            });
+        }
+        Ok(unfinished)
+    }
+
+    /// [`VersionDir::claim`] for a process that serves the version too. The caller holds the
+    /// artifact's publish lock.
+    pub(crate) async fn claim(
+        &self,
+        version: &VersionDir,
+        storage: &Storage,
+    ) -> Result<(), StorageError> {
+        // CANCEL-SAFETY: a claim dropped halfway leaves the version in `claimed`, as a failed one.
+        self.seen(|seen| {
+            seen.now.remove(version);
+            seen.before.remove(version);
+            seen.claimed.insert(version.clone());
+        });
+        version.claim(storage).await?;
+        self.seen(|seen| seen.claimed.remove(version));
         Ok(())
     }
 }
@@ -278,5 +364,75 @@ mod tests {
         storage.delete(&format!("{DIR}/lib.jar")).await.unwrap();
         version().forget_cached(&storage).await.unwrap();
         assert_eq!(version().origin(&storage).await.unwrap(), Origin::Empty);
+    }
+
+    /// What the marks told is not asked again for at least half of `AT_MOST`, and is asked again
+    /// once `AT_MOST` has passed, at whatever moments the requests come.
+    #[tokio::test(start_paused = true)]
+    async fn the_marks_are_read_again_in_time() {
+        const MS: u64 = 1000;
+        for (moments, again) in [
+            (&[4 * MS][..], false),
+            (&[6 * MS], false),
+            (&[6 * MS, 9 * MS], false),
+            (&[6 * MS, 10 * MS], true),
+            (&[9 * MS, 10 * MS], true),
+            (&[10 * MS], true),
+            (&[6 * MS, 30 * MS], true),
+            (&[60 * MS], true),
+        ] {
+            let (storage, ops) = crate::test_helpers::op_counting_storage();
+            let settled = Settled::default();
+            let start = Instant::now();
+            assert!(!settled.is_unfinished(&version(), &storage).await.unwrap());
+            for at in moments {
+                tokio::time::advance(start + Duration::from_millis(*at) - Instant::now()).await;
+                ops.reset();
+                assert!(!settled.is_unfinished(&version(), &storage).await.unwrap());
+            }
+            let asked = !ops.snapshot().is_empty();
+            assert_eq!(asked, again, "{moments:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_more_versions_are_remembered_than_allowed() {
+        let (storage, _) = crate::test_helpers::op_counting_storage();
+        let settled = Settled::default();
+        let other = |n: usize| VersionDir::new("com/example", "other", &n.to_string());
+        settled.seen(|seen| seen.now.extend((0..Settled::MOST).map(other)));
+        assert!(!settled.is_unfinished(&version(), &storage).await.unwrap());
+        assert_eq!(settled.seen(|seen| seen.now.len()), Settled::MOST);
+    }
+
+    /// A version is remembered again only after a claim has succeeded; a dropped one is a failed one.
+    #[tokio::test]
+    async fn a_claim_that_did_not_succeed_is_remembered() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let settled = Settled::default();
+        let remembered = || {
+            settled.seen(|seen| seen.now.contains(&version()) || seen.before.contains(&version()))
+        };
+        assert!(!settled.is_unfinished(&version(), &storage).await.unwrap());
+        assert!(remembered());
+        // Remembered from the period before, too.
+        settled.seen(|seen| seen.before = std::mem::take(&mut seen.now));
+        outage.begin();
+        settled.claim(&version(), &storage).await.unwrap_err();
+        outage.end();
+        assert!(!settled.is_unfinished(&version(), &storage).await.unwrap());
+        assert!(!remembered());
+        outage.silence();
+        let dropped = version();
+        let claim = settled.claim(&dropped, &storage);
+        assert!(tokio::time::timeout(Duration::from_millis(20), claim)
+            .await
+            .is_err());
+        outage.end();
+        assert!(!settled.is_unfinished(&version(), &storage).await.unwrap());
+        assert!(!remembered());
+        settled.claim(&version(), &storage).await.unwrap();
+        assert!(!settled.is_unfinished(&version(), &storage).await.unwrap());
+        assert!(remembered());
     }
 }

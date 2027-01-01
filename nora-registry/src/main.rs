@@ -537,6 +537,8 @@ pub struct AppState {
     pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
     /// Docker tags no upstream has, for `[docker] miss_ttl` seconds (#1192).
     pub(crate) manifest_misses: Arc<registry::docker::MissCache>,
+    /// Maven versions without an unfinished deploy, as read a moment ago.
+    pub(crate) maven_settled: Arc<registry::maven_origin::Settled>,
     pub digest_store: Arc<digest_quarantine::DigestStore>,
     /// Repository index signer (rpm/deb). `None` = indexes are unsigned.
     pub signer: Option<Arc<signing::RepoSigner>>,
@@ -3919,6 +3921,7 @@ async fn run_server(
         package_fills: proxy_coalesce::InflightMap::new(),
         manifest_flights: proxy_coalesce::InflightMap::new(),
         manifest_misses: Arc::new(registry::docker::MissCache::default()),
+        maven_settled: Arc::new(registry::maven_origin::Settled::default()),
         digest_store,
         signer,
         leak_finders,

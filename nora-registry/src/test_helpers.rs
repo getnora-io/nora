@@ -488,6 +488,7 @@ fn build_context_full(
         package_fills: crate::proxy_coalesce::InflightMap::new(),
         manifest_flights: crate::proxy_coalesce::InflightMap::new(),
         manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
+        maven_settled: std::sync::Arc::new(crate::registry::maven_origin::Settled::default()),
         digest_store: Arc::new(crate::digest_quarantine::DigestStore::empty(&storage_path)),
         signer,
         leak_finders,
