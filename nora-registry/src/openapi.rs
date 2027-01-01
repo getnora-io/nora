@@ -877,7 +877,7 @@ pub async fn raw_file_head() {}
     tag = "raw",
     params(
         ("path" = String, Path, description = "File path"),
-        ("X-Nora-Meta-{key}" = Option<String>, Header, description = "Annotation stored with the file and sent back by GET and HEAD; one header per key. The key is 1 to 64 characters from a-z, 0-9 and - (not sha256), the value 1 to 1024 printable ASCII characters. At most 32 annotations and 1978 bytes of keys and values. Only the PUT that writes the file sets them.")
+        ("X-Nora-Meta-{key}" = Option<String>, Header, description = "Annotation stored with the file and sent back by GET and HEAD; one header per key. The key is 1 to 64 characters from a-z, 0-9 and - (not sha256), the value 1 to 1024 printable ASCII characters. At most 32 annotations and 1978 bytes of keys and values. Only the PUT that writes the file sets them; a file under a `[raw.proxies]` prefix has those its upstream sent.")
     ),
     responses(
         (status = 200, description = "File written (created, overwritten with If-Match, or re-PUT of identical bytes and annotations)"),
