@@ -435,7 +435,7 @@ async fn open_download(
     let prefix = path.split_once('/').map_or(path, |(prefix, _)| prefix);
     let response = proxy_fetch_response(
         &state.http_client,
-        url.as_str(),
+        (&reqwest::Method::GET, url.as_str()),
         (
             std::time::Duration::from_secs(state.config.raw.proxy_timeout),
             On429::RateLimited,
