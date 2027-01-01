@@ -1376,15 +1376,15 @@ mod required_claims_tests {
     use jsonwebtoken::{encode, EncodingKey, Header};
     use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
 
-    /// The answer for a signed token whose claims `edit` changed.
-    async fn answer(edit: impl FnOnce(&mut serde_json::Value)) -> Result<OidcIdentity, String> {
-        answer_of(false, edit).await
+    /// Why a signed token whose claims `edit` changed is refused; `None` when it is accepted.
+    async fn refusal(edit: impl FnOnce(&mut serde_json::Value)) -> Option<String> {
+        refusal_by(false, edit).await
     }
 
-    async fn answer_of(
+    async fn refusal_by(
         any_audience: bool,
         edit: impl FnOnce(&mut serde_json::Value),
-    ) -> Result<OidcIdentity, String> {
+    ) -> Option<String> {
         let server = MockServer::start().await;
         Mock::given(path("/keys"))
             .respond_with(
@@ -1432,41 +1432,44 @@ mod required_claims_tests {
         )
         .validate_token(&token)
         .await
+        .err()
     }
 
     #[tokio::test]
     async fn a_complete_token_is_accepted() {
-        assert!(answer(|_| {}).await.is_ok());
+        assert_eq!(refusal(|_| {}).await, None);
     }
     #[tokio::test]
     async fn a_foreign_audience_is_refused() {
-        assert!(answer(|c| c["aud"] = "other".into()).await.is_err());
+        assert!(refusal(|c| c["aud"] = "other".into()).await.is_some());
     }
     #[tokio::test]
     async fn a_token_without_an_issuer_is_refused() {
-        assert!(answer(|c| drop(c.as_object_mut().unwrap().remove("iss")))
+        assert!(refusal(|c| drop(c.as_object_mut().unwrap().remove("iss")))
             .await
-            .is_err());
+            .is_some());
     }
     #[tokio::test]
     async fn a_token_without_an_audience_is_refused() {
-        assert!(answer(|c| drop(c.as_object_mut().unwrap().remove("aud")))
+        assert!(refusal(|c| drop(c.as_object_mut().unwrap().remove("aud")))
             .await
-            .is_err());
+            .is_some());
     }
     #[tokio::test]
     async fn a_token_with_a_null_audience_is_refused() {
-        assert!(answer(|c| c["aud"] = serde_json::Value::Null)
+        assert!(refusal(|c| c["aud"] = serde_json::Value::Null)
             .await
-            .is_err());
+            .is_some());
     }
     #[tokio::test]
     async fn a_token_with_an_empty_audience_list_is_refused() {
-        assert!(answer(|c| c["aud"] = serde_json::json!([])).await.is_err());
+        assert!(refusal(|c| c["aud"] = serde_json::json!([]))
+            .await
+            .is_some());
     }
     #[tokio::test]
     async fn any_audience_accepts_a_token_without_one() {
-        let got = answer_of(true, |c| drop(c.as_object_mut().unwrap().remove("aud"))).await;
-        assert!(got.is_ok(), "{got:?}");
+        let got = refusal_by(true, |c| drop(c.as_object_mut().unwrap().remove("aud"))).await;
+        assert_eq!(got, None);
     }
 }

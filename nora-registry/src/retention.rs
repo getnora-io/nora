@@ -2817,7 +2817,7 @@ mod tests {
 
     /// Stores a file of a Maven version as a deploy does: the version is marked first.
     async fn deployed(storage: &Storage, key: &str, data: &[u8]) {
-        crate::registry::maven_claim_imported(storage, key)
+        crate::registry::maven_claim_imported(storage, &tokio::sync::Mutex::new(()), key)
             .await
             .unwrap();
         storage.put(key, data).await.unwrap();

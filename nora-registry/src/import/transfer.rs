@@ -79,6 +79,8 @@ pub struct TransferOpts<'a> {
     /// The public base URL NORA serves under: an imported npm version names its
     /// tarball there.
     pub public_base: &'a str,
+    /// Held while a transfer makes a Maven version NORA's own, one at a time in a run.
+    pub(crate) maven_claims: &'a tokio::sync::Mutex<()>,
 }
 
 /// Provenance strength derived from which source digest we can verify against.
@@ -299,7 +301,8 @@ pub async fn transfer_artifact(
     }
     // A Maven version is made NORA's own before its first file is stored, as a deploy does it.
     if rt == RegistryType::Maven {
-        if let Err(e) = crate::registry::maven_claim_imported(storage, key).await {
+        if let Err(e) = crate::registry::maven_claim_imported(storage, opts.maven_claims, key).await
+        {
             return Outcome::Failed {
                 reason: format!("{}: marking the version as hosted: {e}", artifact.path),
             };
@@ -656,6 +659,7 @@ mod tests {
             dry_run: false,
             allow_sha1: false,
             public_base: "http://nora.test",
+            maven_claims: crate::test_helpers::maven_claims(),
         }
     }
 
@@ -816,6 +820,7 @@ mod tests {
                 dry_run: true,
                 allow_sha1: false,
                 public_base: "http://nora.test",
+                maven_claims: crate::test_helpers::maven_claims(),
             },
         )
         .await;
@@ -843,6 +848,7 @@ mod tests {
                 dry_run: false,
                 allow_sha1: true,
                 public_base: "http://nora.test",
+                maven_claims: crate::test_helpers::maven_claims(),
             },
         )
         .await;

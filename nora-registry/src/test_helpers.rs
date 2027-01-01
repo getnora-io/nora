@@ -2613,3 +2613,9 @@ impl crate::storage::StorageBackend for MutationProbe {
         self.inner.get_range(key, start, end).await
     }
 }
+
+/// The Maven claim lock of an import run, for tests that start one transfer at a time.
+pub fn maven_claims() -> &'static tokio::sync::Mutex<()> {
+    static CLAIMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &CLAIMS
+}

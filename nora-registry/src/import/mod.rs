@@ -351,10 +351,12 @@ async fn run_import(
     let resume = resume::ResumeStore::open(&state_root, &args.url).await?;
 
     let public_base = config.server.public_base_url();
+    let maven_claims = tokio::sync::Mutex::new(());
     let opts = transfer::TransferOpts {
         dry_run: args.dry_run,
         allow_sha1: args.allow_sha1,
         public_base: &public_base,
+        maven_claims: &maven_claims,
     };
 
     let repos = filter_repos(source.list_repositories().await?, &args.repos);
@@ -828,6 +830,7 @@ mod integration_tests {
             dry_run,
             allow_sha1: false,
             public_base: "http://nora.example",
+            maven_claims: crate::test_helpers::maven_claims(),
         }
     }
 
@@ -1184,6 +1187,7 @@ mod integration_tests {
                 dry_run: false,
                 allow_sha1: false,
                 public_base: "http://nora.example",
+                maven_claims: crate::test_helpers::maven_claims(),
             },
             4,
             false,
@@ -1217,6 +1221,7 @@ mod integration_tests {
                 dry_run: false,
                 allow_sha1: true,
                 public_base: "http://nora.example",
+                maven_claims: crate::test_helpers::maven_claims(),
             },
             4,
             false,
@@ -6015,7 +6020,7 @@ mod storage_read_tests {
             under_key(&storage, RegistryType::Maven, false, jar, Some(&digest)).await,
             UnderKey::Unrecorded
         );
-        crate::registry::maven_claim_imported(&storage, jar)
+        crate::registry::maven_claim_imported(&storage, &tokio::sync::Mutex::new(()), jar)
             .await
             .unwrap();
         assert_eq!(

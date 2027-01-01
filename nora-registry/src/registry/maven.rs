@@ -386,16 +386,15 @@ fn version_of(path: &str) -> Option<(VersionDir, String)> {
     }
 }
 
-/// Held while an import claims a version. One import transfers several files at once: a claim that
-/// overlaps another of the same version would take the file stored after the first for a cached one.
-static IMPORT_CLAIM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Make the version of the imported file at `key` NORA's own ([`VersionDir::claim`]).
+/// Make the version of the imported file at `key` NORA's own ([`VersionDir::claim`]). `claims` is
+/// the run's own lock: an import transfers several files at once, and a claim that overlaps another
+/// of the same version would take the file stored after the first for a cached one.
 pub(crate) async fn claim_imported(
     storage: &crate::storage::Storage,
+    claims: &tokio::sync::Mutex<()>,
     key: &str,
 ) -> Result<(), StorageError> {
-    let _claim = IMPORT_CLAIM.lock().await;
+    let _claim = claims.lock().await;
     match key.strip_prefix("maven/").and_then(version_of) {
         Some((version, _)) => version.claim(storage).await,
         None => Ok(()),
@@ -5038,19 +5037,22 @@ mod hosted_snapshot_tests {
         storage.put(&old, b"theirs").await.unwrap();
 
         let held = outage.hold_write_of(".hosted", b"1.0");
+        let claims = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let import = |key: String| {
-            let storage = storage.clone();
-            tokio::spawn(async move {
-                super::claim_imported(&storage, &key).await.unwrap();
+            let (storage, claims) = (storage.clone(), claims.clone());
+            async move {
+                super::claim_imported(&storage, &claims, &key)
+                    .await
+                    .unwrap();
                 storage.put(&key, b"ours").await.unwrap();
-            })
+            }
         };
-        let second = import(pom.clone());
+        let second = tokio::spawn(import(pom.clone()));
         let deadline = std::time::Duration::from_secs(60);
         tokio::time::timeout(deadline, held.reached())
             .await
             .expect("the second import never marked the version");
-        let first = import(jar.clone());
+        let first = tokio::spawn(import(jar.clone()));
         // The first either finishes while the second is held or waits for it.
         for _ in 0..50_000 {
             if first.is_finished() {
@@ -5109,7 +5111,7 @@ mod hosted_snapshot_tests {
             });
             let jar = format!("{RELEASE}/lib-1.0.jar");
             let key = super::storage_key(&jar);
-            super::claim_imported(&ctx.state.storage, &key)
+            super::claim_imported(&ctx.state.storage, &tokio::sync::Mutex::new(()), &key)
                 .await
                 .unwrap();
             ctx.state.storage.put(&key, b"ours").await.unwrap();
