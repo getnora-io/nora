@@ -424,10 +424,9 @@ async fn hold_to_recorded_sha256(
     path: &str,
     sha256: &str,
 ) -> Result<(), Refusal> {
-    let record = pin_record_key(path);
-    match state.storage.get(&record).await {
-        Ok(recorded) if recorded == sha256.as_bytes() => Ok(()),
-        Ok(recorded) => {
+    match recorded_sha256(state, path).await? {
+        Some(recorded) if recorded == sha256.as_bytes() => Ok(()),
+        Some(recorded) => {
             let recorded = String::from_utf8_lossy(&recorded).into_owned();
             tracing::error!(path = %path, recorded = %recorded, upstream = %sha256, "upstream raw file differs from the recorded sha-256, not stored");
             Err(Refusal::HashDiffers {
@@ -435,14 +434,29 @@ async fn hold_to_recorded_sha256(
                 upstream: sha256.to_string(),
             })
         }
-        Err(crate::storage::StorageError::NotFound) => state
-            .storage
-            .put(&record, sha256.as_bytes())
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, key = %record, "Failed to record the sha-256 of a raw upstream file");
-                Refusal::Record
-            }),
+        None => {
+            let record = pin_record_key(path);
+            state
+                .storage
+                .put(&record, sha256.as_bytes())
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, key = %record, "Failed to record the sha-256 of a raw upstream file");
+                    Refusal::Record
+                })
+        }
+    }
+}
+
+/// The sha-256 `path` had at its first download; `None` before that download.
+async fn recorded_sha256(
+    state: &AppState,
+    path: &str,
+) -> Result<Option<axum::body::Bytes>, Refusal> {
+    let record = pin_record_key(path);
+    match state.storage.get(&record).await {
+        Ok(recorded) => Ok(Some(recorded)),
+        Err(crate::storage::StorageError::NotFound) => Ok(None),
         Err(e) => {
             tracing::error!(error = %e, key = %record, "Failed to read the recorded sha-256 of a raw upstream file");
             Err(Refusal::Record)
@@ -553,15 +567,7 @@ async fn serve(
 
     pull.record(state, path);
 
-    let mut builder = axum::http::Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, len.to_string())
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
-    for (name, value) in download_safety_headers() {
-        builder = builder.header(name, value);
-    }
+    let mut builder = whole_file(state, key).header(header::CONTENT_LENGTH, len.to_string());
     if let Some(ref hash) = pin {
         builder = builder.header(header::ETAG, format!("\"{}\"", hash));
     }
@@ -571,6 +577,19 @@ async fn serve(
         ))
         .expect("valid response")
         .into_response()
+}
+
+/// A 200 with the headers each whole file under `key` is served with.
+fn whole_file(state: &AppState, key: &str) -> axum::http::response::Builder {
+    let mut builder = axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, guess_content_type(key))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, &state.config.raw.cache_control);
+    for (name, value) in download_safety_headers() {
+        builder = builder.header(name, value);
+    }
+    builder
 }
 
 /// Verify an RFC 9530 `Repr-Digest` header against the server-computed sha-256.
