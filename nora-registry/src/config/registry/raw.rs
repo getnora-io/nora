@@ -1,7 +1,9 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+use super::RepoProxyEntry;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::env;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,6 +14,14 @@ pub struct RawConfig {
     pub max_file_size: u64,
     #[serde(default = "default_raw_cache_control")]
     pub cache_control: String,
+    /// Pull-through upstreams: path prefix (the first segment after `/raw/`) → upstream base
+    /// URL. A file under a prefix is fetched once on a miss and served from storage after;
+    /// uploads under it are refused.
+    #[serde(default)]
+    pub proxies: BTreeMap<String, RepoProxyEntry>,
+    /// Seconds one upstream download may take, the body included.
+    #[serde(default = "default_raw_proxy_timeout")]
+    pub proxy_timeout: u64,
 }
 
 fn default_raw_enabled() -> bool {
@@ -26,12 +36,18 @@ fn default_raw_cache_control() -> String {
     "no-cache".to_string()
 }
 
+fn default_raw_proxy_timeout() -> u64 {
+    120
+}
+
 impl Default for RawConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             max_file_size: 104_857_600,
             cache_control: default_raw_cache_control(),
+            proxies: BTreeMap::new(),
+            proxy_timeout: default_raw_proxy_timeout(),
         }
     }
 }
@@ -47,5 +63,32 @@ impl RawConfig {
         if let Ok(val) = env::var("NORA_RAW_CACHE_CONTROL") {
             self.cache_control = val;
         }
+        if let Ok(val) = env::var("NORA_RAW_PROXIES") {
+            self.proxies = super::parse_repo_proxies_env(&val);
+        }
+        if let Ok(val) = env::var("NORA_RAW_PROXY_TIMEOUT") {
+            super::super::parse_env_warn("NORA_RAW_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
+        }
+    }
+
+    /// Each `[raw.proxies]` key that is not one path segment a request can reach: empty, not
+    /// ASCII, holding `/`, starting with `.`, or `-` (the segment of `/raw/-/reindex`).
+    pub(in crate::config) fn proxies_problems(&self) -> Vec<String> {
+        self.proxies
+            .keys()
+            .filter(|prefix| {
+                prefix.is_empty()
+                    || !prefix.is_ascii()
+                    || prefix.contains('/')
+                    || prefix.starts_with('.')
+                    || prefix.as_str() == "-"
+            })
+            .map(|prefix| {
+                format!(
+                    "raw.proxies key {prefix:?} is not a path prefix: it must be one non-empty ASCII \
+                     path segment, without '/', not starting with '.', and not '-'"
+                )
+            })
+            .collect()
     }
 }
