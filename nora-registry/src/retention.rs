@@ -7954,6 +7954,10 @@ mod hosted_release_tests {
             match origin {
                 Origin::Hosted => dir.claim(storage).await.unwrap(),
                 Origin::Cached => assert_eq!(dir.admit(storage).await.unwrap(), Admit::Store),
+                Origin::Unfinished => {
+                    dir.set_mark(storage, "cached").await.unwrap();
+                    dir.set_mark(storage, "hosted").await.unwrap();
+                }
                 _ => {}
             }
             storage.put(&key, b"jar").await.unwrap();
@@ -8019,6 +8023,28 @@ mod hosted_release_tests {
         assert!(left(&all, rule).await.is_empty());
     }
 
+    /// A version whose deploy has not finished is deleted by no rule and uses up no place.
+    #[tokio::test]
+    async fn a_version_being_deployed_is_left_alone() {
+        let versions = [("1", Origin::Hosted), ("2", Origin::Unfinished)];
+        for (rule, want) in [
+            (
+                serde_json::json!({"registry": "maven", "keep_last": 1}),
+                &["1", "2"][..],
+            ),
+            (
+                serde_json::json!({"registry": "maven", "keep_last": 0}),
+                &["2"][..],
+            ),
+            (
+                serde_json::json!({"registry": "maven", "older_than_days": 1}),
+                &["2"][..],
+            ),
+        ] {
+            assert_eq!(left(&versions, rule.clone()).await, want, "{rule}");
+        }
+    }
+
     /// A plan is dropped when the version's document or origin changed after it was made.
     #[tokio::test]
     async fn a_version_that_changed_since_it_was_planned_is_kept() {
@@ -8036,7 +8062,15 @@ mod hosted_release_tests {
         let dir = VersionDir::new("com/example", "lib", "1-SNAPSHOT");
         let jar = "maven/com/example/lib/1-SNAPSHOT/lib.jar";
         let document = "maven/com/example/lib/1-SNAPSHOT/maven-metadata.xml";
-        for change in ["none", "document", "new document", "origin"] {
+        for change in [
+            "none",
+            "same document",
+            "document",
+            "new document",
+            "origin",
+        ] {
+            // The same document again changes nothing a version is judged by.
+            let stands = matches!(change, "none" | "same document");
             let (storage, outage) = crate::test_helpers::outage_storage();
             let ctx = crate::test_helpers::create_test_context_with_storage(storage);
             let storage = &ctx.state.storage;
@@ -8048,11 +8082,12 @@ mod hosted_release_tests {
                 dir.claim(storage).await.unwrap();
             }
             storage.put(jar, b"jar").await.unwrap();
-            if change == "document" {
+            if matches!(change, "document" | "same document") {
                 storage.put(document, b"old").await.unwrap();
             }
             let plan = planned(storage).await;
             match change {
+                "same document" => storage.put(document, b"old").await.unwrap(),
                 "document" | "new document" => storage.put(document, b"new").await.unwrap(),
                 "origin" => dir.set_mark(storage, "hosted").await.unwrap(),
                 _ => {}
@@ -8065,9 +8100,9 @@ mod hosted_release_tests {
             )
             .await
             .unwrap();
-            assert_eq!(deleted.is_some(), change == "none", "{change}");
-            assert_eq!(storage.stat(jar).await.is_none(), change == "none");
-            if change == "none" {
+            assert_eq!(deleted.is_some(), stands, "{change}");
+            assert_eq!(storage.stat(jar).await.is_none(), stands);
+            if stands {
                 assert_eq!(dir.origin(storage).await.unwrap(), Origin::Hosted);
             }
         }

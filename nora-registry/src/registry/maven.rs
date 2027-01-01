@@ -411,13 +411,13 @@ pub(crate) async fn is_marked_hosted(storage: &crate::storage::Storage, key: &st
 }
 
 /// What a stored file of a version passes before it is answered: the integrity pinned for the
-/// version, then the quarantine.
+/// version, then the quarantine. The quarantine counts from when NORA first saw the file: the
+/// date an upstream gives its own file says nothing about one deployed here.
 struct FileGate<'a> {
     /// The `group:artifact` and the version; `None` for a document, which neither check covers.
     coords: Option<&'a (String, String)>,
     mode: &'a crate::digest_quarantine::QuarantineMode,
     secs: i64,
-    publish_date: Option<i64>,
 }
 
 impl FileGate<'_> {
@@ -438,14 +438,15 @@ impl FileGate<'_> {
                 self.mode,
                 self.secs,
                 "cache",
-                self.publish_date,
+                None,
             )
         })
     }
 }
 
 /// The answer for a file of a version of NORA's own that must not come from an upstream: the
-/// stored file, a checksum computed from the stored file it is of, or 404.
+/// stored file, a checksum computed from the stored file it is of, or 404. The file passes its
+/// checks before its checksum is answered too.
 async fn serve_own(state: &AppState, path: &str, origin: Origin, gate: &FileGate<'_>) -> Response {
     let key = storage_key(path);
     if origin == Origin::Unfinished {
@@ -467,7 +468,9 @@ async fn serve_own(state: &AppState, path: &str, origin: Origin, gate: &FileGate
     let of = key.trim_end_matches(suffix).trim_end_matches('.');
     match state.storage.get(of).await {
         Ok(data) => match checksum_hex(suffix.trim_start_matches('.'), &data) {
-            Some(sum) => with_content_type(path, Bytes::from(sum)).into_response(),
+            Some(sum) => gate
+                .refusal(state, &data)
+                .unwrap_or_else(|| with_content_type(path, Bytes::from(sum)).into_response()),
             None => StatusCode::NOT_FOUND.into_response(),
         },
         Err(StorageError::NotFound) => StatusCode::NOT_FOUND.into_response(),
@@ -644,7 +647,6 @@ async fn download(
         coords: curation_coords.as_ref(),
         mode: &q_mode,
         secs: q_secs,
-        publish_date,
     };
 
     // Whose the version is comes before any answer: of a version deployed here no byte is an
@@ -4830,6 +4832,23 @@ mod hosted_snapshot_tests {
         assert_eq!(asked(&up).await, 0);
     }
 
+    /// The first file of a version may be any of them: a checksum alone makes the version ours.
+    #[tokio::test]
+    async fn any_file_deployed_first_makes_the_version_ours() {
+        for file in [
+            format!("{DIR}/lib-1.0-SNAPSHOT.jar"),
+            format!("{DIR}/lib-1.0-SNAPSHOT.jar.sha1"),
+            format!("{DIR}/maven-metadata.xml"),
+            format!("{DIR}/maven-metadata.xml.sha1"),
+        ] {
+            let ctx = create_test_context();
+            assert_eq!(put(&ctx, &file, "x").await, StatusCode::CREATED);
+            let (version, _) = super::version_of(&file).unwrap();
+            let origin = version.origin(&ctx.state.storage).await.unwrap();
+            assert_eq!(origin, super::Origin::Hosted, "{file}");
+        }
+    }
+
     /// The version may become NORA's own between the check of the upstream's answer and the
     /// write of its document: the write looks again.
     #[tokio::test]
@@ -5049,6 +5068,72 @@ mod hosted_snapshot_tests {
         assert_eq!(
             version.origin(&storage).await.unwrap(),
             super::Origin::Hosted
+        );
+    }
+
+    /// A checksum computed from a stored file passes the checks of that file.
+    #[tokio::test]
+    async fn a_computed_checksum_passes_the_checks_of_its_file() {
+        use sha2::Digest;
+        let sum = hex::encode(sha2::Sha256::digest(b"ours"));
+        for (rule, pin, want) in [
+            ("none", "", StatusCode::OK),
+            ("quarantine", "", StatusCode::FORBIDDEN),
+            ("integrity", sum.as_str(), StatusCode::OK),
+            ("integrity", &"0".repeat(64), StatusCode::FORBIDDEN),
+        ] {
+            let lists = tempfile::tempdir().unwrap();
+            let allow = lists.path().join("allow.json");
+            std::fs::write(
+                &allow,
+                serde_json::json!({"version": 1, "entries": [{
+                    "registry": "maven", "name": "com.example.team:lib", "version": "1.0",
+                    "integrity": format!("sha256:{pin}")}]})
+                .to_string(),
+            )
+            .unwrap();
+            let ctx = create_test_context_with_config(move |c| {
+                c.maven.proxies = vec![MavenProxyEntry::Simple("http://127.0.0.1:1".into())];
+                match rule {
+                    "quarantine" => {
+                        c.curation.quarantine =
+                            Some(crate::digest_quarantine::QuarantineMode::Enforce);
+                        c.curation.quarantine_ttl = Some("1h".to_string());
+                    }
+                    "integrity" => {
+                        c.curation.mode = crate::config::CurationMode::Enforce;
+                        c.curation.allowlist_path = Some(allow.display().to_string());
+                    }
+                    _ => {}
+                }
+            });
+            let jar = format!("{RELEASE}/lib-1.0.jar");
+            let key = super::storage_key(&jar);
+            super::claim_imported(&ctx.state.storage, &key)
+                .await
+                .unwrap();
+            ctx.state.storage.put(&key, b"ours").await.unwrap();
+            let (status, body) = get(&ctx, &format!("{jar}.sha256")).await;
+            assert_eq!(status, want, "{rule} {pin}");
+            if want == StatusCode::OK {
+                assert_eq!(body, sum);
+            }
+            assert_eq!(get(&ctx, &jar).await.0, want, "{rule} {pin}, the file");
+        }
+    }
+
+    /// A deploy refused because the release is stored changes nothing of whose the version is.
+    #[tokio::test]
+    async fn a_refused_deploy_does_not_make_the_version_ours() {
+        let ctx = create_test_context_with_config(|c| c.maven.immutable_releases = true);
+        let jar = format!("{RELEASE}/lib-1.0.jar");
+        let key = super::storage_key(&jar);
+        ctx.state.storage.put(&key, b"theirs").await.unwrap();
+        assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CONFLICT);
+        let (version, _) = super::version_of(&jar).unwrap();
+        assert_eq!(
+            version.origin(&ctx.state.storage).await.unwrap(),
+            super::Origin::Unknown
         );
     }
 
