@@ -13,6 +13,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
+use crate::registry::maven_origin::{Admit, Origin, VersionDir};
 use crate::registry::{method_not_allowed, proxy_fetch_on_429, On429, UpstreamMiss};
 use crate::registry_type::RegistryType;
 use crate::storage::StorageError;
@@ -363,6 +364,114 @@ async fn fetch_maven_central_date(
 // Download
 // ============================================================================
 
+/// The version whose directory the file at `path` lies in, with the key of the lock its writers
+/// take. An artifact's or a group's `maven-metadata.xml` lies in none.
+fn version_of(path: &str) -> Option<(VersionDir, String)> {
+    match classify_path(path) {
+        MavenPathKind::VersionFile(c) => Some((
+            VersionDir::new(&c.group_path, &c.artifact_id, &c.version),
+            artifact_metadata_lock_key(&c.group_path, &c.artifact_id),
+        )),
+        MavenPathKind::ArtifactMeta {
+            group_path,
+            artifact_id,
+            ..
+        } => version_document_owner(&group_path, &artifact_id).map(|(group, artifact)| {
+            (
+                VersionDir::new(group, artifact, &artifact_id),
+                artifact_metadata_lock_key(group, artifact),
+            )
+        }),
+        MavenPathKind::Opaque => None,
+    }
+}
+
+/// Make the version of the imported file at `key` NORA's own ([`VersionDir::claim`]).
+pub(crate) async fn claim_imported(
+    storage: &crate::storage::Storage,
+    key: &str,
+) -> Result<(), StorageError> {
+    match key.strip_prefix("maven/").and_then(version_of) {
+        Some((version, _)) => version.claim(storage).await,
+        None => Ok(()),
+    }
+}
+
+/// Whether the version of the file at `key` is recorded as NORA's own.
+pub(crate) async fn is_marked_hosted(storage: &crate::storage::Storage, key: &str) -> bool {
+    match key.strip_prefix("maven/").and_then(version_of) {
+        Some((version, _)) => matches!(version.origin(storage).await, Ok(Origin::Hosted)),
+        None => false,
+    }
+}
+
+/// The answer for a file of a version of NORA's own that must not come from an upstream: the
+/// stored file, a checksum computed from the stored file it is of, or 404.
+async fn serve_own(state: &AppState, path: &str, origin: Origin) -> Response {
+    let key = storage_key(path);
+    if origin == Origin::Unfinished {
+        tracing::warn!(key = %key, "maven: a deploy into this version has not finished; deploy it again");
+        return crate::registry::storage_unavailable("maven", &key);
+    }
+    match state.storage.get(&key).await {
+        Ok(data) => return with_content_type(path, data).into_response(),
+        Err(StorageError::NotFound) => {}
+        Err(e) => return crate::registry::local_copy_unreadable("maven", &key, &e),
+    }
+    let Some(suffix) = checksum_suffix(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let of = key.trim_end_matches(suffix).trim_end_matches('.');
+    match state.storage.get(of).await {
+        Ok(data) => match checksum_hex(suffix.trim_start_matches('.'), &data) {
+            Some(sum) => with_content_type(path, Bytes::from(sum)).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        Err(StorageError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => crate::registry::local_copy_unreadable("maven", of, &e),
+    }
+}
+
+/// After an upstream was asked, whatever it answered: the answer from here if the version has
+/// become NORA's own meanwhile. Read under the lock a deploy holds.
+async fn became_own(
+    state: &AppState,
+    path: &str,
+    version: Option<&(VersionDir, String)>,
+) -> Option<Response> {
+    let (dir, lock_key) = version?;
+    let lock = state.publish_lock(lock_key);
+    let _guard = lock.lock().await;
+    match dir.origin(&state.storage).await {
+        Ok(origin) if origin.is_own() || origin == Origin::Unfinished => {
+            Some(serve_own(state, path, origin).await)
+        }
+        Ok(_) => None,
+        Err(_) => Some(crate::registry::storage_unavailable(
+            "maven",
+            &storage_key(path),
+        )),
+    }
+}
+
+/// Cache a file of a version in the background, unless the version has become NORA's own.
+fn spawn_version_cache(state: &AppState, version: (VersionDir, String), key: String, data: Bytes) {
+    if crate::skip_cache_write(&key) {
+        return;
+    }
+    let task = state.clone();
+    state.cache_writes.spawn("maven", async move {
+        let (dir, lock_key) = version;
+        let lock = task.publish_lock(&lock_key);
+        let _guard = lock.lock().await;
+        if matches!(dir.admit(&task.storage).await, Ok(Admit::Store))
+            && task.storage.put(&key, &data).await.is_ok()
+        {
+            task.repo_index.invalidate("maven");
+        }
+    });
+}
+
 async fn download(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -487,6 +596,19 @@ async fn download(
             .or(state.config.curation.quarantine_ttl.as_deref()),
     );
 
+    // Whose the version is comes before any answer: of a version deployed here no byte is an
+    // upstream's, and none is asked for one.
+    let version = version_of(&path).filter(|_| !state.config.maven.proxies.is_empty());
+    let mut own = None;
+    if let Some((dir, _)) = &version {
+        match dir.origin(&state.storage).await {
+            Ok(Origin::Unfinished) => return serve_own(&state, &path, Origin::Unfinished).await,
+            Ok(origin) if origin.is_own() => own = Some(origin),
+            Ok(_) => {}
+            Err(_) => return crate::registry::storage_unavailable("maven", &key),
+        }
+    }
+
     // Resumable download (#657): serve the requested bytes from the backend and skip
     // the full read below. Release artifacts only — maven-metadata.xml and SNAPSHOT
     // paths are mutable and need the freshness check. A partial read cannot be hashed,
@@ -544,7 +666,7 @@ async fn download(
     // Release artifacts are immutable and served from cache; a hosted artifact is authoritative.
     let cache_fresh = match &cached {
         None => false,
-        Some(_) if !is_mutable_maven_path(&path) => true,
+        Some(_) if own.is_some() || !is_mutable_maven_path(&path) => true,
         Some(_) => {
             let modified = cached_meta.as_ref().map(|m| m.modified);
             crate::cache_ttl::mutable_ref_fresh(
@@ -605,6 +727,10 @@ async fn download(
             }
             return response;
         }
+    }
+
+    if let Some(origin) = own {
+        return serve_own(&state, &path, origin).await;
     }
 
     // #68 namespace isolation: the maven-metadata.xml (ArtifactMeta) path is not
@@ -706,6 +832,9 @@ async fn download(
         .await
         {
             Ok(data) => {
+                if let Some(response) = became_own(&state, &path, version.as_ref()).await {
+                    return response;
+                }
                 // The allowlist's pinned integrity holds on the first download too, before anything is cached:
                 // the cache-hit branch checks the same rule.
                 if let Some((ref maven_name, ref maven_version)) = curation_coords {
@@ -743,6 +872,13 @@ async fn download(
                             &data,
                         )
                         .await;
+                        let Some(metadata) = metadata else {
+                            return became_own(&state, &path, version.as_ref())
+                                .await
+                                .unwrap_or_else(|| {
+                                    crate::registry::storage_unavailable("maven", &key)
+                                });
+                        };
                         match requested_checksum {
                             Some(suffix) => match checksum_hex(suffix, &metadata) {
                                 Some(checksum) => Bytes::from(checksum),
@@ -751,7 +887,13 @@ async fn download(
                             None => metadata,
                         }
                     } else {
-                        state.spawn_cache("maven", key.clone(), Bytes::from(data.clone()));
+                        let copy = Bytes::from(data.clone());
+                        match version.clone() {
+                            Some(version) => {
+                                spawn_version_cache(&state, version, key.clone(), copy)
+                            }
+                            None => state.spawn_cache("maven", key.clone(), copy),
+                        }
                         Bytes::from(data.clone())
                     };
 
@@ -796,6 +938,10 @@ async fn download(
                 miss.record(&e);
             }
         }
+    }
+
+    if let Some(response) = became_own(&state, &path, version.as_ref()).await {
+        return response;
     }
 
     // All proxies failed — serve the stale cached artifact if we have one (graceful).
@@ -919,6 +1065,12 @@ async fn upload(
             ));
             let _guard = lock.lock().await;
 
+            let version = VersionDir::new(&coords.group_path, &coords.artifact_id, &coords.version);
+            if let Err(e) = version.claim(&state.storage).await {
+                tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+
             // Client uploading a checksum — verify against our computed value
             if state.config.maven.checksum_verify {
                 if let Ok(computed) = state.storage.get(&key).await {
@@ -959,6 +1111,16 @@ async fn upload(
             let lock = state.publish_lock(&metadata_lock_key);
             let _guard = lock.lock().await;
 
+            let version = VersionDir::new(&coords.group_path, &coords.artifact_id, &coords.version);
+            // A deploy that stopped before it had removed the cached copies is finished first:
+            // one of them is no deployed release.
+            if matches!(version.origin(&state.storage).await, Ok(Origin::Unfinished)) {
+                if let Err(e) = version.claim(&state.storage).await {
+                    tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+
             if !snap
                 && state.config.maven.immutable_releases
                 && state.storage.stat(&key).await.is_some()
@@ -971,6 +1133,11 @@ async fn upload(
                     ),
                 )
                     .into_response();
+            }
+
+            if let Err(e) = version.claim(&state.storage).await {
+                tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
 
             if let Err(e) = state.storage.put(&key, &body).await {
@@ -1041,6 +1208,26 @@ async fn upload(
             if server_managed {
                 state.metrics.record_upload("maven");
                 return StatusCode::CREATED.into_response();
+            }
+
+            if let Some((version, _)) = version_of(&path) {
+                if let Err(e) = version.claim(&state.storage).await {
+                    tracing::error!(error = %e, key = %key, "maven: version not marked as deployed here; nothing stored");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                // The checksums stored beside the document are of the one it replaces. The client
+                // sends its own next; until then they are computed from the stored document.
+                if filename == "maven-metadata.xml" {
+                    for suffix in ["md5", "sha1", "sha256", "sha512"] {
+                        match state.storage.delete(&format!("{key}.{suffix}")).await {
+                            Ok(()) | Err(StorageError::NotFound) => {}
+                            Err(e) => {
+                                tracing::error!(error = %e, key = %key, "maven: old checksum not removed; document not stored");
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                        }
+                    }
+                }
             }
 
             match state.storage.put(&key, &body).await {
@@ -1278,7 +1465,7 @@ async fn merge_and_cache_proxy_metadata(
     artifact_id: &str,
     document_path: &str,
     upstream: &[u8],
-) -> Bytes {
+) -> Option<Bytes> {
     let key = storage_key(document_path);
 
     // Serialize the read -> merge -> write -> checksums cycle with the upload-side
@@ -1306,6 +1493,18 @@ async fn merge_and_cache_proxy_metadata(
     let lock = state.publish_lock(&key);
     let _guard = lock.lock().await;
 
+    // A document of a version that is NORA's own by now is not touched (`None`), nor when it is
+    // not known whose the version is.
+    let mut store = true;
+    if let Some((group, artifact)) = version_document_owner(group_path, artifact_id) {
+        let dir = VersionDir::new(group, artifact, artifact_id);
+        match dir.admit(&state.storage).await {
+            Ok(Admit::Store) => {}
+            Ok(Admit::ServeOnly) => store = false,
+            Ok(Admit::Own(_)) | Err(_) => return None,
+        }
+    }
+
     let cached = state.storage.get(&key).await.ok();
     let last_updated = [Some(upstream), cached.as_deref()]
         .into_iter()
@@ -1327,14 +1526,14 @@ async fn merge_and_cache_proxy_metadata(
         // here — is not overwritten with one that does not.
         Err(e) => {
             tracing::warn!(key = %key, error = %e.operator_detail(), "maven: stored versions not listed; upstream metadata served, not cached");
-            return Bytes::copy_from_slice(upstream);
+            return Some(Bytes::copy_from_slice(upstream));
         }
     };
 
     // Skip the write when the merged document is byte-identical to the cached
     // version — avoids 5 no-op storage writes (1 doc + 4 checksums) on every
     // revalidation under low/zero metadata_ttl (#888).
-    if cached.as_deref() != Some(data.as_ref()) {
+    if store && cached.as_deref() != Some(data.as_ref()) {
         if let Err(error) = state.storage.put(&key, &data).await {
             tracing::warn!(key = %key, error = %error, "maven: failed to cache metadata");
         } else {
@@ -1343,7 +1542,7 @@ async fn merge_and_cache_proxy_metadata(
         }
     }
 
-    data
+    Some(data)
 }
 
 /// The key of an artifact's `maven-metadata.xml`: the lock every write of the artifact takes
@@ -4277,5 +4476,427 @@ mod merge_over_unlisted_versions {
         probe.heal().await;
         let kept = ctx.state.storage.get(key).await.unwrap();
         assert!(String::from_utf8_lossy(&kept).contains("9.0.0-internal"));
+    }
+}
+
+#[cfg(test)]
+mod hosted_snapshot_tests {
+    use crate::config::MavenProxyEntry;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const DIR: &str = "com/example/team/lib/1.0-SNAPSHOT";
+
+    fn document(build: &str) -> String {
+        format!(
+            "<metadata><groupId>com.example.team</groupId><artifactId>lib</artifactId>\
+             <version>1.0-SNAPSHOT</version><versioning><snapshot><timestamp>{build}</timestamp>\
+             <buildNumber>1</buildNumber></snapshot><snapshotVersions><snapshotVersion>\
+             <extension>jar</extension><value>1.0-{build}-1</value></snapshotVersion>\
+             </snapshotVersions></versioning></metadata>"
+        )
+    }
+
+    /// What NORA serves for `file` after a deploy, when the upstream holds the same path.
+    async fn served(file: &str, ours: String, theirs: String, internal: bool) -> (String, String) {
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(theirs))
+            .mount(&up)
+            .await;
+        let url = up.uri();
+        let ctx = create_test_context_with_config(move |c| {
+            c.maven.metadata_ttl = 0;
+            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+            if internal {
+                c.curation.internal_namespaces = vec!["com.example.team:*".to_string()];
+            }
+        });
+        let uri = format!("/maven2/{file}");
+        let put = send(&ctx.app, Method::PUT, &uri, ours).await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        let first = body_bytes(send(&ctx.app, Method::GET, &uri, "").await).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The upstream is gone: what is left is what NORA stored.
+        up.reset().await;
+        let then = body_bytes(send(&ctx.app, Method::GET, &uri, "").await).await;
+        let text = |b: axum::body::Bytes| String::from_utf8_lossy(&b).into_owned();
+        (text(first), text(then))
+    }
+
+    #[tokio::test]
+    async fn a_deployed_snapshot_document_is_not_replaced_by_the_upstream() {
+        let ours = document("20260102.000000");
+        let got = served(
+            &format!("{DIR}/maven-metadata.xml"),
+            ours.clone(),
+            document("20260101.000000"),
+            false,
+        )
+        .await;
+        assert_eq!(got, (ours.clone(), ours));
+    }
+    #[tokio::test]
+    async fn a_deployed_snapshot_file_is_not_replaced_by_the_upstream() {
+        let got = served(
+            &format!("{DIR}/lib-1.0-SNAPSHOT.jar"),
+            "ours".into(),
+            "theirs".into(),
+            false,
+        )
+        .await;
+        assert_eq!(got, ("ours".to_string(), "ours".to_string()));
+    }
+    #[tokio::test]
+    async fn control_a_deployed_release_stays() {
+        let file = "com/example/team/lib/1.0/lib-1.0.jar";
+        let got = served(file, "ours".into(), "theirs".into(), false).await;
+        assert_eq!(got, ("ours".to_string(), "ours".to_string()));
+    }
+    #[tokio::test]
+    async fn control_an_internal_snapshot_stays() {
+        let got = served(
+            &format!("{DIR}/lib-1.0-SNAPSHOT.jar"),
+            "ours".into(),
+            "theirs".into(),
+            true,
+        )
+        .await;
+        assert_eq!(got, ("ours".to_string(), "ours".to_string()));
+    }
+
+    use crate::test_helpers::{
+        create_test_context, create_test_context_in_memory,
+        create_test_context_with_storage_and_config, outage_storage, TestContext,
+    };
+
+    const RELEASE: &str = "com/example/team/lib/1.0";
+
+    fn proxied(url: String) -> impl FnOnce(&mut crate::config::Config) {
+        move |c| {
+            c.maven.metadata_ttl = 0;
+            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+        }
+    }
+
+    async fn upstream(body: &str) -> MockServer {
+        let up = MockServer::start().await;
+        answer(&up, body).await;
+        up
+    }
+
+    async fn answer(up: &MockServer, body: &str) {
+        up.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(up)
+            .await;
+    }
+
+    async fn asked(up: &MockServer) -> usize {
+        up.received_requests().await.unwrap().len()
+    }
+
+    async fn get(ctx: &TestContext, file: &str) -> (StatusCode, String) {
+        let r = send(&ctx.app, Method::GET, &format!("/maven2/{file}"), "").await;
+        let status = r.status();
+        let body = body_bytes(r).await;
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn put(ctx: &TestContext, file: &str, body: &str) -> StatusCode {
+        send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/{file}"),
+            body.to_string(),
+        )
+        .await
+        .status()
+    }
+
+    /// Waits for a background cache write.
+    async fn cached(ctx: &TestContext, file: &str) {
+        let key = super::storage_key(file);
+        for _ in 0..3000 {
+            if ctx.state.storage.stat(&key).await.is_some() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{file} was not cached");
+    }
+
+    fn ok(body: &str) -> (StatusCode, String) {
+        (StatusCode::OK, body.to_string())
+    }
+
+    async fn a_file_a_deployed_version_lacks_is_not_asked_of_the_upstream(
+        ctx: TestContext,
+        up: MockServer,
+    ) {
+        for dir in [DIR, RELEASE] {
+            assert_eq!(
+                put(&ctx, &format!("{dir}/lib.jar"), "ours").await,
+                StatusCode::CREATED
+            );
+            for file in ["lib-sources.jar", "lib-sources.jar.sha1", "lib.pom"] {
+                let (status, _) = get(&ctx, &format!("{dir}/{file}")).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{dir}/{file}");
+            }
+        }
+        let (status, _) = get(&ctx, &format!("{DIR}/maven-metadata.xml")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(asked(&up).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_of_a_deployed_version_local() {
+        let up = upstream("theirs").await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        a_file_a_deployed_version_lacks_is_not_asked_of_the_upstream(ctx, up).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_of_a_deployed_version_object_store() {
+        let up = upstream("theirs").await;
+        let ctx = create_test_context_in_memory(proxied(up.uri()));
+        a_file_a_deployed_version_lacks_is_not_asked_of_the_upstream(ctx, up).await;
+    }
+
+    /// The upstream's answer was under way when the version was deployed.
+    async fn deploy_during_a_download(up_status: u16, file: &str, deployed: &str) {
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(up_status)
+                    .set_body_string("theirs")
+                    .set_delay(std::time::Duration::from_millis(1500)),
+            )
+            .mount(&up)
+            .await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        let (got, status) = tokio::join!(get(&ctx, file), async {
+            while asked(&up).await == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            put(&ctx, deployed, "ours").await
+        });
+        assert_eq!(status, StatusCode::CREATED);
+        let want = if file == deployed {
+            ok("ours")
+        } else {
+            (StatusCode::NOT_FOUND, String::new())
+        };
+        assert_eq!(got, want);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(get(&ctx, file).await, want);
+        assert_eq!(get(&ctx, deployed).await, ok("ours"));
+    }
+
+    #[tokio::test]
+    async fn a_deploy_during_a_download_wins() {
+        let jar = format!("{RELEASE}/lib-1.0.jar");
+        tokio::join!(
+            deploy_during_a_download(200, &jar, &jar),
+            deploy_during_a_download(500, &jar, &jar),
+            deploy_during_a_download(404, &jar, &jar),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deploy_during_a_download_of_another_file_wins() {
+        let jar = format!("{DIR}/lib-1.0-SNAPSHOT.jar");
+        let other = format!("{DIR}/lib-1.0-SNAPSHOT-sources.jar");
+        deploy_during_a_download(200, &other, &jar).await;
+    }
+
+    #[tokio::test]
+    async fn a_document_downloaded_during_a_deploy_is_not_stored() {
+        let jar = format!("{DIR}/lib-1.0-SNAPSHOT.jar");
+        let document = format!("{DIR}/maven-metadata.xml");
+        deploy_during_a_download(200, &document, &jar).await;
+    }
+
+    #[tokio::test]
+    async fn a_deploy_of_the_upstreams_bytes_is_a_deploy() {
+        let up = upstream("same").await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        let jar = format!("{DIR}/lib-1.0-SNAPSHOT.jar");
+        assert_eq!(get(&ctx, &jar).await, ok("same"));
+        cached(&ctx, &jar).await;
+        assert_eq!(put(&ctx, &jar, "same").await, StatusCode::CREATED);
+        answer(&up, "changed").await;
+        assert_eq!(get(&ctx, &jar).await, ok("same"));
+    }
+
+    #[tokio::test]
+    async fn a_cached_snapshot_still_follows_the_upstream() {
+        let up = upstream("one").await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        let jar = format!("{DIR}/lib-1.0-SNAPSHOT.jar");
+        assert_eq!(get(&ctx, &jar).await, ok("one"));
+        cached(&ctx, &jar).await;
+        answer(&up, "two").await;
+        assert_eq!(get(&ctx, &jar).await, ok("two"));
+    }
+
+    #[tokio::test]
+    async fn a_deploy_into_a_cached_version_leaves_none_of_the_cached_files() {
+        let up = upstream("theirs").await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        let sources = format!("{RELEASE}/lib-1.0-sources.jar");
+        let jar = format!("{RELEASE}/lib-1.0.jar");
+        assert_eq!(get(&ctx, &sources).await, ok("theirs"));
+        cached(&ctx, &sources).await;
+        assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
+        assert_eq!(get(&ctx, &jar).await, ok("ours"));
+        assert_eq!(get(&ctx, &sources).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_deployed_document_alone_makes_the_version_ours() {
+        let up = upstream("theirs").await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        let document = format!("{DIR}/maven-metadata.xml");
+        let ours = self::document("20260102.000000");
+        assert_eq!(put(&ctx, &document, &ours).await, StatusCode::CREATED);
+        assert_eq!(get(&ctx, &document).await, ok(&ours));
+        let (status, _) = get(&ctx, &format!("{DIR}/lib-1.0-SNAPSHOT.jar")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(asked(&up).await, 0);
+    }
+
+    /// The checksums NORA stored for the upstream's document do not outlive it, in a version
+    /// whose earlier files nothing is known of (nothing is removed there).
+    #[tokio::test]
+    async fn the_checksum_of_a_deployed_document_is_of_that_document() {
+        use sha2::Digest;
+        let theirs = document("20260101.000000");
+        let up = upstream(&theirs).await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        let jar = super::storage_key(&format!("{DIR}/lib-1.0-SNAPSHOT.jar"));
+        ctx.state.storage.put(&jar, b"earlier").await.unwrap();
+        let document = format!("{DIR}/maven-metadata.xml");
+        assert_eq!(get(&ctx, &document).await, ok(&theirs));
+        cached(&ctx, &format!("{document}.sha1")).await;
+        let ours = self::document("20260102.000000");
+        assert_eq!(put(&ctx, &document, &ours).await, StatusCode::CREATED);
+        let want = hex::encode(sha1::Sha1::digest(ours.as_bytes()));
+        assert_eq!(get(&ctx, &format!("{document}.sha1")).await, ok(&want));
+        assert!(ctx.state.storage.stat(&jar).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_version_of_an_earlier_release_is_told_by_its_checksums() {
+        let up = upstream("theirs").await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        for (dir, sums, want) in [
+            ("com/example/a/lib/1.0-SNAPSHOT", 4, "earlier"),
+            ("com/example/b/lib/1.0-SNAPSHOT", 3, "theirs"),
+            ("com/example/c/lib/1.0-SNAPSHOT", 0, "theirs"),
+        ] {
+            let file = format!("{dir}/lib-1.0-SNAPSHOT.jar");
+            let key = super::storage_key(&file);
+            ctx.state.storage.put(&key, b"earlier").await.unwrap();
+            for suffix in ["md5", "sha1", "sha256", "sha512"].iter().take(sums) {
+                let sum = format!("{key}.{suffix}");
+                ctx.state.storage.put(&sum, b"0").await.unwrap();
+            }
+            assert_eq!(get(&ctx, &file).await, ok(want), "{sums} checksums");
+            let (version, _) = super::version_of(&file).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_ne!(
+                version.origin(&ctx.state.storage).await.unwrap(),
+                super::Origin::Cached,
+                "a version that held files is never taken for a cached one"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_mark_stores_nothing_and_a_failed_read_asks_nobody() {
+        let up = upstream("theirs").await;
+        let (storage, outage) = outage_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, proxied(up.uri()));
+        let jar = format!("{DIR}/lib-1.0-SNAPSHOT.jar");
+        outage.begin();
+        outage.fail_writes_of(".hosted");
+        assert_eq!(
+            put(&ctx, &jar, "ours").await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        outage.end();
+        assert!(ctx
+            .state
+            .storage
+            .stat(&super::storage_key(&jar))
+            .await
+            .is_none());
+        assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
+        outage.begin();
+        outage.fail_reads_of(".hosted");
+        assert_eq!(get(&ctx, &jar).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(asked(&up).await, 0);
+    }
+
+    /// A deploy that stopped after the mark, before the cached copies were gone.
+    #[tokio::test]
+    async fn an_unfinished_deploy_serves_nothing_and_the_next_one_finishes_it() {
+        let up = upstream("theirs").await;
+        let ctx = create_test_context_with_config(proxied(up.uri()));
+        let jar = format!("{RELEASE}/lib-1.0.jar");
+        let sources = format!("{RELEASE}/lib-1.0-sources.jar");
+        for file in [&jar, &sources] {
+            assert_eq!(get(&ctx, file).await, ok("theirs"));
+            cached(&ctx, file).await;
+        }
+        let (version, _) = super::version_of(&jar).unwrap();
+        version
+            .set_mark(&ctx.state.storage, "hosted")
+            .await
+            .unwrap();
+        for file in [&jar, &sources] {
+            assert_eq!(get(&ctx, file).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
+        assert_eq!(get(&ctx, &jar).await, ok("ours"));
+        assert_eq!(get(&ctx, &sources).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_backup_and_a_migration_keep_whose_a_version_is() {
+        let ctx = create_test_context();
+        let jar = format!("{DIR}/lib-1.0-SNAPSHOT.jar");
+        assert_eq!(put(&ctx, &jar, "ours").await, StatusCode::CREATED);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("backup.tar.gz");
+        crate::backup::create_backup(&ctx.state.storage, &file)
+            .await
+            .unwrap();
+        let restored = create_test_context();
+        crate::backup::restore_backup(&restored.state.storage, &file)
+            .await
+            .unwrap();
+        let (version, _) = super::version_of(&jar).unwrap();
+        assert_eq!(
+            version.origin(&restored.state.storage).await.unwrap(),
+            super::Origin::Hosted
+        );
+        let moved = create_test_context();
+        crate::migrate::migrate(
+            &ctx.state.storage,
+            &moved.state.storage,
+            crate::migrate::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            version.origin(&moved.state.storage).await.unwrap(),
+            super::Origin::Hosted
+        );
     }
 }

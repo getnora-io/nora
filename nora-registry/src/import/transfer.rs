@@ -297,6 +297,14 @@ pub async fn transfer_artifact(
             },
         };
     }
+    // A Maven version is made NORA's own before its first file is stored, as a deploy does it.
+    if rt == RegistryType::Maven {
+        if let Err(e) = crate::registry::maven_claim_imported(storage, key).await {
+            return Outcome::Failed {
+                reason: format!("{}: marking the version as hosted: {e}", artifact.path),
+            };
+        }
+    }
     if let Err(e) = storage.put_from_path(key, &temp_path, Some(&sha256)).await {
         return Outcome::Failed {
             reason: format!("commit {key}: {e}"),

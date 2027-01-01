@@ -15,6 +15,7 @@ pub(crate) mod gems;
 mod go;
 pub(crate) mod hf;
 mod maven;
+pub(crate) mod maven_origin;
 pub(crate) mod npm;
 pub(crate) mod nuget;
 pub(crate) mod pub_dart;
@@ -52,6 +53,8 @@ pub use npm::routes as npm_routes;
 // byte-identical to the keys these handlers serve — GC/retention/UI browse walk
 // keys as strings (review R7, contract `import-key-format-equals-handler-key-format`).
 pub(crate) use maven::artifact_metadata_lock_key as maven_artifact_metadata_lock_key;
+pub(crate) use maven::claim_imported as maven_claim_imported;
+pub(crate) use maven::is_marked_hosted as maven_is_marked_hosted;
 pub(crate) use maven::reconcile_metadata_after_retention as maven_reconcile_metadata_after_retention;
 pub(crate) use maven::reconcile_version_metadata_after_retention as maven_reconcile_version_metadata_after_retention;
 pub(crate) use maven::storage_key as maven_storage_key;

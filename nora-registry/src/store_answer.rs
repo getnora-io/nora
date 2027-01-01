@@ -200,11 +200,10 @@ mod tests {
     /// artifact cannot be told from a store that could not say: 503 (known edge, #1182).
     #[tokio::test]
     async fn a_proxy_serves_its_upstream_while_the_store_does_not_answer() {
-        use crate::config::MavenProxyEntry;
         let store = stalled_store().await;
         let upstream = MockServer::start().await;
-        Mock::given(wiremock::matchers::path("/com/ex/lib/1.0/lib-1.0.jar"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"JAR".to_vec()))
+        Mock::given(wiremock::matchers::path("/example.com/lib/@v/v1.0.0.mod"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"module lib".to_vec()))
             .mount(&upstream)
             .await;
         Mock::given(any())
@@ -213,16 +212,44 @@ mod tests {
             .await;
         let url = upstream.uri();
         let ctx = create_test_context_with_storage_and_config(s3(&store, Some(ANSWER)), move |c| {
-            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+            c.go.proxy = Some(url);
         });
-        let resp = ask(&ctx.app, Method::GET, "/maven2/com/ex/lib/1.0/lib-1.0.jar").await;
+        let resp = ask(&ctx.app, Method::GET, "/go/example.com/lib/@v/v1.0.0.mod").await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(&body_bytes(resp).await[..], b"JAR");
+        assert_eq!(&body_bytes(resp).await[..], b"module lib");
         tokio::time::sleep(ANSWER).await;
         assert_eq!(writes_to(&store).await, 0, "a write went to the store");
 
-        let resp = ask(&ctx.app, Method::GET, "/maven2/com/ex/lib/2.0/lib-2.0.jar").await;
+        let resp = ask(&ctx.app, Method::GET, "/go/example.com/lib/@v/v2.0.0.mod").await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A store that does not answer cannot say whether a Maven version was deployed here, so no
+    /// upstream is asked for it: 503, promptly, and never an upstream's file in its place.
+    #[tokio::test]
+    async fn a_maven_version_is_not_taken_from_an_upstream_while_the_store_does_not_answer() {
+        use crate::config::MavenProxyEntry;
+        let store = stalled_store().await;
+        let upstream = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"theirs".to_vec()))
+            .mount(&upstream)
+            .await;
+        let url = upstream.uri();
+        let ctx = create_test_context_with_storage_and_config(s3(&store, Some(ANSWER)), move |c| {
+            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+        });
+        for file in [
+            "1.0/lib-1.0.jar",
+            "1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar",
+            "1.0-SNAPSHOT/maven-metadata.xml",
+        ] {
+            let resp = ask(&ctx.app, Method::GET, &format!("/maven2/com/ex/lib/{file}")).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{file}");
+            assert_eq!(resp.headers()[header::RETRY_AFTER], "30", "{file}");
+        }
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+        assert_eq!(writes_to(&store).await, 0, "a write went to the store");
     }
 
     /// `answer_timeout_secs = 0`: a request waits for the store as long as the client retries,
