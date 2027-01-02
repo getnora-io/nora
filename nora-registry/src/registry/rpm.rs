@@ -65,7 +65,8 @@ const REPOMD_SIGNATURE: &str = "repodata/repomd.xml.asc";
 enum ProxiedFile {
     Package,
     Repomd,
-    HashedRepodata,
+    /// The sha256 its name begins with.
+    HashedRepodata(Sha256Hex),
     Metadata,
 }
 
@@ -74,9 +75,8 @@ impl ProxiedFile {
         let hashed = path
             .strip_prefix(&format!("{REPODATA}/"))
             .and_then(|name| name.split_once('-'))
-            .is_some_and(|(hex, rest)| {
-                Sha256Hex::parse(hex).is_some() && !rest.is_empty() && !rest.contains('/')
-            });
+            .filter(|(_, rest)| !rest.is_empty() && !rest.contains('/'))
+            .and_then(|(hex, _)| Sha256Hex::parse(hex));
         let lower = path.to_ascii_lowercase();
         // A package is a package whatever its name: the size limit and the quarantine of the
         // package path hold for `repodata/<sha256>-x.rpm` too.
@@ -84,8 +84,8 @@ impl ProxiedFile {
             Self::Repomd
         } else if lower.ends_with(".rpm") || lower.ends_with(".drpm") {
             Self::Package
-        } else if hashed {
-            Self::HashedRepodata
+        } else if let Some(sha256) = hashed {
+            Self::HashedRepodata(sha256)
         } else {
             Self::Metadata
         }
@@ -905,7 +905,7 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
             }
             Err(response) => response,
         },
-        ProxiedFile::HashedRepodata => file.immutable_metadata(None).await,
+        ProxiedFile::HashedRepodata(sha256) => file.hashed_metadata(&sha256).await,
         ProxiedFile::Metadata => file.metadata(state.config.rpm.metadata_ttl).await,
     }
 }
@@ -952,6 +952,13 @@ enum UnservablePin {
     Shape(&'static str),
 }
 
+/// A file a kept `repomd.xml` names, and the sha256 the index gives it; the one its name begins
+/// with when the index gives none (an older `sha`, a `sha512`).
+struct Named {
+    href: String,
+    sha256: Option<Sha256Hex>,
+}
+
 /// The files a kept `repomd.xml` names, when each is a metadata file under `repodata/`; else why not.
 ///
 /// The index is read as XML: a `<location>` written with single quotes, spaces around `=`, a
@@ -963,19 +970,38 @@ enum UnservablePin {
 /// Only metadata under `repodata/` is filled: it is what an index names, and proxy-cache eviction
 /// leaves it, so what the fill found stored is still stored when the pin answers. A package would
 /// come in here past the size limit and the quarantine of the package path.
-fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
+fn pinned_repodata(index: &[u8]) -> Result<Vec<Named>, UnservablePin> {
     use quick_xml::events::Event;
     use UnservablePin::Shape;
     let mut reader = quick_xml::Reader::from_reader(index);
     reader.config_mut().check_end_names = true;
     let (mut depth, mut roots) = (0usize, 0usize);
-    let mut hrefs = Vec::new();
+    let mut files: Vec<Named> = Vec::new();
+    // The files of the `<data>` being read start here, and this is its checksum.
+    let (mut data, mut checksum) = (0usize, None::<String>);
+    let mut in_checksum = false;
     loop {
         let (element, empty) = match reader.read_event()? {
             Event::Start(e) => (e, false),
             Event::Empty(e) => (e, true),
-            Event::End(_) => {
+            Event::End(e) => {
                 depth = depth.saturating_sub(1);
+                in_checksum = false;
+                if e.local_name().as_ref() == b"data" {
+                    if let Some(hex) = checksum.take() {
+                        let sha256 = Sha256Hex::parse(&hex.trim().to_ascii_lowercase())
+                            .ok_or(Shape("a sha256 checksum is not 64 hex digits"))?;
+                        for file in &mut files[data..] {
+                            file.sha256 = Some(sha256.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            Event::Text(text) if in_checksum => {
+                checksum
+                    .get_or_insert_default()
+                    .push_str(std::str::from_utf8(&text)?);
                 continue;
             }
             // An empty body or an error page is no index, even if its sha256 was kept.
@@ -1003,6 +1029,10 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
             depth += 1;
         }
         let location = element.local_name().as_ref() == b"location";
+        if element.local_name().as_ref() == b"data" {
+            (data, checksum) = (files.len(), None);
+        }
+        let of_data = element.local_name().as_ref() == b"checksum";
         let mut href = None;
         for attr in element.attributes().with_checks(true) {
             let attr = attr?;
@@ -1013,6 +1043,9 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
                     let raw = std::str::from_utf8(&attr.value)?;
                     href = Some(quick_xml::escape::unescape(raw)?.into_owned());
                 }
+                b"type" if of_data && !empty => {
+                    in_checksum = attr.value.as_ref() == b"sha256";
+                }
                 _ => {}
             }
         }
@@ -1020,16 +1053,16 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
             continue;
         }
         let href = href.ok_or(Shape("a location has no href"))?;
-        let metadata = matches!(
-            ProxiedFile::of(&href),
-            ProxiedFile::HashedRepodata | ProxiedFile::Metadata
-        );
-        if !href.starts_with(&format!("{REPODATA}/")) || !metadata {
-            return Err(Shape("a location names no metadata file under repodata/"));
+        let sha256 = match ProxiedFile::of(&href) {
+            _ if !href.starts_with(&format!("{REPODATA}/")) => None,
+            ProxiedFile::HashedRepodata(sha256) => Some(Some(sha256)),
+            ProxiedFile::Metadata => Some(None),
+            ProxiedFile::Package | ProxiedFile::Repomd => None,
         }
-        hrefs.push(href);
+        .ok_or(Shape("a location names no metadata file under repodata/"))?;
+        files.push(Named { href, sha256 });
     }
-    Ok(hrefs)
+    Ok(files)
 }
 
 async fn pinned_index(
@@ -1043,24 +1076,24 @@ async fn pinned_index(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(response) => return response,
     };
-    let hrefs = match pinned_repodata(&body) {
-        Ok(hrefs) => hrefs,
+    let named = match pinned_repodata(&body) {
+        Ok(named) => named,
         Err(why) => {
             tracing::warn!(repo = %repo, digest = %digest, reason = %why, "rpm: a kept repomd.xml cannot be served as a pin");
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
-    let mut files = Vec::with_capacity(hrefs.len());
-    for href in &hrefs {
+    let mut files = Vec::with_capacity(named.len());
+    for Named { href, sha256 } in &named {
         let Some(file) = proxy_file(state, repo, entry, href) else {
             tracing::warn!(repo = %repo, href = %href, "rpm: pinned repomd.xml names a path that is not proxied");
             return StatusCode::BAD_GATEWAY.into_response();
         };
-        files.push(file);
+        files.push((file, sha256));
     }
-    for file in files {
+    for (file, sha256) in files {
         if state.storage.stat(&file.key).await.is_none() {
-            if let Err(response) = file.store(None).await {
+            if let Err(response) = file.store(sha256.as_ref()).await {
                 return response;
             }
         }
@@ -3092,8 +3125,9 @@ mod repodata_proxy_tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// Named by the sha256 of `primary`.
     const HASHED: &str =
-        "repodata/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-primary.xml.gz";
+        "repodata/986a1b7135f4986150aa5fa0028feeaa66cdaf3ed6a00a355dd86e042f7fb494-primary.xml.gz";
 
     fn proxying(uri: String, customize: impl FnOnce(&mut Config)) -> impl FnOnce(&mut Config) {
         move |cfg| {
@@ -3123,6 +3157,10 @@ mod repodata_proxy_tests {
             .expect(asked)
             .mount(up)
             .await;
+    }
+
+    fn hashed(body: &[u8]) -> String {
+        format!("repodata/{}-primary.xml.gz", digest(body))
     }
 
     async fn get(ctx: &TestContext, file: &str) -> (StatusCode, Vec<u8>) {
@@ -3167,6 +3205,158 @@ mod repodata_proxy_tests {
             get(&ctx, HASHED).await,
             (StatusCode::OK, b"primary".to_vec())
         );
+    }
+
+    /// An upstream that answers 200 with an error page, or is half way through a sync, must not
+    /// have its answer kept under a name that is never asked for again.
+    #[tokio::test]
+    async fn bytes_that_are_not_the_ones_a_repodata_name_promises_are_not_stored() {
+        let file = hashed(b"primary");
+        let up = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"error page".to_vec()))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&up)
+            .await;
+        serving(&up, &file, b"primary", 1).await;
+        let (ctx, _) = context(&up, |_| {});
+
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"error page".to_vec())
+        );
+        ctx.state.cache_writes.settled().await;
+        let key = format!("rpm/fedora/{file}");
+        assert!(ctx.state.storage.stat(&key).await.is_none());
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"primary".to_vec())
+        );
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(
+            get(&ctx, &file).await,
+            (StatusCode::OK, b"primary".to_vec())
+        );
+    }
+
+    /// Which sha256 a kept index gives each file it names: its own `<data>`'s, and the one the
+    /// name begins with when the index gives none.
+    #[test]
+    fn a_kept_index_gives_each_file_the_sha256_of_its_own_data() {
+        let named = |index: String| {
+            super::pinned_repodata(index.as_bytes()).ok().map(|files| {
+                files
+                    .into_iter()
+                    .map(|f| (f.href, f.sha256.map(|s| s.to_string())))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let (a, b) = (digest(b"a"), digest(b"b"));
+        let sum = |kind: &str, hex: &str| format!("<checksum type=\"{kind}\">{hex}</checksum>");
+        let data = |sum: &str, file: &str| {
+            format!("<data>{sum}<location href=\"repodata/{file}\"/></data>")
+        };
+        let plain =
+            |file: &str, sha256: Option<&String>| (format!("repodata/{file}"), sha256.cloned());
+
+        let two = data(&sum("sha256", &a), "a.xml") + &data(&sum("sha256", &b), "b.xml");
+        assert_eq!(
+            named(format!("<repomd>{two}</repomd>")),
+            Some(vec![plain("a.xml", Some(&a)), plain("b.xml", Some(&b))])
+        );
+        // No checksum of its own: neither the one before it nor the one after it.
+        let bare = data("", "x.xml") + &data(&sum("sha256", &a), "a.xml") + &data("", "y.xml");
+        assert_eq!(
+            named(format!("<repomd>{bare}</repomd>")),
+            Some(vec![
+                plain("x.xml", None),
+                plain("a.xml", Some(&a)),
+                plain("y.xml", None)
+            ])
+        );
+        // Another kind of checksum says nothing of the sha256.
+        let sha1 = data(&sum("sha", &a[..40]), "a.xml");
+        assert_eq!(
+            named(format!("<repomd>{sha1}</repomd>")),
+            Some(vec![plain("a.xml", None)])
+        );
+        let spaced = data(
+            &sum("sha256", &format!("\n  {}\n", a.to_uppercase())),
+            "a.xml",
+        );
+        assert_eq!(
+            named(format!("<repomd>{spaced}</repomd>")),
+            Some(vec![plain("a.xml", Some(&a))])
+        );
+        // A damaged one is no reason to take the file unchecked.
+        let cut = data(&sum("sha256", &a[..63]), "a.xml");
+        assert_eq!(named(format!("<repomd>{cut}</repomd>")), None);
+    }
+
+    #[test]
+    fn a_repodata_name_promises_a_sha256_only_before_a_file_name() {
+        let of = |path: String| match super::ProxiedFile::of(&path) {
+            super::ProxiedFile::HashedRepodata(sha256) => Some(sha256.to_string()),
+            _ => None,
+        };
+        let a = digest(b"a");
+        assert_eq!(of(format!("repodata/{a}-primary.xml")), Some(a.clone()));
+        for other in [
+            format!("repodata/{a}-"),
+            format!("repodata/{a}-x/primary.xml"),
+            format!("repodata/{}-primary.xml", &a[..63]),
+            format!("other/{a}-primary.xml"),
+        ] {
+            assert_eq!(of(other.clone()), None, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pin_is_not_filled_with_bytes_its_index_does_not_name() {
+        for (file, sum) in [
+            ("repodata/primary.xml.gz".to_string(), "sha256"),
+            (hashed(b"primary"), "sha256"),
+            (hashed(b"primary"), "sha"),
+        ] {
+            let up = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/{file}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"newer".to_vec()))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&up)
+                .await;
+            serving(&up, &file, b"primary", 1).await;
+            let (ctx, _) = context(&up, |_| {});
+            let body = format!(
+                "<repomd><data><checksum type=\"{sum}\">{}</checksum>\
+                 <open-checksum type=\"sha256\">{HEX}</open-checksum>\
+                 <location href=\"{file}\"/></data></repomd>",
+                digest(b"primary")
+            )
+            .into_bytes();
+            keep(&ctx, &body).await;
+            let key = format!("rpm/fedora/{file}");
+
+            assert_eq!(
+                get(&ctx, &pinned(&body, REPOMD)).await.0,
+                StatusCode::BAD_GATEWAY,
+                "{file} {sum}"
+            );
+            assert!(ctx.state.storage.stat(&key).await.is_none(), "{file} {sum}");
+            assert_eq!(
+                get(&ctx, &pinned(&body, REPOMD)).await,
+                (StatusCode::OK, body.clone()),
+                "{file} {sum}"
+            );
+            assert_eq!(
+                &ctx.state.storage.get(&key).await.unwrap()[..],
+                b"primary",
+                "{file} {sum}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3410,8 +3600,7 @@ mod repodata_proxy_tests {
         assert!(keys.iter().all(|k| !k.contains(".nora-meta")), "{keys:?}");
     }
 
-    const PRIMARY: &str =
-        "repodata/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-primary.xml.gz";
+    const PRIMARY: &str = HASHED;
     const FILELISTS: &str = "repodata/filelists.xml.gz";
 
     fn index(files: &[&str]) -> Vec<u8> {
@@ -3678,7 +3867,7 @@ mod repodata_proxy_tests {
         let up = MockServer::start().await;
         let v1 = index(&[PRIMARY, FILELISTS]);
         serving(&up, REPOMD, &v1, 1).await;
-        serving(&up, PRIMARY, b"primary v1", 1).await;
+        serving(&up, PRIMARY, b"primary", 1).await;
         serving(&up, FILELISTS, b"filelists v1", 1).await;
         let (ctx, _) = context(&up, |_| {});
 
@@ -3701,7 +3890,7 @@ mod repodata_proxy_tests {
         assert_eq!(&body_bytes(resp).await[..], &v1[..]);
         assert_eq!(
             get(&ctx, &pinned(&v1, PRIMARY)).await,
-            (StatusCode::OK, b"primary v1".to_vec())
+            (StatusCode::OK, b"primary".to_vec())
         );
     }
 
