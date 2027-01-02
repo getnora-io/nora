@@ -10,6 +10,7 @@ use std::path::Path;
 const READS: &[&str] = &[
     "get",
     "get_verified",
+    "get_versioned",
     "get_reader",
     "get_range",
     "list",
@@ -21,7 +22,7 @@ const READS: &[&str] = &[
     "total_size",
     "backend_name",
     "pin",
-    "conditional_create",
+    "conditional_write",
 ];
 
 fn is_test_only(attrs: &[syn::Attribute]) -> bool {

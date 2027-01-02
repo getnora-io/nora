@@ -843,3 +843,9 @@ workload identity from CI, send the JWT as a `Bearer` token (e.g.
   AWS S3 and Ceph RGW provide it; **Garage** (no consensus layer) and **SeaweedFS**
   (immature) do not — on those, run single-writer. Not every "S3-compatible" backend is
   equivalent here.
+- **Conditional writes in NORA's storage layer.** It can create an object only where none is
+  (`put_if_absent`) and replace one only while it is at the version that was read
+  (`put_if_match`). Both are made only on a store where they are known to hold, the local disk
+  and AWS S3; any other store refuses them. On the local disk `put_if_match` holds between the
+  writers of one process. No format uses `put_if_match` yet, so the single-writer note above
+  still applies.

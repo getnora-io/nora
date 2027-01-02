@@ -444,16 +444,16 @@ async fn import_repos(run: &RunContext<'_>, repos: &[RepoRef]) -> ImportResult {
 }
 
 /// Whether the import may write hosted NuGet packages into the run's storage: only a store whose
-/// conditional create is known to hold, and that passes the probe. A dry run writes nothing, the
+/// conditional writes are known to hold, and that passes the probe. A dry run writes nothing, the
 /// probe included, and asks only the first.
 async fn nuget_writes_allowed(
     storage: &crate::storage::Storage,
     dry_run: bool,
 ) -> std::result::Result<(), crate::registry::nuget::HostedWritesRefused> {
     if dry_run {
-        return match storage.conditional_create() {
-            crate::storage::ConditionalCreate::Known => Ok(()),
-            crate::storage::ConditionalCreate::Unknown(why) => {
+        return match storage.conditional_write() {
+            crate::storage::ConditionalWrite::Known => Ok(()),
+            crate::storage::ConditionalWrite::Unknown(why) => {
                 Err(crate::registry::nuget::HostedWritesRefused(why))
             }
         };
@@ -2948,13 +2948,13 @@ mod integration_tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// #1210: NuGet packages are imported only into a store whose conditional create — an object
-    /// written only if none is there, and an error when the store cannot tell — is known to hold:
+    /// #1210: NuGet packages are imported only into a store whose conditional writes — an object
+    /// written only if none is there, and an error when the store cannot tell — are known to hold:
     /// the local disk and AWS S3. On any other store the NuGet repository is not imported and
     /// nothing is written under `nuget/`, even where a probe of the store would pass; the other
     /// formats of the run are imported.
     #[tokio::test]
-    async fn a_store_off_the_conditional_create_list_gets_no_nuget_import() {
+    async fn a_store_off_the_conditional_write_list_gets_no_nuget_import() {
         let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(
             crate::storage::ObjectStorage::in_memory(),
         ));
@@ -2983,11 +2983,11 @@ mod integration_tests {
         assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
     }
 
-    /// What a [`Faulty`] store gets wrong while it says its conditional create holds.
+    /// What a [`Faulty`] store gets wrong while it says its conditional writes hold.
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Fault {
         None,
-        /// A conditional create replaces what is there and says it created the key.
+        /// A create-if-absent replaces what is there and says it created the key.
         Overwrites,
         /// A listing of the probe does not name a key just created.
         ListingMisses,
@@ -2999,13 +2999,13 @@ mod integration_tests {
         /// A file stored from a path lands as other bytes than the file holds, pinned to the
         /// digest it was given: a write damaged on its way to the disk.
         CorruptsWrites,
-        /// A key of the conditional-create probe cannot be deleted.
+        /// A key of the create-if-absent probe cannot be deleted.
         ProbeDeleteFails,
         /// A read returns the stored bytes as they are, with a pin that is not their digest.
         PinSubstituted,
     }
 
-    /// A local store that says its conditional create holds, and gets `fault` wrong.
+    /// A local store that says its conditional writes hold, and gets `fault` wrong.
     struct Faulty {
         inner: crate::storage::LocalStorage,
         fault: std::sync::Mutex<Fault>,
@@ -3021,8 +3021,8 @@ mod integration_tests {
 
     #[async_trait::async_trait]
     impl crate::storage::StorageBackend for Faulty {
-        fn conditional_create(&self) -> crate::storage::ConditionalCreate {
-            crate::storage::ConditionalCreate::Known
+        fn conditional_write(&self) -> crate::storage::ConditionalWrite {
+            crate::storage::ConditionalWrite::Known
         }
         async fn put_if_absent(
             &self,
@@ -3170,12 +3170,12 @@ mod integration_tests {
         )
     }
 
-    /// #1210: a store on the list whose conditional create does not hold when probed — it replaces
+    /// #1210: a store on the list whose create-if-absent does not hold when probed — it replaces
     /// a key it says it created, or a listing misses the key — gets no NuGet import, and nothing
     /// is written under the packages' keys. The probe only ever forbids: the same store, sound,
     /// takes the import.
     #[tokio::test]
-    async fn a_store_whose_conditional_create_fails_the_probe_gets_no_nuget_import() {
+    async fn a_store_whose_conditional_writes_fail_the_probe_gets_no_nuget_import() {
         for fault in [Fault::Overwrites, Fault::ListingMisses, Fault::None] {
             let dir = tempfile::tempdir().unwrap();
             let (storage, _) = faulty(dir.path(), fault);
@@ -5083,8 +5083,8 @@ mod integration_tests {
 
     #[async_trait::async_trait]
     impl crate::storage::StorageBackend for FailsArtifactWrites {
-        fn conditional_create(&self) -> crate::storage::ConditionalCreate {
-            self.inner.conditional_create()
+        fn conditional_write(&self) -> crate::storage::ConditionalWrite {
+            self.inner.conditional_write()
         }
         async fn put_if_absent(
             &self,
@@ -5211,7 +5211,7 @@ mod integration_tests {
             let uri = upstream.uri();
             let backend = std::sync::Arc::new(FailsArtifactWrites {
                 inner: crate::storage::ObjectStorage::in_memory()
-                    .with_conditional_create(crate::storage::ConditionalCreate::Known),
+                    .with_conditional_write(crate::storage::ConditionalWrite::Known),
                 armed: Default::default(),
             });
             let ctx = create_test_context_with_storage_and_config(
@@ -5283,7 +5283,7 @@ mod integration_tests {
         let uri = upstream.uri();
         let backend = std::sync::Arc::new(FailsArtifactWrites {
             inner: crate::storage::ObjectStorage::in_memory()
-                .with_conditional_create(crate::storage::ConditionalCreate::Known),
+                .with_conditional_write(crate::storage::ConditionalWrite::Known),
             armed: Default::default(),
         });
         let ctx = create_test_context_with_storage_and_config(
@@ -5401,8 +5401,8 @@ mod integration_tests {
         // Local; S3, whose transfer writes without a `stat` first; GCS, which takes the other
         // branch. What the store holds is read from the raw store where there is one.
         let h = harness("nuget-identity").await;
-        // Both object stores as stores whose conditional create holds, as the in-memory one's does.
-        let known = || crate::storage::ConditionalCreate::Known;
+        // Both object stores as stores whose conditional writes hold, as the in-memory one's does.
+        let known = || crate::storage::ConditionalWrite::Known;
         let (s3, s3_raw, _) = crate::test_helpers::list_counting_storage_with("s3", known());
         let (gcs, gcs_raw, _) = crate::test_helpers::list_counting_storage_with("gcs", known());
         let raw_keys = |raw: &std::sync::Arc<object_store::memory::InMemory>| {
