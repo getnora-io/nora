@@ -122,7 +122,11 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
             with_binary(bytes, "application/gzip")
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.gems.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if let Some(ref data) = cached_data {
                 if state.config.gems.serve_stale {
@@ -314,7 +318,11 @@ async fn compact_index(
             with_text(raw.to_vec())
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.gems.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if had_validators {
                 crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL

@@ -153,7 +153,11 @@ async fn search_packages(State(state): State<AppState>, RawQuery(raw_query): Raw
             pub_json_response(rewritten)
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.pub_dart.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if let Some(ref data) = cached_data {
                 if state.config.pub_dart.serve_stale {
@@ -298,7 +302,11 @@ async fn package_listing(
             pub_json_response(rewritten)
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.pub_dart.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if had_validators {
                 crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
@@ -382,7 +390,11 @@ async fn version_metadata(
             pub_json_response(rewritten)
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.pub_dart.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if let Some(ref data) = cached_data {
                 if state.config.pub_dart.serve_stale {
@@ -459,7 +471,11 @@ async fn package_advisories(
             pub_json_response(data)
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.pub_dart.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if let Some(ref data) = cached_data {
                 if state.config.pub_dart.serve_stale {

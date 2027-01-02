@@ -1190,7 +1190,11 @@ async fn fetch_and_cache_json(
             });
             with_json(raw.to_vec())
         }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached.is_some() && state.config.conan.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             if had_validators {
