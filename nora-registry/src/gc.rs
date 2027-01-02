@@ -1480,10 +1480,9 @@ async fn evict_proxy_cache(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn test_publish_locks() -> PublishLocks {
-        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()))
+        PublishLocks::process_local()
     }
 
     #[test]
@@ -3714,10 +3713,9 @@ mod docker_gc_reachability {
     //! cache holds only the platforms clients pulled, and a cross-repo mount
     //! lands its blob before its manifest. Both must stay correct.
     use super::*;
-    use std::sync::Arc;
 
     fn locks() -> PublishLocks {
-        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()))
+        PublishLocks::process_local()
     }
 
     fn digest(bytes: &[u8]) -> String {
@@ -3942,7 +3940,7 @@ mod incomplete_listing {
     use std::sync::Arc;
 
     fn locks() -> PublishLocks {
-        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()))
+        PublishLocks::process_local()
     }
 
     fn digest(bytes: &[u8]) -> String {

@@ -3831,7 +3831,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
             ),
             hf_canonical_ids: Arc::default(),
             upload_sessions: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
-            publish_locks: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            publish_locks: crate::PublishLocks::process_local(),
             reloadable: Arc::new(arc_swap::ArcSwap::from_pointee(crate::ReloadableConfig {
                 curation_engine: crate::curation::CurationEngine::new(
                     crate::config::CurationConfig::default(),

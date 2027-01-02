@@ -43,6 +43,7 @@ mod cache_writes;
 mod circuit_breaker;
 mod cleanup;
 mod config;
+mod coordination;
 mod curation;
 mod dashboard_metrics;
 mod datetime;
@@ -102,7 +103,7 @@ use tracing_subscriber::{prelude::*, EnvFilter};
 use activity_log::ActivityLog;
 use audit::AuditLog;
 use auth::HtpasswdAuth;
-use config::{Config, CurationMode, StorageMode, TlsConfig};
+use config::{Config, CoordinationMode, CurationMode, StorageMode, TlsConfig};
 use dashboard_metrics::DashboardMetrics;
 use registry_type::RegistryType;
 use repo_index::RepoIndex;
@@ -236,14 +237,135 @@ enum CurationCommand {
     },
 }
 
-/// Per-key publish locks — shared between AppState and GC to serialize
-/// metadata read-modify-write operations on the same artifact.
+/// Per-key publish locks — shared between `AppState`, GC and the storage commit path to
+/// serialize metadata read-modify-write operations on the same artifact.
 ///
 /// # Lock ordering
 ///
 /// `cleanup_lock` → `publish_lock`. Never acquire `cleanup_lock` while
 /// holding a `publish_lock` (handlers never touch `cleanup_lock`).
-pub type PublishLocks = Arc<parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+///
+/// # One process, or also the volume
+///
+/// The map holds one tokio mutex per key, which serializes the tasks of THIS process. With
+/// `coordination.mode = "filesystem"` each slot also takes the key's `flock` file under
+/// `<storage>/.nora-locks/`, so the key is serialized across processes too and a second
+/// replica can serve beside the first (#796). That lock is reentrant per process, which
+/// matters because one path takes the same key's lock twice: the handler holds the publish
+/// lock, and the storage commit lock around the write takes it again.
+#[derive(Clone)]
+pub struct PublishLocks {
+    slots: Arc<parking_lot::Mutex<HashMap<String, Arc<PublishSlot>>>>,
+    volume: Option<Arc<coordination::FilesystemLocks>>,
+}
+
+impl Default for PublishLocks {
+    /// Process-local, as the type always was: `Default` must never quietly start taking locks
+    /// on the volume.
+    fn default() -> Self {
+        Self::process_local()
+    }
+}
+
+impl PublishLocks {
+    /// Locks held in this process alone: the one-server shape, and what the maintenance
+    /// commands use (they run without a server, and warn when one is running, #988).
+    pub fn process_local() -> Self {
+        Self::with_volume(None)
+    }
+
+    /// Locks held in this process, and on the storage volume so that a peer process waits.
+    pub(crate) fn on_volume(volume: Arc<coordination::FilesystemLocks>) -> Self {
+        Self::with_volume(Some(volume))
+    }
+
+    fn with_volume(volume: Option<Arc<coordination::FilesystemLocks>>) -> Self {
+        Self {
+            slots: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            volume,
+        }
+    }
+
+    fn slot(&self, key: &str) -> Arc<PublishSlot> {
+        let mut slots = self.slots.lock();
+        Arc::clone(slots.entry(key.to_string()).or_insert_with(|| {
+            Arc::new(PublishSlot {
+                local: tokio::sync::Mutex::new(()),
+                lock_name: coordination::publish_lock_name(key),
+                volume: self.volume.clone(),
+            })
+        }))
+    }
+
+    /// Whether a writer holds (or held) this key's lock here. A reader asks before it waits:
+    /// a key with no slot is one nothing in this process is writing.
+    fn has_lock(&self, key: &str) -> bool {
+        self.slots.lock().contains_key(key)
+    }
+
+    /// Drop the slots no writer holds any more (the caller counted references).
+    fn prune_unused(&self) {
+        self.slots
+            .lock()
+            .retain(|_, slot| Arc::strong_count(slot) > 1);
+    }
+}
+
+/// One key's lock: the tokio mutex that serializes this process, and the name of the volume
+/// lock that serializes every process when coordination is on.
+pub struct PublishSlot {
+    local: tokio::sync::Mutex<()>,
+    lock_name: String,
+    volume: Option<Arc<coordination::FilesystemLocks>>,
+}
+
+impl PublishSlot {
+    /// Take the key's lock for this process, and on the volume when coordination is on.
+    ///
+    /// A volume lock that cannot be taken (the holder is alive but stalled, the store is
+    /// read-only, `flock` is unimplemented there) is a warning, not a refusal: the write then
+    /// runs with the same serialization NORA had before coordination existed, which is what
+    /// every release so far did. Refusing instead would turn a stalled peer into a failed
+    /// cache fill, and a cache fill that fails must fall back to the upstream that is already
+    /// answering, not take the registry down with it.
+    #[must_use = "the lock is released when the guard drops"]
+    pub async fn lock(&self) -> PublishGuard<'_> {
+        let local = self.local.lock().await;
+        let volume = match &self.volume {
+            None => None,
+            Some(volume) => {
+                let volume = Arc::clone(volume);
+                let name = self.lock_name.clone();
+                match tokio::task::spawn_blocking(move || volume.exclusive(&name)).await {
+                    Ok(Ok(Some(guard))) => Some(guard),
+                    Ok(Ok(None)) => {
+                        warn!(lock = %self.lock_name, "publish lock: a peer still holds it");
+                        None
+                    }
+                    Ok(Err(e)) => {
+                        warn!(lock = %self.lock_name, error = %e, "publish lock: not taken");
+                        None
+                    }
+                    Err(e) => {
+                        warn!(lock = %self.lock_name, error = %e, "publish lock: task failed");
+                        None
+                    }
+                }
+            }
+        };
+        PublishGuard {
+            _local: local,
+            _volume: volume,
+        }
+    }
+}
+
+/// Held for as long as the caller needs the key: dropping it releases both locks.
+#[must_use = "the lock is released when the guard drops"]
+pub struct PublishGuard<'a> {
+    _local: tokio::sync::MutexGuard<'a, ()>,
+    _volume: Option<coordination::ExclusiveFile>,
+}
 
 /// One GC pass of the scheduler. A pass that removed anything marks every repository index
 /// stale, so the dashboard, `/api/ui/stats` and the artifact gauges show the store and not
@@ -483,11 +605,8 @@ async fn refresh_artifact_gauges(
 ///
 /// Used by both `AppState::publish_lock()` and GC metadata cleanup to ensure
 /// all metadata writes to the same key are serialized.
-pub fn acquire_publish_lock(locks: &PublishLocks, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut map = locks.lock();
-    map.entry(key.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+pub fn acquire_publish_lock(locks: &PublishLocks, key: &str) -> Arc<PublishSlot> {
+    locks.slot(key)
 }
 
 /// Curation-related config that can be hot-reloaded via SIGHUP.
@@ -612,7 +731,7 @@ impl AppState {
     }
 
     /// Get or create a per-key publish lock for TOCTOU protection.
-    pub fn publish_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn publish_lock(&self, key: &str) -> Arc<PublishSlot> {
         acquire_publish_lock(&self.publish_locks, key)
     }
 
@@ -2387,13 +2506,46 @@ async fn run(
     // appears from here on. SIGHUP reloads curation only, so the upstreams do not change.
     log_known.mask_also(config.userinfo_the_filter_misses());
 
+    // Locks on the volume, when the operator asks for them (#796). Created before the store
+    // because the local backend's commit locks take part: a body and its hash pin are two
+    // files, and only the same lock the handlers take keeps two processes from interleaving
+    // them (#1041).
+    let coordination_locks = match config.coordination.mode {
+        CoordinationMode::Filesystem => {
+            match coordination::FilesystemLocks::open(std::path::Path::new(&config.storage.path)) {
+                Ok(locks) => {
+                    if is_server {
+                        info!(
+                            dir = %locks.root().display(),
+                            "Coordination on the storage volume: locks are flock(2) files \
+                             under this directory, which the filesystem server must enforce \
+                             across clients (CephFS, NFSv4, local)"
+                        );
+                    }
+                    Some(locks)
+                }
+                // Fail closed: the operator asked for coordination, and a store that cannot
+                // hold a lock would let every replica believe it holds them all.
+                Err(e) => {
+                    error!(
+                        path = %config.storage.path,
+                        error = %e,
+                        "coordination.mode = \"filesystem\" but the lock directory cannot be used"
+                    );
+                    return Err(Exit(config::EXIT_CONFIG));
+                }
+            }
+        }
+        CoordinationMode::Off => None,
+    };
+
     // Initialize storage based on mode
     let storage = match config.storage.mode {
         StorageMode::Local => {
             if is_server {
                 info!(path = %config.storage.path, "Using local storage");
             }
-            Storage::new_local(&config.storage.path)
+            Storage::new_local_coordinated(&config.storage.path, coordination_locks.clone())
         }
         StorageMode::S3 => {
             if is_server {
@@ -2439,7 +2591,14 @@ async fn run(
     match cli.command {
         None | Some(Commands::Serve) => {
             // Boxed: the server future is larger than the large-future lint allows on the stack.
-            Box::pin(run_server(config, storage, exit_hook, open_files)).await?;
+            Box::pin(run_server(
+                config,
+                storage,
+                exit_hook,
+                open_files,
+                coordination_locks,
+            ))
+            .await?;
         }
         Some(Commands::Backup { output }) => {
             if let Err(e) = backup::create_backup(&storage, &output).await {
@@ -2458,7 +2617,7 @@ async fn run(
             if apply {
                 warn_if_server_running(&storage, "gc --apply", "[gc] enabled = true").await;
             }
-            let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let cli_publish_locks: PublishLocks = PublishLocks::process_local();
             // Grace applies to manual GC too: `nora gc --apply` is often run while
             // traffic is live, when in-flight pushes are most likely (#584).
             let result = gc::run_gc(
@@ -2533,7 +2692,7 @@ async fn run(
             }
         }
         Some(Commands::RetentionPlan) => {
-            let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let cli_publish_locks: PublishLocks = PublishLocks::process_local();
             // Dry-run: plans only, no deletions and no index regeneration —
             // no signer needed.
             let result = retention::run_retention(
@@ -2572,7 +2731,7 @@ async fn run(
             }
         }
         Some(Commands::RetentionApply { yes }) => {
-            let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let cli_publish_locks: PublishLocks = PublishLocks::process_local();
             if !yes {
                 // Show plan first, require --yes to execute
                 let result = retention::run_retention(
@@ -3595,6 +3754,7 @@ async fn run_server(
     storage: Storage,
     exit_hook: supervise::ExitHook,
     open_files: process_limits::Outcome,
+    coordination_locks: Option<Arc<coordination::FilesystemLocks>>,
 ) -> Result<(), Exit> {
     let start_time = Instant::now();
 
@@ -3936,7 +4096,10 @@ async fn run_server(
         http_client_same_origin,
         hf_canonical_ids: Arc::default(),
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
-        publish_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        publish_locks: match &coordination_locks {
+            Some(locks) => PublishLocks::on_volume(Arc::clone(locks)),
+            None => PublishLocks::process_local(),
+        },
         reloadable,
         auth_failures: Arc::new(auth::AuthFailureTracker::new(5, 900)),
         oidc: oidc_validator.map(Arc::new),
@@ -4094,6 +4257,7 @@ async fn run_server(
             cleanup::run_cleanup_scheduler(
                 Arc::clone(&passes),
                 Arc::clone(&cleanup_lock),
+                coordination_locks.clone(),
                 cancel.clone(),
             )
         }));
@@ -4441,8 +4605,7 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
     // Every 5 minutes (tick_count % 10 == 0): evict unused publish locks
     // + clean up stale proxy and upload temp files (#580)
     if tick_count.is_multiple_of(10) {
-        let mut locks = state.publish_locks.lock();
-        locks.retain(|_, arc| Arc::strong_count(arc) > 1);
+        state.publish_locks.prune_unused();
         let storage_path = state.config.storage.path.clone();
         tokio::task::spawn_blocking(move || {
             registry::docker::cleanup_proxy_temp_dir(&storage_path);
@@ -6425,7 +6588,7 @@ mod cleanup_pass_tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     fn locks() -> PublishLocks {
-        Arc::new(parking_lot::Mutex::new(HashMap::new()))
+        PublishLocks::process_local()
     }
 
     /// `n` proxy-cached rpm files of 100 bytes, the first one the oldest.
@@ -7055,5 +7218,99 @@ mod unanswered_cache_write_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(counts.snapshot().get("put").copied().unwrap_or(0), 1);
+    }
+}
+
+/// #796: the publish lock's second half — the same key in two processes.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod publish_lock_volume_tests {
+    use super::*;
+
+    /// The publish path takes the key's `flock` on the volume, so a peer process cannot reach
+    /// the same key while this one holds it. Two registries stand in for two processes: a lock
+    /// is refcounted within one.
+    #[tokio::test]
+    async fn a_publish_lock_is_taken_on_the_volume() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = "npm/left-pad/metadata.json";
+        let name = coordination::publish_lock_name(key);
+
+        let a_volume = coordination::FilesystemLocks::open(dir.path()).unwrap();
+        let b_volume = coordination::FilesystemLocks::open(dir.path()).unwrap();
+        let a = PublishLocks::on_volume(Arc::clone(&a_volume));
+        let b = PublishLocks::on_volume(Arc::clone(&b_volume));
+
+        assert!(
+            b_volume.try_exclusive(&name).unwrap().is_some(),
+            "nothing holds the key yet"
+        );
+        let a_slot = a.slot(key);
+        let held = a_slot.lock().await;
+        assert!(
+            b_volume.try_exclusive(&name).unwrap().is_none(),
+            "the key's volume lock must be held for as long as the guard lives"
+        );
+        drop(held);
+        assert!(
+            b_volume.try_exclusive(&name).unwrap().is_some(),
+            "dropping the guard must release it"
+        );
+
+        // The other replica's own handle is unaffected: it takes the lock through its slot.
+        let b_slot = b.slot(key);
+        drop(b_slot.lock().await);
+    }
+
+    /// One path takes a key's lock twice: a handler holds the publish lock and the storage's
+    /// commit lock takes it again inside the write. Through one shared registry the second hold
+    /// must not block against the first, or every coordinated write would stall for the whole
+    /// timeout. A second map over a *different* registry still sees the lock as taken.
+    #[tokio::test]
+    async fn a_nested_hold_through_a_second_map_shares_the_volume_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = "npm/left-pad/versions/1.0.0.json";
+        let volume = coordination::FilesystemLocks::open(dir.path()).unwrap();
+        // AppState's publish locks and the local backend's commit locks: one process, two maps.
+        let handler = PublishLocks::on_volume(Arc::clone(&volume));
+        let commit = PublishLocks::on_volume(Arc::clone(&volume));
+        let observer = coordination::FilesystemLocks::open(dir.path()).unwrap();
+        let name = coordination::publish_lock_name(key);
+
+        let handler_slot = handler.slot(key);
+        let held = handler_slot.lock().await;
+        let commit_slot = commit.slot(key);
+        let nested = tokio::time::timeout(std::time::Duration::from_secs(5), commit_slot.lock())
+            .await
+            .expect("a nested hold in the same process must not wait for the volume lock");
+        assert!(
+            observer.try_exclusive(&name).unwrap().is_none(),
+            "the nested hold still excludes another process"
+        );
+        drop(nested);
+        assert!(
+            observer.try_exclusive(&name).unwrap().is_none(),
+            "the outer hold still stands"
+        );
+        drop(held);
+        assert!(observer.try_exclusive(&name).unwrap().is_some());
+    }
+
+    /// The one-server shape takes no volume lock at all: nothing appears on disk.
+    #[tokio::test]
+    async fn a_process_local_publish_lock_never_touches_the_volume() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let locks = PublishLocks::process_local();
+        let slot = locks.slot("docker/x/blobs/sha256:00");
+        let held = slot.lock().await;
+        drop(held);
+        assert!(
+            locks.has_lock("docker/x/blobs/sha256:00"),
+            "the slot stays in the map until it is pruned"
+        );
+        assert!(
+            !dir.path().join(crate::validation::LOCK_DIR).exists(),
+            "a process-local lock must not create the lock directory"
+        );
     }
 }

@@ -1817,7 +1817,7 @@ pub(crate) fn upstream_packument_key(name: &str) -> String {
 /// the one publish, the rebuild and retention take, so that a cached body, its record and its
 /// validators are never written in between another writer's. A key outside `npm/<name>/upstream/`
 /// is its own lock.
-fn document_lock(state: &AppState, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+fn document_lock(state: &AppState, key: &str) -> Arc<crate::PublishSlot> {
     // The name is what precedes the last `/upstream/`: a package may itself be called `upstream`
     // (`npm/@scope/upstream/upstream/packument.json`), and a manifest's spec has no `/`.
     match key
@@ -17206,7 +17206,7 @@ mod meta_writes_tests {
 
     /// The lock retention, publish and the rebuild hold for `racepkg`: every writer of its cached
     /// documents holds it too (#1295).
-    fn package_lock(ctx: &TestContext) -> Arc<tokio::sync::Mutex<()>> {
+    fn package_lock(ctx: &TestContext) -> Arc<crate::PublishSlot> {
         ctx.state
             .publish_lock(&super::published_packument_key("racepkg"))
     }

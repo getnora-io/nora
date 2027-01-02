@@ -444,6 +444,20 @@ impl Storage {
         }
     }
 
+    /// The local backend, with its commit locks on the storage volume when the operator asked
+    /// for coordination (#796). A body and its hash pin are two files written under this lock,
+    /// so sharing it with the handlers is what keeps two processes from pairing one
+    /// process's body with the other's pin (#1041).
+    pub(crate) fn new_local_coordinated(
+        path: &str,
+        locks: Option<Arc<crate::coordination::FilesystemLocks>>,
+    ) -> Self {
+        nora_registry::verified::on_streamed_mismatch(count_streamed_mismatch);
+        Self {
+            inner: Arc::new(LocalStorage::with_coordination(path, locks)),
+        }
+    }
+
     pub fn new_s3(
         s3_url: &str,
         bucket: &str,

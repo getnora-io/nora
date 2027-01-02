@@ -1914,10 +1914,9 @@ fn wildcard_covers(registry: &str) -> bool {
 mod tests {
     use super::*;
     use sha2::Digest as _;
-    use std::sync::Arc;
 
     fn test_publish_locks() -> PublishLocks {
-        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()))
+        PublishLocks::process_local()
     }
 
     fn make_rule(
@@ -6730,10 +6729,9 @@ mod pypi_inputs_listed_in_full {
     //! that a file is NORA's own. A plan built after any of them failed is built on a guess, so
     //! none is built and nothing of PyPI is touched; once the listings answer, retention runs.
     use super::*;
-    use std::sync::Arc;
 
     fn locks() -> PublishLocks {
-        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()))
+        PublishLocks::process_local()
     }
 
     fn keep_one() -> Vec<RetentionRule> {
@@ -6996,7 +6994,7 @@ mod every_listing_reaches_the_report {
             };
             let result = run_retention(
                 &storage,
-                &std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+                &PublishLocks::process_local(),
                 None,
                 hosted(&[rule], true),
             )
@@ -7042,7 +7040,7 @@ mod every_listing_reaches_the_report {
         };
         let result = run_retention(
             &storage,
-            &std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            &PublishLocks::process_local(),
             None,
             hosted(&[rule], true),
         )

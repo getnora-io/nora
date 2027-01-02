@@ -31,6 +31,7 @@ disallowed-methods = [
   { path = "nora::storage::Storage::new_local", reason = "the UI is read-only browse" },
   { path = "nora::storage::Storage::new_s3", reason = "the UI is read-only browse" },
   { path = "nora::storage::Storage::new_gcs", reason = "the UI is read-only browse" },
+  { path = "nora::storage::Storage::new_local_coordinated", reason = "the UI is read-only browse" },
 ]
 disallowed-types = [
   { path = "nora::storage::LocalStorage", reason = "a handler reaches storage through Storage (ADR-3)" },

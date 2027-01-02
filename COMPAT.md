@@ -835,6 +835,16 @@ workload identity from CI, send the JWT as a `Bearer` token (e.g.
 
 ### Storage backend notes
 
+- **Several processes on one directory need `[coordination] mode = "filesystem"`.** The publish
+  locks and the cleanup cycle then live on the volume as `flock(2)` files under
+  `<storage>/.nora-locks/`, which the filesystem *server* enforces across clients: CephFS
+  (including `ceph-fuse` mounts), NFSv4, and any local filesystem. NFSv3 and FUSE exports that
+  keep locks on the client protect nothing, and NORA cannot see that from one process, so the
+  mode is opt-in and the startup line names the directory it locked. A holder that is alive but
+  stalled keeps its lock; a publish waits at most 30s and then writes without it, which is the
+  one-server behaviour. On a shared store the hash-pin log is locked in either mode, because a
+  lost pin means a key verified open-world.
+
 - **Multi-replica write-serialization needs conditional-write/CAS.** NORA's write lock
   (`publish_lock`) is safe under a **single writer** — one replica, or an RWO volume
   single-mounted so only one pod writes. Serializing concurrent writes across multiple
