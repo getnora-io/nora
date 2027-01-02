@@ -46,6 +46,80 @@ pub(crate) trait KeptIndex {
     fn location(&self, digest: &Sha256Hex) -> String;
 }
 
+async fn is_kept(storage: &Storage, index: &impl KeptIndex, digest: &Sha256Hex) -> bool {
+    matches!(storage.get(&index.key(digest)).await, Ok(body) if Sha256Hex::of(&body) == *digest)
+}
+
+pub(crate) async fn keep_copy(
+    storage: &Storage,
+    registry: &'static str,
+    index: &impl KeptIndex,
+    body: &[u8],
+) -> Option<Sha256Hex> {
+    let digest = Sha256Hex::of(body);
+    // A copy is kept once; one that no longer matches its sha256 is written again, so the pin
+    // this answer names serves.
+    if is_kept(storage, index, &digest).await {
+        return Some(digest);
+    }
+    let key = index.key(&digest);
+    match storage.put(&key, body).await {
+        Ok(()) => Some(digest),
+        Err(e) => {
+            tracing::error!(registry, key = %key, error = %e, "failed to keep a served index by its sha256");
+            None
+        }
+    }
+}
+
+pub(crate) enum LiveIndex {
+    Pinned(Bytes, Sha256Hex),
+    Unpinned(Bytes),
+}
+
+/// The index to answer with: `read` when its copy is kept, else the one that is live under the
+/// publish lock, since a rebuild can replace `read` while this waits for the lock.
+pub(crate) async fn keep_live<Copies>(
+    storage: &Storage,
+    rebuild_lock: &tokio::sync::Mutex<()>,
+    registry: &'static str,
+    index: &impl KeptIndex,
+    live_key: &str,
+    read: Bytes,
+    copies: impl FnOnce(Bytes) -> Copies,
+) -> Result<LiveIndex, StorageError>
+where
+    Copies: std::future::Future<Output = Result<(), String>>,
+{
+    let digest = Sha256Hex::of(&read);
+    if is_kept(storage, index, &digest).await {
+        return Ok(LiveIndex::Pinned(read, digest));
+    }
+    let _guard = rebuild_lock.lock().await;
+    let live = storage.get_verified(live_key).await?.accept_open_world();
+    if let Err(e) = copies(live.clone()).await {
+        tracing::error!(registry, error = %e, "failed to copy the files a kept index names");
+        return Ok(LiveIndex::Unpinned(live));
+    }
+    Ok(match keep_copy(storage, registry, index, &live).await {
+        Some(digest) => LiveIndex::Pinned(live, digest),
+        None => LiveIndex::Unpinned(live),
+    })
+}
+
+pub(crate) fn name_pin(
+    mut response: Response,
+    index: &impl KeptIndex,
+    digest: &Sha256Hex,
+) -> Response {
+    if let Ok(location) = header::HeaderValue::try_from(index.location(digest)) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LOCATION, location);
+    }
+    response
+}
+
 pub(crate) async fn keep(
     storage: &Storage,
     registry: &'static str,
@@ -53,28 +127,12 @@ pub(crate) async fn keep(
     served: ServedMetadata,
     content_type: &'static str,
 ) -> Response {
-    let digest = Sha256Hex::of(served.bytes());
-    let key = index.key(&digest);
-    // A copy is kept once; one that no longer matches its sha256 is written again, so the pin
-    // this answer names serves.
-    let kept = match storage.get(&key).await {
-        Ok(body) if Sha256Hex::of(&body) == digest => Ok(()),
-        _ => storage.put(&key, served.bytes()).await,
-    };
-    let mut response = served.response(content_type);
+    let kept = keep_copy(storage, registry, index, served.bytes()).await;
+    let response = served.response(content_type);
     match kept {
-        Ok(()) => {
-            if let Ok(location) = header::HeaderValue::try_from(index.location(&digest)) {
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_LOCATION, location);
-            }
-        }
-        Err(e) => {
-            tracing::error!(registry, key = %key, error = %e, "failed to keep a served index by its sha256");
-        }
+        Some(digest) => name_pin(response, index, &digest),
+        None => response,
     }
-    response
 }
 
 pub(crate) async fn read_kept(
