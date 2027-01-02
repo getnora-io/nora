@@ -734,8 +734,8 @@ pub(crate) enum On429 {
     RateLimited,
 }
 
-/// Whether an upstream request that failed — a 5xx, a network error, a timeout — is sent once
-/// more, a second later, before the caller gets the failure.
+/// Whether an upstream request that failed — a 5xx, a network error, a timeout, a body that
+/// breaks off — is sent once more, a second later, before the caller gets the failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Retry {
     /// Sent once more: the caller has nothing else to answer with.
@@ -819,17 +819,23 @@ where
                     UPSTREAM_REQUEST_DURATION
                         .with_label_values(&[registry_str, "2xx"])
                         .observe(elapsed);
-                    let result = extract(response)
-                        .await
-                        .map_err(|e| ProxyError::Network(e.to_string()));
-                    if result.is_ok() {
-                        cb.record_success(&cb_key, probe);
-                    } else {
+                    match extract(response).await {
+                        Ok(value) => {
+                            cb.record_success(&cb_key, probe);
+                            return Ok(value);
+                        }
                         // 2xx but the body could not be read (e.g. a mid-stream
-                        // drop) — treat as a fetch failure for the breaker.
-                        cb.record_failure(&cb_key, probe);
+                        // drop): a failed request like one that failed before its headers.
+                        Err(e) if !last => {
+                            tracing::debug!(url, error = %e, "upstream body broke off, retrying in 1s");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
+                        Err(e) => {
+                            cb.record_failure(&cb_key, probe);
+                            return Err(ProxyError::Network(e.to_string()));
+                        }
                     }
-                    return result;
                 }
                 let status = response.status().as_u16();
                 if response.status().is_redirection() {
@@ -5851,5 +5857,136 @@ mod open_breaker_serves_the_copy {
         let asked = up.received_requests().await.unwrap().len();
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert_eq!(asked, 0, "an open breaker asks no upstream");
+    }
+}
+
+/// A body that breaks off after the headers is a failed request like one that failed before
+/// them: sent once more where a 5xx or a network error is, and one failure to the breaker.
+#[cfg(test)]
+mod a_broken_off_body {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WHOLE: &[u8] = b"the-whole-body";
+
+    /// An upstream that breaks off the body of its first `broken` answers and counts its requests.
+    struct Upstream {
+        listener: tokio::net::TcpListener,
+        broken: usize,
+        asked: AtomicUsize,
+    }
+
+    impl Upstream {
+        async fn new(broken: usize) -> Self {
+            Self {
+                listener: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                broken,
+                asked: AtomicUsize::new(0),
+            }
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+
+        async fn answer_one(&self) {
+            let (mut sock, _) = self.listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req).await;
+            let n = self.asked.fetch_add(1, Ordering::SeqCst);
+            let body = if n < self.broken { &WHOLE[..5] } else { WHOLE };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                WHOLE.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+            let _ = sock.shutdown().await;
+        }
+    }
+
+    fn breaker(failure_threshold: u32) -> CircuitBreakerRegistry {
+        CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig {
+            enabled: true,
+            failure_threshold,
+            reset_timeout: 3600,
+            overrides: std::collections::HashMap::new(),
+        })
+    }
+
+    /// One fetch from `up`, which answers for as long as the fetch runs.
+    async fn fetch(
+        up: &Upstream,
+        retry: Retry,
+        cb: &CircuitBreakerRegistry,
+    ) -> Result<Vec<u8>, ProxyError> {
+        let url = format!("http://{}", up.listener.local_addr().unwrap());
+        let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
+        let fetched = proxy_fetch_core_with(
+            &client,
+            &url,
+            (Duration::from_secs(5), retry, On429::NotFound),
+            None,
+            None,
+            (
+                |r: reqwest::Response| async { r.bytes().await.map(|b| b.to_vec()) },
+                |_: &reqwest::Response| None,
+            ),
+            (cb, crate::registry_type::RegistryType::Npm.into()),
+        );
+        tokio::pin!(fetched);
+        loop {
+            tokio::select! {
+                got = &mut fetched => return got,
+                () = up.answer_one() => {}
+            }
+        }
+    }
+
+    /// The second answer is whole: the caller gets it, and the breaker records no failure.
+    #[tokio::test]
+    async fn is_asked_for_once_more() {
+        let up = Upstream::new(1).await;
+        let cb = breaker(1);
+        let got = fetch(&up, Retry::Once, &cb).await;
+        assert!(
+            matches!(&got, Ok(body) if body == WHOLE),
+            "the second answer is whole, got {got:?}"
+        );
+        assert_eq!(up.asked(), 2);
+        assert!(cb.check("npm").is_ok(), "a request that succeeded");
+    }
+
+    /// Both answers break off: a network error after two requests, one failure to the breaker.
+    #[tokio::test]
+    async fn twice_is_one_failure() {
+        let up = Upstream::new(usize::MAX).await;
+        let cb = breaker(2);
+        let got = fetch(&up, Retry::Once, &cb).await;
+        assert!(matches!(got, Err(ProxyError::Network(_))), "got {got:?}");
+        assert_eq!(up.asked(), 2);
+        assert!(cb.check("npm").is_ok(), "one failure of the two it takes");
+        let _ = fetch(&up, Retry::Once, &cb).await;
+        assert!(
+            matches!(cb.check("npm"), Err(ProxyError::CircuitOpen(_))),
+            "control: the second request's failure opens it"
+        );
+    }
+
+    /// A caller with a stored copy to answer from does not wait for a second answer.
+    #[tokio::test]
+    async fn is_not_asked_for_again_when_a_copy_is_held() {
+        let up = Upstream::new(1).await;
+        let cb = breaker(1);
+        let got = fetch(&up, Retry::Never, &cb).await;
+        assert!(matches!(got, Err(ProxyError::Network(_))), "got {got:?}");
+        assert_eq!(up.asked(), 1);
+        assert!(
+            matches!(cb.check("npm"), Err(ProxyError::CircuitOpen(_))),
+            "the failure is recorded"
+        );
     }
 }
