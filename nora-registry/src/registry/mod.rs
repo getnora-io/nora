@@ -6086,20 +6086,17 @@ mod a_broken_off_body {
         up: &Upstream,
         retry: Retry,
         cb: &CircuitBreakerRegistry,
-    ) -> Result<Vec<u8>, ProxyError> {
+    ) -> Result<String, ProxyError> {
         let url = format!("http://{}", up.listener.local_addr().unwrap());
         let client = crate::upstream_client::UpstreamClient::unguarded(reqwest::Client::new());
-        let fetched = proxy_fetch_core_with(
+        let fetched = proxy_fetch_text_with_retry(
             &client,
             &url,
-            (Duration::from_secs(5), retry, On429::NotFound),
+            (Duration::from_secs(5), retry),
             None,
             None,
-            (
-                |r: reqwest::Response| async { r.bytes().await.map(|b| b.to_vec()) },
-                |_: &reqwest::Response| None,
-            ),
-            (cb, crate::registry_type::RegistryType::Npm.into()),
+            cb,
+            crate::registry_type::RegistryType::Npm,
         );
         tokio::pin!(fetched);
         loop {
@@ -6117,7 +6114,7 @@ mod a_broken_off_body {
         let cb = breaker(1);
         let got = fetch(&up, Retry::Once, &cb).await;
         assert!(
-            matches!(&got, Ok(body) if body == WHOLE),
+            matches!(&got, Ok(body) if body.as_bytes() == WHOLE),
             "the second answer is whole, got {got:?}"
         );
         assert_eq!(up.asked(), 2);
