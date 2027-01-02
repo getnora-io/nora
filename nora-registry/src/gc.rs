@@ -1312,8 +1312,8 @@ pub struct ProxyCacheEviction {
     /// Bytes freed by eviction.
     pub bytes_freed: u64,
     /// Why nothing was evicted, when the phase did not run: off (`max_bytes = 0`), or one of
-    /// its listings failed — the least-recently-used order over rpm/, deb/ and hf/ is one order,
-    /// and with part of it unknown nothing is evicted.
+    /// its listings failed — the least-recently-used order over every prefix in
+    /// `PROXY_CACHE_PREFIXES` is one order, and with part of it unknown nothing is evicted.
     pub skipped: Option<PhaseSkip>,
 }
 
@@ -1341,7 +1341,54 @@ fn is_index_file(key: &str) -> bool {
     )
 }
 
-/// Evict proxy-cached artifacts (rpm/deb/hf) when total size exceeds `max_bytes`.
+/// Trees the size-based sweep walks. The package formats were added for #1431;
+/// `cargo/` stays out until its sparse index and download layout has a payload
+/// predicate as precise as these.
+const PROXY_CACHE_PREFIXES: [&str; 8] = [
+    "rpm/", "deb/", "hf/", "npm/", "pypi/", "go/", "nuget/", "maven/",
+];
+
+/// Whether `key` is a cached package payload — something the next request
+/// re-fetches from upstream, so evicting it costs a fetch and never data.
+///
+/// `rpm/`, `deb/` and `hf/` accept everything that reached this point: their
+/// metadata is already filtered out by `is_index_file` and the hosted-sidecar
+/// check. The package formats cache a payload file next to regenerated metadata
+/// in the same tree, so each one names its payload explicitly. A packument,
+/// `dates.json`, `maven-metadata.xml`, a `@v/*.mod` or a checksum pin must
+/// outlive eviction: a client cannot re-derive it from what is left.
+fn is_proxy_payload(key: &str) -> bool {
+    let filename = key.rsplit('/').next().unwrap_or(key);
+    if key.starts_with("npm/") {
+        // npm/{pkg}/tarballs/{name}-{version}.tgz — upstream/ holds the packument.
+        return key.contains("/tarballs/") && filename.ends_with(".tgz");
+    }
+    if key.starts_with("pypi/") {
+        // pypi/{pkg}/{distribution} — dates.json and the .sha256 pins are metadata.
+        return !filename.eq_ignore_ascii_case("dates.json")
+            && !is_checksum_sidecar(filename)
+            && (filename.ends_with(".whl")
+                || filename.ends_with(".tar.gz")
+                || filename.ends_with(".tar.bz2")
+                || filename.ends_with(".egg")
+                || filename.ends_with(".zip"));
+    }
+    if key.starts_with("go/") {
+        // go/{module}/@v/{version}.zip — .mod, .info and .ziphash are metadata.
+        return key.contains("/@v/") && filename.ends_with(".zip");
+    }
+    if key.starts_with("nuget/") {
+        // nuget/flatcontainer/{pkg}/{version}/{pkg}.{version}.nupkg
+        return filename.ends_with(".nupkg");
+    }
+    if key.starts_with("maven/") {
+        // Any artifact; maven-metadata.xml and its checksums are the index.
+        return !filename.starts_with("maven-metadata.xml") && !is_checksum_sidecar(filename);
+    }
+    true
+}
+
+/// Evict proxy-cached artifacts when total size exceeds `max_bytes`.
 ///
 /// Proxy-cached files = files under `rpm/` or `deb/` that:
 /// - have NO corresponding `.nora-meta/` sidecar (hosted packages have one)
@@ -1350,6 +1397,9 @@ fn is_index_file(key: &str) -> bool {
 ///
 /// and every file under `hf/`: the Hugging Face format is pull-through only, with no
 /// hosted files, sidecars or indexes (#579), so a repo named `repodata` is no index.
+///
+/// The package formats in `PROXY_CACHE_PREFIXES` are walked too, but only their
+/// payload (`is_proxy_payload`) counts toward the cap and may be deleted (#1431).
 ///
 /// Eviction order: oldest by mtime first (LRU approximation; immutable files
 /// are never re-written, so mtime ≈ "least recently cached").
@@ -1369,7 +1419,7 @@ async fn evict_proxy_cache(
     let mut proxy_files: Vec<(String, u64, u64)> = Vec::new(); // (key, size, mtime)
     let mut sidecar_covered: HashSet<String> = HashSet::new();
 
-    for prefix in ["rpm/", "deb/", "hf/"] {
+    for prefix in PROXY_CACHE_PREFIXES {
         let entries = match storage.list_with_meta(prefix).await {
             Ok(e) => e,
             Err(e) => {
@@ -1405,6 +1455,11 @@ async fn evict_proxy_cache(
             }
             // Skip index files
             if is_index_file(key) {
+                continue;
+            }
+            // Package formats cache regenerated metadata beside their payload;
+            // only the payload is re-fetchable, so only it is evictable (#1431).
+            if !is_proxy_payload(key) {
                 continue;
             }
             // Skip hosted files (have sidecar)
@@ -3602,6 +3657,64 @@ mod tests {
             .is_ok());
         assert!(storage.get("deb/repo/dists/stable/Release").await.is_ok());
         assert!(storage.get("deb/repo/dists/stable/InRelease").await.is_ok());
+    }
+
+    /// #1431: the package formats count toward the cap, but only their payload
+    /// is evictable — a packument, dates.json, maven-metadata.xml, a `@v/*.mod`
+    /// or a checksum pin cannot be re-derived from what eviction leaves behind.
+    #[tokio::test]
+    async fn test_evict_proxy_cache_package_formats_keep_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+
+        let payload = vec![0u8; 100];
+        let metadata = [
+            "npm/express/upstream/packument.json",
+            "npm/express/tarballs/express-1.0.0.tgz.sha256",
+            "pypi/requests/dates.json",
+            "pypi/requests/requests-2.0.0.whl.sha256",
+            "go/github.com/x/y/@v/v1.0.0.mod",
+            "go/github.com/x/y/@v/v1.0.0.info",
+            "go/github.com/x/y/@v/v1.0.0.ziphash",
+            "nuget/flatcontainer/x/index.json",
+            "maven/org/apache/maven/maven-metadata.xml",
+            "maven/org/apache/maven/maven-metadata.xml.sha256",
+        ];
+        let payloads = [
+            "npm/express/tarballs/express-1.0.0.tgz",
+            "pypi/requests/requests-2.0.0.whl",
+            "go/github.com/x/y/@v/v1.0.0.zip",
+            "nuget/flatcontainer/x/1.0.0/x.1.0.0.nupkg",
+            "maven/org/apache/maven/3.9.0/maven-3.9.0.jar",
+        ];
+        for key in metadata.iter().chain(payloads.iter()) {
+            storage.put(key, &payload).await.unwrap();
+        }
+
+        // Cap = 1 → evict everything evictable; metadata must be immune.
+        let result = evict_proxy_cache(&storage, &test_publish_locks(), 1, false).await;
+        assert_eq!(
+            result.total_bytes,
+            (payloads.len() as u64) * 100,
+            "the cap accounts for the package formats, metadata excluded"
+        );
+        assert_eq!(
+            result.evicted_files,
+            payloads.len(),
+            "every payload evicted, nothing else"
+        );
+        for key in metadata {
+            assert!(
+                storage.get(key).await.is_ok(),
+                "{key} is metadata and must survive eviction"
+            );
+        }
+        for key in payloads {
+            assert!(
+                storage.get(key).await.is_err(),
+                "{key} is a payload and must be evicted"
+            );
+        }
     }
 
     #[tokio::test]
