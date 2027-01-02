@@ -127,6 +127,8 @@ pub struct GcResult {
     pub docker_mark_failed: bool,
     /// Proxy-cache eviction result (#866).
     pub proxy_cache_eviction: ProxyCacheEviction,
+    /// Pinned repo states (#1412), see [`GcResult::add_pinned`].
+    pub pinned: crate::registry::pinned_gc::PinnedStates,
     /// What became of each phase of the pass, in the order they ran.
     pub phases: Vec<PhaseOutcome>,
     /// Report-only prefixes whose listing failed: their file count is not known, not zero.
@@ -141,6 +143,8 @@ pub enum PhaseSkip {
     Listing { prefix: String, detail: String },
     /// The Docker manifest graph could not be read in full: a manifest failed to read or parse.
     IncompleteGraph { key: String },
+    /// The pinned states of some repos could not be checked; those of the others were.
+    Pinned { detail: String },
     /// Turned off by configuration.
     Disabled,
 }
@@ -154,6 +158,7 @@ impl std::fmt::Display for PhaseSkip {
             PhaseSkip::IncompleteGraph { key } => {
                 write!(f, "manifest graph incomplete ({key} could not be read)")
             }
+            PhaseSkip::Pinned { detail } => write!(f, "{detail}"),
             PhaseSkip::Disabled => write!(f, "disabled"),
         }
     }
@@ -198,6 +203,19 @@ impl GcResult {
         self.deleted > 0
             || self.metadata_phantoms_removed > 0
             || self.proxy_cache_eviction.evicted_files > 0
+            || self.pinned.files_removed > 0
+    }
+
+    /// Add the outcome of the phase over pinned repo states, which runs after the others.
+    pub(crate) fn add_pinned(
+        &mut self,
+        (pinned, skipped): (crate::registry::pinned_gc::PinnedStates, Option<PhaseSkip>),
+    ) {
+        self.pinned = pinned;
+        self.phases.push(PhaseOutcome {
+            phase: "pinned-states",
+            skipped,
+        });
     }
 }
 
@@ -438,6 +456,7 @@ pub async fn run_gc(
         stat_failures,
         docker_mark_failed,
         proxy_cache_eviction,
+        pinned: Default::default(),
         phases,
         uncounted,
     }
@@ -1501,6 +1520,7 @@ mod tests {
             stat_failures: 0,
             docker_mark_failed: false,
             proxy_cache_eviction: ProxyCacheEviction::default(),
+            pinned: Default::default(),
             phases: vec![],
             uncounted: vec![],
         };

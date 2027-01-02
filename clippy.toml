@@ -15,6 +15,7 @@ type-complexity-threshold = 300
 disallowed-methods = [
   { path = "nora::storage::Storage::put", reason = "the UI is read-only browse" },
   { path = "nora::storage::Storage::delete", reason = "the UI is read-only browse" },
+  { path = "nora::storage::Storage::delete_durable", reason = "the UI is read-only browse" },
   { path = "nora::storage::Storage::copy", reason = "the UI is read-only browse" },
   { path = "nora::storage::Storage::put_from_path", reason = "the UI is read-only browse" },
   { path = "nora::storage::Storage::put_from_path_if_absent", reason = "the UI is read-only browse" },

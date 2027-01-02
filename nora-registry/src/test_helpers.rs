@@ -501,6 +501,7 @@ fn build_context_full(
         maintenance,
         cache_writes: crate::cache_writes::CacheWrites::default(),
         nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
+        pins: Arc::default(),
     };
 
     // Build router identical to run_server() but without TcpListener / rate-limiting
@@ -855,6 +856,8 @@ struct Faults {
     /// Key suffixes whose writes fail.
     writes: Vec<String>,
     deletes: Vec<String>,
+    /// Keys whose durable removal reports success and removes nothing.
+    lost_deletes: Vec<String>,
     /// Key suffixes `stat` cannot answer for.
     stats: Vec<String>,
     /// Key suffixes whose writes land but report a failure.
@@ -1008,6 +1011,12 @@ impl StorageOutage {
     /// every read answer.
     pub fn fail_writes_of(&self, suffix: &str) {
         self.faults().writes.push(suffix.to_string());
+    }
+
+    /// Make the durable removal of `key` report success and leave the object, as a store whose
+    /// answer comes before the removal does.
+    pub fn lose_delete_of(&self, key: &str) {
+        self.faults().lost_deletes.push(key.to_string());
     }
 
     pub fn fail_delete_of(&self, key: &str) {
@@ -1278,6 +1287,18 @@ impl crate::storage::StorageBackend for OutageBackend {
             return Err(network_error());
         }
         self.inner.delete(key).await
+    }
+
+    async fn delete_durable(&self, key: &str) -> crate::storage::Result<()> {
+        self.outage.wait_answer().await;
+        self.check()?;
+        if self.outage.faults().deletes.iter().any(|k| k == key) {
+            return Err(network_error());
+        }
+        if self.outage.faults().lost_deletes.iter().any(|k| k == key) {
+            return Ok(());
+        }
+        self.inner.delete_durable(key).await
     }
 
     async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {

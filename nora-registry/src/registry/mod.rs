@@ -18,6 +18,7 @@ mod maven;
 pub(crate) mod maven_origin;
 pub(crate) mod npm;
 pub(crate) mod nuget;
+pub(crate) mod pinned_gc;
 pub(crate) mod pub_dart;
 mod pypi;
 pub(crate) mod range;

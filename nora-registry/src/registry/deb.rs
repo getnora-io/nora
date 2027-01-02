@@ -29,7 +29,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::UpstreamAuth;
-use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::repo_pin::{self, IndexFiles, Kept, RepoPath, Sha256Hex, UnclearIndex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -798,24 +798,6 @@ impl ByHash {
     }
 }
 
-struct InReleaseAt<'a> {
-    repo: &'a str,
-    path: &'a str,
-}
-
-impl KeptIndex for InReleaseAt<'_> {
-    fn key(&self, digest: &Sha256Hex) -> String {
-        format!(
-            "deb/{}/{META_DIR}/inrelease/{digest}/{}",
-            self.repo, self.path
-        )
-    }
-
-    fn location(&self, digest: &Sha256Hex) -> String {
-        format!("/deb/{}/@sha256:{digest}/{}", self.repo, self.path)
-    }
-}
-
 struct Release {
     acquire_by_hash: bool,
     /// The sha256 each name is listed with; `None` for a name listed with two different ones.
@@ -902,16 +884,120 @@ struct Listed {
     acquire_by_hash: bool,
 }
 
+impl Listed {
+    /// What the kept `InRelease` `body` lists under `name`, the rest of `path` below it.
+    fn of(repo: &str, path: &str, name: &str, body: &[u8]) -> Result<Option<Self>, StatusCode> {
+        let Some(mut release) = Release::parse(body) else {
+            tracing::warn!(repo = %repo, path = %path, "deb: a pinned InRelease has broken armor and lists nothing");
+            return Err(StatusCode::BAD_GATEWAY);
+        };
+        let Some(listed) = release.sha256.remove(name) else {
+            return Ok(None);
+        };
+        let Some(sha256) = listed else {
+            tracing::warn!(repo = %repo, path = %path, "deb: a pinned InRelease lists this file with two different sha256");
+            return Err(StatusCode::BAD_GATEWAY);
+        };
+        Ok(Some(Self {
+            by_hash: by_hash_path(path, &sha256),
+            sha256,
+            acquire_by_hash: release.acquire_by_hash,
+        }))
+    }
+}
+
+/// The by-hash name of the file at `path` in its directory.
+fn by_hash_path(path: &str, sha256: &Sha256Hex) -> String {
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    match dir {
+        "" => format!("by-hash/SHA256/{sha256}"),
+        dir => format!("{dir}/by-hash/SHA256/{sha256}"),
+    }
+}
+
+/// The files the `InRelease` or `Release` at `index_path` of `repo` names, as storage keys, for
+/// the removal of those no index names any more: what cannot be told for certain is an error.
+/// A file is held under its by-hash key and under its own name, in every hash section.
+pub(crate) fn index_files(
+    repo: &str,
+    index_path: &str,
+    body: &[u8],
+) -> Result<IndexFiles, UnclearIndex> {
+    use UnclearIndex::Shape;
+    let text = std::str::from_utf8(body)?;
+    let text = signed_text(text).ok_or_else(|| Shape("the signature armor is broken".into()))?;
+    let (dir, _) = index_path.split_at(index_path.rfind('/').map_or(0, |at| at + 1));
+    let mut files = IndexFiles::default();
+    let mut sha256_of: BTreeMap<String, Sha256Hex> = BTreeMap::new();
+    // The hash section being read, and whether it is the SHA256 one.
+    let mut section = None;
+    for line in text.lines() {
+        let Some(entry) = line.strip_prefix([' ', '\t']) else {
+            section = None;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (field, value) = line
+                .split_once(':')
+                .ok_or_else(|| Shape(format!("the line {line:?} is no field")))?;
+            section = ["MD5Sum", "SHA1", "SHA256", "SHA512"]
+                .into_iter()
+                .find(|hash| field.eq_ignore_ascii_case(hash))
+                .map(|hash| hash == "SHA256");
+            if section.is_some() && !value.trim().is_empty() {
+                return Err(Shape(format!("{field} has a value on its own line")));
+            }
+            continue;
+        };
+        let Some(is_sha256) = section else { continue };
+        let parts: Vec<&str> = entry.split_whitespace().collect();
+        let (hex, name) = match parts[..] {
+            [hex, size, name] if size.parse::<u64>().is_ok() => (hex, name),
+            _ => {
+                return Err(Shape(format!(
+                    "the entry {:?} cannot be read",
+                    entry.trim()
+                )))
+            }
+        };
+        // `./Packages`, as flat repos write it, is the file `Packages`.
+        let name: Vec<&str> = name.split('/').filter(|s| *s != ".").collect();
+        if name.is_empty() || name.iter().any(|s| s.is_empty() || *s == "..") {
+            return Err(Shape(format!(
+                "the entry {:?} names no file below",
+                entry.trim()
+            )));
+        }
+        let path = format!("{dir}{}", name.join("/"));
+        files.held.insert(package_key(repo, &path));
+        if !is_sha256 {
+            continue;
+        }
+        let sha256 = Sha256Hex::parse(hex)
+            .ok_or_else(|| Shape(format!("the sha256 of {path} is not 64 hex digits")))?;
+        let key = package_key(repo, &by_hash_path(&path, &sha256));
+        if sha256_of
+            .insert(path.clone(), sha256.clone())
+            .is_some_and(|other| other != sha256)
+        {
+            return Err(Shape(format!("{path} is listed with two different sha256")));
+        }
+        files.held.insert(key.clone());
+        files.removable.insert(key);
+    }
+    Ok(files)
+}
+
 enum Pinned {
     InRelease,
-    Detached,
+    NotKept,
     Listed(Listed),
     Live,
 }
 
 impl Pinned {
     async fn resolve(
-        storage: &crate::storage::Storage,
+        state: &AppState,
         repo: &str,
         digest: &Sha256Hex,
         path: &str,
@@ -921,44 +1007,39 @@ impl Pinned {
             ProxiedFile::InRelease => return Ok(Self::InRelease),
             ProxiedFile::Metadata => {}
         }
-        let file_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let splits = path.match_indices('/').rev().map(|(at, _)| Some(at));
-        for split in splits.chain([None]) {
-            let (dir, name) = match split {
-                Some(at) => (&path[..=at], &path[at + 1..]),
-                None => ("", path),
-            };
-            let index = InReleaseAt {
-                repo,
-                path: &format!("{dir}{INRELEASE}"),
-            };
-            let Some(body) = repo_pin::read_kept(storage, "deb", &index, digest).await? else {
-                continue;
-            };
-            let Some(mut release) = Release::parse(&body) else {
-                tracing::warn!(repo = %repo, path = %path, "deb: a pinned InRelease has broken armor and lists nothing");
-                return Err(StatusCode::BAD_GATEWAY.into_response());
-            };
-            if let Some(listed) = release.sha256.remove(name) {
-                let Some(sha256) = listed else {
-                    tracing::warn!(repo = %repo, path = %path, "deb: a pinned InRelease lists this file with two different sha256");
-                    return Err(StatusCode::BAD_GATEWAY.into_response());
+        // The live copies of every directory above, then the retired ones: a state that is live is
+        // found with no read of a retired one.
+        let mut kept_above = false;
+        for retired in [false, true] {
+            let dirs = path.rmatch_indices('/').map(|(at, _)| at + 1);
+            for end in dirs.chain([0]) {
+                let (dir, name) = path.split_at(end);
+                let kept = Kept::deb(repo, digest, &format!("{dir}{INRELEASE}"));
+                let body = if retired {
+                    repo_pin::read_retired(state, &kept).await?
+                } else {
+                    repo_pin::read_live(state, &kept).await?
                 };
-                return Ok(Self::Listed(Listed {
-                    by_hash: match file_dir {
-                        "" => format!("by-hash/SHA256/{sha256}"),
-                        dir => format!("{dir}/by-hash/SHA256/{sha256}"),
-                    },
-                    sha256,
-                    acquire_by_hash: release.acquire_by_hash,
-                }));
+                let Some(body) = body else { continue };
+                kept_above = true;
+                if let Some(listed) =
+                    Listed::of(repo, path, name, &body).map_err(StatusCode::into_response)?
+                {
+                    return Ok(Self::Listed(listed));
+                }
             }
         }
         // A `Release` no kept `InRelease` lists is the detached one beside it, which no pin keeps.
         if matches!(path.rsplit('/').next(), Some("Release" | "Release.gpg")) {
-            return Ok(Self::Detached);
+            return Ok(Self::NotKept);
         }
-        Ok(Self::Live)
+        // With no index kept above, this names a state NORA does not hold, or holds no more: the
+        // file of today is not an answer to it.
+        Ok(if kept_above {
+            Self::Live
+        } else {
+            Self::NotKept
+        })
     }
 }
 
@@ -972,16 +1053,15 @@ async fn pinned_get(
     if !proxied_path_ok(repo, path) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match Pinned::resolve(&state.storage, repo, digest, path).await {
+    match Pinned::resolve(state, repo, digest, path).await {
         Ok(Pinned::InRelease) => {
-            let index = InReleaseAt { repo, path };
-            match repo_pin::read_kept(&state.storage, "deb", &index, digest).await {
+            match repo_pin::read_kept(state, &Kept::deb(repo, digest, path)).await {
                 Ok(Some(body)) => repo_pin::immutable_response(content_type(path), body),
                 Ok(None) => StatusCode::NOT_FOUND.into_response(),
                 Err(response) => response,
             }
         }
-        Ok(Pinned::Detached) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Pinned::NotKept) => StatusCode::NOT_FOUND.into_response(),
         Ok(Pinned::Listed(listed)) => listed_get(state, repo, entry, path, listed).await,
         Ok(Pinned::Live) => proxied_get(state, repo, entry, path).await,
         Err(response) => response,
@@ -1023,12 +1103,13 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let asked = std::time::Instant::now();
     match ProxiedFile::of(path) {
         ProxiedFile::Package => file.package(state.config.deb.max_file_size).await,
         ProxiedFile::InRelease => match file.served_metadata(state.config.deb.metadata_ttl).await {
             Ok(served) => {
-                let index = InReleaseAt { repo, path };
-                repo_pin::keep(&state.storage, "deb", &index, served, content_type(path)).await
+                let index = |digest: &Sha256Hex| Kept::deb(repo, digest, path);
+                repo_pin::keep(state, index, served, content_type(path), asked).await
             }
             Err(response) => response,
         },
@@ -1242,32 +1323,27 @@ async fn pinned_head(
     if !proxied_path_ok(repo, path) {
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
-    Ok(
-        match Pinned::resolve(&state.storage, repo, digest, path).await? {
-            Pinned::InRelease => {
-                let index = InReleaseAt { repo, path };
-                Some(
-                    repo_pin::head_kept(&state.storage, "deb", &index, digest, content_type(path))
-                        .await,
-                )
-            }
-            Pinned::Detached => Some(StatusCode::NOT_FOUND.into_response()),
-            Pinned::Listed(listed) => {
-                // The by-hash copy counts only with the listed bytes, as for GET.
-                let stored = state
-                    .storage
-                    .get(&package_key(repo, &listed.by_hash))
-                    .await
-                    .ok()
-                    .filter(|body| Sha256Hex::of(body) == listed.sha256);
-                Some(head_response(
-                    stored.map(|body| body.len() as u64),
-                    content_type(path),
-                ))
-            }
-            Pinned::Live => None,
-        },
-    )
+    Ok(match Pinned::resolve(state, repo, digest, path).await? {
+        Pinned::InRelease => {
+            let kept = Kept::deb(repo, digest, path);
+            Some(repo_pin::head_kept(state, &kept, content_type(path)).await)
+        }
+        Pinned::NotKept => Some(StatusCode::NOT_FOUND.into_response()),
+        Pinned::Listed(listed) => {
+            // The by-hash copy counts only with the listed bytes, as for GET.
+            let stored = state
+                .storage
+                .get(&package_key(repo, &listed.by_hash))
+                .await
+                .ok()
+                .filter(|body| Sha256Hex::of(body) == listed.sha256);
+            Some(head_response(
+                stored.map(|body| body.len() as u64),
+                content_type(path),
+            ))
+        }
+        Pinned::Live => None,
+    })
 }
 
 async fn delete_package(

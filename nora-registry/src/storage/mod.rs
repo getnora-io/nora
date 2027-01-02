@@ -289,6 +289,15 @@ pub trait StorageBackend: Send + Sync {
     /// The recorded pin for `key` without reading the bytes.
     async fn pin(&self, key: &str) -> Option<String>;
     async fn delete(&self, key: &str) -> Result<()>;
+    /// Delete `key` so that it does not come back after a power loss: on the local disk the
+    /// directory the name was in is fsync'd. No object at `key` is no error, and the removal an
+    /// earlier call may not have made durable is made so now.
+    async fn delete_durable(&self, key: &str) -> Result<()> {
+        match self.delete(key).await {
+            Err(StorageError::NotFound) => Ok(()),
+            other => other,
+        }
+    }
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
     async fn stat(&self, key: &str) -> Option<FileMeta>;
     /// The size/mtime of exactly the object a listing names `key`, never of another physical
@@ -662,6 +671,16 @@ impl Storage {
                 Err(e)
             }
         }
+    }
+
+    /// Delete `key` durably; a missing one is no error ([`StorageBackend::delete_durable`]).
+    pub async fn delete_durable(&self, key: &str) -> Result<()> {
+        validate_storage_key(key)?;
+        let result = self.inner.delete_durable(key).await;
+        STORAGE_OPERATIONS
+            .with_label_values(&["delete", if result.is_ok() { "ok" } else { "error" }])
+            .inc();
+        result
     }
 
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>> {
@@ -2032,6 +2051,7 @@ mod tests {
     const KEY_METHODS: &[&str] = &[
         "copy",
         "delete",
+        "delete_durable",
         "get",
         "get_range",
         "get_reader",
@@ -2084,6 +2104,7 @@ mod tests {
                     ("get_reader", refused(&s.get_reader(key).await)),
                     ("get_range", refused(&s.get_range(key, 0, 0).await)),
                     ("delete", refused(&s.delete(key).await)),
+                    ("delete_durable", refused(&s.delete_durable(key).await)),
                     ("repin", refused(&s.repin(key, "00", false).await)),
                     (
                         "put_from_path",

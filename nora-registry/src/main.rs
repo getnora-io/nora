@@ -309,6 +309,17 @@ fn gc_done_line(result: &gc::GcResult, dry_run: bool) -> String {
             result.skipped_recent
         )
     };
+    let pinned = &result.pinned;
+    if *pinned != registry::pinned_gc::PinnedStates::default() {
+        line.push_str(&format!(
+            ", pinned states{}: {} retired, {} expired, {} files removed ({} bytes)",
+            if dry_run { " (would be)" } else { "" },
+            pinned.retired,
+            pinned.expired,
+            pinned.files_removed,
+            pinned.bytes_freed
+        ));
+    }
     let skipped: Vec<String> = result
         .failed_phases()
         .map(|(phase, why)| format!("{phase} ({why})"))
@@ -534,6 +545,8 @@ pub struct AppState {
     pub upload_sessions: Arc<RwLock<HashMap<String, registry::docker::UploadSession>>>,
     /// Per-key publish locks for TOCTOU protection (immutable releases)
     publish_locks: PublishLocks,
+    /// What this process knows of the pinned repo states it serves (#1412).
+    pub(crate) pins: Arc<registry::repo_pin::Pins>,
     /// Hot-reloadable curation config (swapped atomically on SIGHUP).
     pub reloadable: Arc<ArcSwap<ReloadableConfig>>,
     /// Per-IP failed auth attempt tracker for brute-force protection
@@ -2463,7 +2476,7 @@ async fn run(
             let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
             // Grace applies to manual GC too: `nora gc --apply` is often run while
             // traffic is live, when in-flight pushes are most likely (#584).
-            let result = gc::run_gc(
+            let mut result = gc::run_gc(
                 &storage,
                 &cli_publish_locks,
                 dry_run,
@@ -2472,6 +2485,21 @@ async fn run(
                 config.gc.proxy_cache_max_bytes,
             )
             .await;
+            // A server over this store records the uses in its own memory and takes its own
+            // locks, so this command only shows what the server's GC would do.
+            result.add_pinned(
+                registry::pinned_gc::run(
+                    registry::repo_pin::PinStore {
+                        storage: &storage,
+                        locks: &cli_publish_locks,
+                        pins: &Default::default(),
+                    },
+                    &registry::pinned_gc::repos(&config),
+                    registry::pinned_gc::Policy::of(&config.gc),
+                    true,
+                )
+                .await,
+            );
             println!("GC Summary{}:", if dry_run { " (dry-run)" } else { "" });
             println!("  Candidates:       {}", result.total_candidates);
             println!("  Orphaned:          {}", result.orphaned);
@@ -2507,6 +2535,13 @@ async fn run(
                 println!(
                     "  Proxy cache:       {} bytes total, {} files evicted, {} bytes freed",
                     e.total_bytes, e.evicted_files, e.bytes_freed
+                );
+            }
+            if result.pinned != registry::pinned_gc::PinnedStates::default() {
+                let p = &result.pinned;
+                println!(
+                    "  Pinned states:     {} to retire, {} to expire, {} files ({} bytes) to remove — done by the server's GC only",
+                    p.retired, p.expired, p.files_removed, p.bytes_freed
                 );
             }
             if !result.uncovered.is_empty() {
@@ -3959,6 +3994,7 @@ async fn run_server(
         maintenance,
         cache_writes: cache_writes::CacheWrites::default(),
         nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
+        pins: Arc::default(),
     };
 
     // Initialize circuit breaker gauge to 0 (Closed) for every breaker key (#441)
@@ -3983,6 +4019,14 @@ async fn run_server(
         registry::docker::pull_stats_flush_loop(
             flush_state.clone(),
             registry::docker::PULL_STATS_FLUSH_INTERVAL,
+        )
+    }));
+
+    let pins_state = state.clone();
+    scheduler_handles.push(state.tasks.spawn("pinned_uses", move || {
+        registry::repo_pin::record_owed_loop(
+            pins_state.clone(),
+            registry::repo_pin::RECORD_OWED_INTERVAL,
         )
     }));
 
@@ -4054,6 +4098,9 @@ async fn run_server(
         let npm_is_proxy = !state.config.npm.upstream_urls().is_empty();
         let proxy_cache_max_bytes = state.config.gc.proxy_cache_max_bytes;
         let repo_index = state.repo_index.clone();
+        let pins = Arc::clone(&state.pins);
+        let pinned_repos = Arc::new(registry::pinned_gc::repos(&state.config));
+        let pinned_policy = registry::pinned_gc::Policy::of(&state.config.gc);
         cleanup_passes.push(cleanup::CleanupPass {
             name: "gc",
             interval: std::time::Duration::from_secs(state.config.gc.interval),
@@ -4061,9 +4108,11 @@ async fn run_server(
                 let storage = storage.clone();
                 let publish_locks = publish_locks.clone();
                 let repo_index = repo_index.clone();
+                let pins = Arc::clone(&pins);
+                let pinned_repos = Arc::clone(&pinned_repos);
                 async move {
                     info!("GC scheduler: starting periodic run");
-                    let result = gc_pass(
+                    let mut result = gc_pass(
                         &storage,
                         &publish_locks,
                         &repo_index,
@@ -4073,6 +4122,15 @@ async fn run_server(
                         proxy_cache_max_bytes,
                     )
                     .await;
+                    let store = registry::repo_pin::PinStore {
+                        storage: &storage,
+                        locks: &publish_locks,
+                        pins: &pins,
+                    };
+                    result.add_pinned(
+                        registry::pinned_gc::run(store, &pinned_repos, pinned_policy, dry_run)
+                            .await,
+                    );
                     let line = gc_done_line(&result, dry_run);
                     if result.incomplete() || !result.uncounted.is_empty() {
                         warn!("{line}");
@@ -4589,7 +4647,13 @@ mod background_task_tests {
     const SOURCE: &str = include_str!("main.rs");
 
     /// The tasks the server runs, by the name they are supervised under.
-    const SUPERVISED: [&str; 4] = ["cleanup", "maintenance", "pull_stats", "sighup"];
+    const SUPERVISED: [&str; 5] = [
+        "cleanup",
+        "maintenance",
+        "pinned_uses",
+        "pull_stats",
+        "sighup",
+    ];
 
     /// Spawns in that code that are not long-lived, by the function they are in: the task of
     /// one connection, which ends with it, and the temp-file sweep of every tenth maintenance
@@ -6639,6 +6703,7 @@ mod cleanup_pass_tests {
                 bytes_freed: 4_096,
                 skipped: None,
             },
+            pinned: Default::default(),
             phases: Vec::new(),
             uncounted: Vec::new(),
         };
@@ -6682,6 +6747,7 @@ mod cleanup_pass_tests {
             stat_failures: 0,
             docker_mark_failed: false,
             proxy_cache_eviction: gc::ProxyCacheEviction::default(),
+            pinned: Default::default(),
             phases: vec![gc::PhaseOutcome {
                 phase: "proxy-cache",
                 skipped: Some(gc::PhaseSkip::Disabled),
