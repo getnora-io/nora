@@ -334,6 +334,40 @@ fn refused_without_userinfo(config_text: &str, why: &str) {
     }
 }
 
+#[test]
+fn a_proxies_pattern_that_takes_a_hosted_repo_stops_with_ex_config() {
+    for (format, table) in [("rpm", "NORA_RPM_PROXIES"), ("deb", "NORA_DEB_PROXIES")] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let record = data.join(format!("{format}/build-1/.nora-meta/pkg.{format}.json"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        let start = |proxies: &str| {
+            let envs = [
+                ("NORA_REGISTRIES_ENABLE", format),
+                ("NORA_STORAGE_PATH", data.to_str().unwrap()),
+                (table, proxies),
+            ];
+            common::start(dir.path(), &envs)
+        };
+
+        let pattern = "build-*=https://up.example/{repo}";
+        match start(pattern) {
+            common::Started::Exited(code, stderr) => {
+                assert_eq!(code, Some(78), "{stderr}");
+                for named in [&format!("[{format}.proxies]"), "\"build-*\"", "build-1"] {
+                    assert!(stderr.contains(named), "{named}: {stderr}");
+                }
+            }
+            common::Started::Serving(_) => panic!("{format}: served over a hosted repo"),
+        }
+        let with_exact = format!("{pattern},build-1=https://up.example/build-1");
+        if let common::Started::Exited(code, stderr) = start(&with_exact) {
+            panic!("{format}: exited with {code:?}: {stderr}");
+        }
+    }
+}
+
 /// #1210: NuGet push needs authentication. With push on and authentication off NORA does not
 /// start: it stops with EX_CONFIG and names the setting, rather than take packages from anyone.
 #[test]
