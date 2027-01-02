@@ -2062,10 +2062,18 @@ pub(crate) async fn read_validators(storage: &crate::Storage, key: &str) -> Opti
 }
 
 /// Persist upstream validators next to `key`. Written AFTER the body so a
-/// sidecar never advertises freshness for a body that is not there. A no-op
-/// when there is nothing to store.
+/// sidecar never advertises freshness for a body that is not there. With nothing
+/// to store, validators already there are removed: they are of the body before,
+/// and would confirm this one. A sidecar that names none stays: npm dates a copy
+/// by an emptied one.
 pub(crate) async fn write_validators(storage: &crate::Storage, key: &str, v: &Validators) {
     if !v.is_some() {
+        let held = read_validators(storage, key).await;
+        if held.is_some_and(|held| held.is_some()) {
+            if let Err(e) = storage.delete(&validators_key(key)).await {
+                tracing::warn!(key = %key, error = ?e, "failed to remove validator sidecar");
+            }
+        }
         return;
     }
     if let Ok(data) = serde_json::to_vec(v) {
@@ -5642,6 +5650,162 @@ mod repo_proxy_upstream_429 {
             }
         }
         assert!(logged, "the rate limit is logged");
+    }
+}
+
+/// The validators beside a stored copy are that copy's: a new body the upstream sent without any
+/// must not be confirmed by those of the body before it.
+#[cfg(test)]
+mod validators_of_the_body_before {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::config::Config;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A format that revalidates its metadata, the request for a document, and the document as
+    /// its upstream has it at version `v`.
+    struct Format {
+        name: &'static str,
+        path: &'static str,
+        document: fn(&str) -> String,
+    }
+
+    /// Every format below proxies `up`, revalidates, and holds its copies past their TTL.
+    fn configure(cfg: &mut Config, up: &str) {
+        macro_rules! proxied {
+            ($($section:ident),+) => {$(
+                cfg.$section.enabled = true;
+                cfg.$section.proxy = Some(up.to_string());
+                cfg.$section.metadata_ttl = 0;
+                cfg.$section.revalidate = true;
+            )+};
+        }
+        proxied!(gems, pub_dart, conan, nuget, ansible);
+    }
+
+    const FORMATS: &[Format] = &[
+        Format {
+            name: "gems",
+            path: "/gems/info/rails",
+            document: |v| format!("---\n{v} |checksum:abc\n"),
+        },
+        Format {
+            name: "pub",
+            path: "/pub/api/packages/http",
+            document: |v| format!(r#"{{"name":"http","versions":[{{"version":"{v}"}}]}}"#),
+        },
+        Format {
+            name: "conan",
+            path: "/conan/v2/conans/zlib/1.3/_/_/latest",
+            document: |v| format!(r#"{{"revision":"{v}"}}"#),
+        },
+        Format {
+            name: "nuget versions",
+            path: "/nuget/v3/flatcontainer/probe/index.json",
+            document: |v| format!(r#"{{"versions":["{v}"]}}"#),
+        },
+        Format {
+            name: "nuget registration",
+            path: "/nuget/v3/registration/probe/index.json",
+            document: |v| format!(r#"{{"items":[],"version":"{v}"}}"#),
+        },
+        Format {
+            name: "ansible",
+            path: "/ansible/v3/collections/community/general/",
+            document: |v| format!(r#"{{"name":"general","version":"{v}"}}"#),
+        },
+    ];
+
+    /// One request, and its cache write finished. A NuGet registration is sent gzipped.
+    async fn get(ctx: &TestContext, path: &str) -> (StatusCode, String) {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        let status = resp.status();
+        let sent = body_bytes(resp).await;
+        let mut body = String::new();
+        if sent.starts_with(&[0x1f, 0x8b]) {
+            let mut plain = flate2::read::GzDecoder::new(&sent[..]);
+            std::io::Read::read_to_string(&mut plain, &mut body).unwrap();
+        } else {
+            body = String::from_utf8_lossy(&sent).into_owned();
+        }
+        ctx.state.cache_writes.settled().await;
+        (status, body)
+    }
+
+    /// Only validators of a body go. An emptied sidecar stays: npm dates its copy by it, and with
+    /// none the copy would look older than it is known to be. So does what is no sidecar at all.
+    #[tokio::test]
+    async fn are_all_that_is_removed() {
+        use crate::registry::{validators_key, write_validators, Validators};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::Storage::new_local(dir.path().to_str().unwrap());
+        let none = Validators {
+            checked: Some(1),
+            ..Validators::default()
+        };
+        for (held, stays) in [
+            ("{}", true),
+            ("---\n1.0.0 |checksum:abc\n", true),
+            (r#"{"etag":"one"}"#, false),
+            (
+                r#"{"last_modified":"Fri, 01 Jan 2027 00:00:00 GMT"}"#,
+                false,
+            ),
+        ] {
+            let sidecar = validators_key("a/document");
+            storage.put(&sidecar, held.as_bytes()).await.unwrap();
+            write_validators(&storage, "a/document", &none).await;
+            assert_eq!(storage.stat(&sidecar).await.is_some(), stays, "{held}");
+        }
+    }
+
+    /// The upstream sends `1.0.0` with an ETag, then `2.0.0` without one, then is back at
+    /// `1.0.0` with the first ETag and answers `304` to whoever names it. NORA holds `2.0.0` and
+    /// has nothing to name: it gets `1.0.0`, and never a `304` that would keep `2.0.0`.
+    #[tokio::test]
+    async fn do_not_confirm_the_body_after_it() {
+        let up = MockServer::start().await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| configure(cfg, &uri));
+        let mut wrong = Vec::new();
+        for f in FORMATS {
+            let v1 = ResponseTemplate::new(200)
+                .set_body_string((f.document)("1.0.0"))
+                .insert_header("ETag", "\"one\"");
+            let v2 = ResponseTemplate::new(200).set_body_string((f.document)("2.0.0"));
+            for (answer, version) in [(v1.clone(), "1.0.0"), (v2, "2.0.0")] {
+                up.reset().await;
+                Mock::given(method("GET"))
+                    .respond_with(answer)
+                    .mount(&up)
+                    .await;
+                let (status, body) = get(&ctx, f.path).await;
+                if status != StatusCode::OK || !body.contains(version) {
+                    wrong.push(format!("{}: {version}: {status} {body:?}", f.name));
+                }
+            }
+            up.reset().await;
+            Mock::given(method("GET"))
+                .and(header("if-none-match", "\"one\""))
+                .respond_with(ResponseTemplate::new(304))
+                .with_priority(1)
+                .mount(&up)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(v1)
+                .with_priority(2)
+                .mount(&up)
+                .await;
+            let (status, body) = get(&ctx, f.path).await;
+            if status != StatusCode::OK || !body.contains("1.0.0") {
+                wrong.push(format!("{}: back at 1.0.0: {status} {body:?}", f.name));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
 
