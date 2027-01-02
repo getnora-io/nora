@@ -31,6 +31,8 @@ pub struct RetentionRule {
     /// Glob patterns that protect versions from deletion
     #[serde(default)]
     pub exclude_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_empty: bool,
 }
 
 /// Retention policies configuration.

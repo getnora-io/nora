@@ -14,6 +14,7 @@ const READS: &[&str] = &[
     "get_range",
     "list",
     "list_internal",
+    "list_internal_as_read",
     "list_with_meta",
     "list_with_meta_as_read",
     "stat",
