@@ -1,8 +1,8 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-//! A temp file an upstream body is written into and hashed as it comes; Docker responses read it
-//! as it grows.
+//! A temp file an upstream body is written into and hashed as it comes; a response can read it as
+//! it grows.
 
 use crate::registry::{ProxyError, TempFileGuard};
 use axum::body::Bytes;
@@ -68,10 +68,13 @@ pub(crate) enum Unspooled {
     Disk(std::io::Error),
 }
 
+/// Write the body of `response` into `file` and hand back its sha-256. With `progress`, each chunk
+/// is flushed before it is counted there, so a follower never reads past what is on disk.
 pub(crate) async fn write_spool(
     mut response: reqwest::Response,
     mut file: tokio::fs::File,
     limit: u64,
+    progress: Option<&tokio::sync::watch::Sender<SpoolStatus>>,
 ) -> Result<String, Unspooled> {
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
@@ -84,6 +87,10 @@ pub(crate) async fn write_spool(
         }
         hasher.update(&chunk);
         file.write_all(&chunk).await.map_err(Unspooled::Disk)?;
+        if let Some(progress) = progress {
+            file.flush().await.map_err(Unspooled::Disk)?;
+            progress.send_modify(|s| s.written = written);
+        }
     }
     // put_from_path commits by rename on the local backend: the bytes reach the disk first.
     file.sync_all().await.map_err(Unspooled::Disk)?;

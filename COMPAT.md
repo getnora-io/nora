@@ -186,9 +186,11 @@ github = "https://github.com"
 ```
 
 `GET /raw/hashicorp/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip` is fetched on a miss from
-`https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`, stored with
-its sha-256 pin, and served as a stored file is (ETag, `If-None-Match`, `Range`, streamed pin
-check). A path below the base URL's own path keeps that path; no query string is sent.
+`https://releases.hashicorp.com/terraform/1.16.1/terraform_1.16.1_linux_amd64.zip`. The first
+request gets the file as it comes from the upstream, while NORA writes it and then stores it with
+its sha-256 pin; that response has no `ETag`, because the hash is known only at the end. Later
+requests get the stored file (ETag, `If-None-Match`, `Range`, streamed pin check). A path below
+the base URL's own path keeps that path; no query string is sent.
 
 Measured with curl 7.88.1 and GNU Wget 1.21.3 against a fixture upstream on local storage (an
 HTTP server that logs each request with its `Range` and conditional headers, and redirects a
@@ -207,10 +209,11 @@ release path to a second host name), `raw.max_file_size` 1 MiB. With both client
   200 and the file, no `Location`. Without that entry the redirect is refused: 502, one upstream
   `GET`, nothing stored, a warning naming the refused host.
 
-With curl 7.88.1 and `github = "https://github.com"`, a GitHub release asset
+With curl 8.14.1 and `github = "https://github.com"`, a GitHub release asset
 (`/raw/github/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz.sha256`,
-which GitHub redirects to its asset host): 200 with the 114-byte file and its sha-256 `ETag`; the
-second `GET` is the same file from storage.
+which GitHub redirects to its asset host): `HEAD` before the first `GET` is 200 with
+`Content-Length: 114` and no `ETag`, and stores nothing; the first `GET` is 200 with the 114-byte
+file and no `ETag`; the second `GET` is the same file from storage, with its sha-256 `ETag`.
 
 - A prefix is the first path segment after `/raw/`: not empty, ASCII, without `/`, not starting
   with `.`, and not `-`. Any other key stops the start.
@@ -219,32 +222,47 @@ second `GET` is the same file from storage.
 - Redirects are followed (GitHub release assets redirect to another host); the client gets the
   file, never the `Location`. As for every upstream, a hop to an inside address that the
   operator did not name is refused with 502 (#1379).
-- `raw.max_file_size` applies: a larger upstream file is answered 413 and not stored.
-  `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds one download.
+- `raw.max_file_size` applies: an upstream file that declares a larger length is answered 413. A
+  file that declares none is cut off when it passes the limit: the body of the first response ends
+  early. Neither is stored.
+- `raw.proxy_timeout` (seconds, default 120, `NORA_RAW_PROXY_TIMEOUT`) bounds one download, its
+  body included, so a large file on a slow link needs a larger value. When a download breaks off,
+  the body of the first response ends early, and nothing is stored or recorded; the next request
+  downloads the file from its start.
+- Once the upstream has answered, a client that goes away does not stop the download: the file is
+  stored, and the next request gets the stored file. A stop of the server waits for the download as
+  for every cache write.
+- A `Range` request for a file not stored waits for the whole download, then gets its range of the
+  stored file.
 - An upstream 404 is 404; an upstream failure is 502, 503 while the prefix's circuit breaker is
   open (each prefix has its own), 429 with `Retry-After` when the upstream rate-limits.
 - `PUT` under a prefix answers 409. `DELETE` removes the stored copy, so the next `GET` fetches the
-  file again; `DELETE` of a file not stored is 404. `HEAD` answers from storage only: a file not
-  fetched yet is 404.
+  file again; `DELETE` of a file not stored is 404.
+- `HEAD` of a file not stored asks the upstream with a `HEAD`: 200 with the `Content-Length` the
+  upstream declares, if any, and the `Content-Type` a `GET` has, without an `ETag`. Nothing is
+  stored. An upstream failure, or a declared length above `raw.max_file_size`, is answered as for a
+  `GET`. `HEAD` of a stored file asks no upstream.
 - A path keeps the sha-256 of its first download in an internal record. A later download whose
   sha-256 differs (after a `DELETE`, the upstream replaced the file) is answered 502 with both
-  hashes and the clear step, logged as an error, and not stored. `DELETE` leaves the record.
+  hashes and the clear step, logged as an error, and not stored. So a file whose path has a record
+  is downloaded whole and compared before its first byte is sent. `DELETE` leaves the record.
   `POST /api/v1/admin/raw/unpin?path=<prefix>/<path>` (admin token) removes the record only: 204,
   404 when there is none, the path is not under a prefix or `raw.enabled = false`, 400 for an
   invalid path. Backup and
   migrate carry the records.
-- The curation blocklist applies before the upstream is asked. A path in an internal namespace is
-  served from storage only and never asked of the upstream.
+- The curation blocklist applies before the upstream is asked, for `GET` and `HEAD`. A path in an
+  internal namespace is served from storage only and never asked of the upstream.
 - Retention does not touch a key under a prefix: a `raw` rule removes hosted versions only, in
   `retention-plan`, `retention-apply` and the scheduled run.
 - No digest quarantine: `curation.quarantine` does not hold raw files.
 - A global `curation.min_release_age` is refused at startup while `[raw.proxies]` is set, even with
   a quarantine: an upstream file has no publish date NORA reads.
 - Parallel first requests for one file share one upstream download while `server.proxy_coalesce`
-  is on (the default); the others wait for it and are served the stored file. When that download
-  is refused (413, 502, a differing sha-256, …), each request that waited gets the same status and
-  text and asks no upstream itself; one that waited past its budget downloads on its own.
-  With `server.proxy_coalesce = false` each request downloads, and the first stored copy is kept.
+  is on (the default): a request that comes during the download gets the file from its first byte,
+  as it comes. When the download is refused (404, 413, 502, a differing sha-256, …), each request
+  that waited for it gets the same status and text and asks no upstream itself; one that waited for
+  the upstream's answer past its budget downloads on its own. With `server.proxy_coalesce = false`
+  each request downloads, and the first stored copy is kept.
 
 ## RubyGems
 

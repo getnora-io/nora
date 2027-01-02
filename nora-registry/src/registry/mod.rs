@@ -683,7 +683,7 @@ pub(crate) async fn proxy_fetch_hop(
 ) -> Result<Hopped, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
+        (&reqwest::Method::GET, url),
         (timeout, Retry::Once, On429::NotFound),
         auth,
         None,
@@ -713,7 +713,7 @@ where
 {
     proxy_fetch_core_with(
         client,
-        url,
+        (&reqwest::Method::GET, url),
         (timeout, Retry::Once, On429::NotFound),
         auth,
         extra_headers,
@@ -770,7 +770,7 @@ impl Retry {
 /// error of its status.
 async fn proxy_fetch_core_with<T, F, Fut, R>(
     client: &crate::upstream_client::UpstreamClient,
-    url: &str,
+    (method, url): (&reqwest::Method, &str),
     (timeout, retry, on_429): (Duration, Retry, On429),
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
@@ -803,7 +803,7 @@ where
                 return Err(e);
             }
         }
-        let mut request = client.get(url).timeout(timeout);
+        let mut request = client.request(method.clone(), url).timeout(timeout);
         if let Some(value) = &auth_header {
             request = request.header(header::AUTHORIZATION, value.clone());
         }
@@ -964,7 +964,7 @@ pub(crate) async fn proxy_fetch_on_429(
 ) -> Result<Vec<u8>, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
+        (&reqwest::Method::GET, url),
         (timeout, Retry::Once, on_429),
         auth,
         None,
@@ -977,18 +977,18 @@ pub(crate) async fn proxy_fetch_on_429(
     .await
 }
 
-/// The upstream's response to a GET of `url`, unread, with what an upstream `429` is chosen by the
-/// caller (#1325).
+/// The upstream's response to a `method` request of `url`, unread, with what an upstream `429` is
+/// chosen by the caller (#1325).
 pub(crate) async fn proxy_fetch_response(
     client: &crate::upstream_client::UpstreamClient,
-    url: &str,
+    (method, url): (&reqwest::Method, &str),
     (timeout, on_429): (Duration, On429),
     auth: Option<UpstreamAuth<'_>>,
     (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
 ) -> Result<reqwest::Response, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
+        (method, url),
         (timeout, Retry::Once, on_429),
         auth,
         None,
@@ -1015,7 +1015,7 @@ pub(crate) async fn proxy_fetch_text_with_retry(
 ) -> Result<String, ProxyError> {
     proxy_fetch_core_with(
         client,
-        url,
+        (&reqwest::Method::GET, url),
         (timeout, retry, On429::NotFound),
         auth,
         extra_headers,
@@ -1583,7 +1583,7 @@ impl RepoProxyFile<'_> {
         let (scope, on_429) = self.scope();
         let response = proxy_fetch_response(
             &self.state.http_client,
-            &self.url,
+            (&reqwest::Method::GET, &self.url),
             (Duration::from_secs(self.timeout_secs), on_429),
             self.auth,
             (&self.state.circuit_breaker, scope),
@@ -1678,7 +1678,7 @@ async fn fill_package(
     store: bool,
 ) -> Filled {
     let spool::SpoolFile { path, file, guard } = spool;
-    let sha256 = match spool::write_spool(response, file, limit).await {
+    let sha256 = match spool::write_spool(response, file, limit, None).await {
         Ok(sha256) => sha256,
         Err(spool::Unspooled::TooLarge) => return Filled::Refused(Refusal::TooLarge),
         Err(spool::Unspooled::Upstream(e)) => {

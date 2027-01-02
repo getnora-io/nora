@@ -597,6 +597,7 @@ mod tests {
             .await;
     }
 
+    /// The answer, once a file it fetched from the upstream is stored.
     async fn with_bearer(
         ctx: &TestContext,
         method: Method,
@@ -604,7 +605,10 @@ mod tests {
         token: &str,
     ) -> axum::http::Response<axum::body::Body> {
         let auth = format!("Bearer {token}");
-        send_with_headers(&ctx.app, method, uri, vec![("Authorization", &auth)], "").await
+        let headers = vec![("Authorization", auth.as_str())];
+        let answer = send_with_headers(&ctx.app, method, uri, headers, "").await;
+        ctx.state.cache_writes.settled().await;
+        answer
     }
 
     fn sha256(body: &[u8]) -> String {
