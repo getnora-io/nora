@@ -491,6 +491,7 @@ fn build_context_full(
         raw_fills: crate::proxy_coalesce::InflightMap::new(),
         manifest_flights: crate::proxy_coalesce::InflightMap::new(),
         manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
+        maven_settled: std::sync::Arc::new(crate::registry::maven_origin::Settled::default()),
         digest_store: Arc::new(crate::digest_quarantine::DigestStore::empty(&storage_path)),
         signer,
         leak_finders,
@@ -2623,4 +2624,10 @@ impl crate::storage::StorageBackend for MutationProbe {
     )> {
         self.inner.get_range(key, start, end).await
     }
+}
+
+/// The Maven claim lock of an import run, for tests that start one transfer at a time.
+pub fn maven_claims() -> &'static tokio::sync::Mutex<()> {
+    static CLAIMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &CLAIMS
 }

@@ -3850,6 +3850,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
             raw_fills: crate::proxy_coalesce::InflightMap::new(),
             manifest_flights: crate::proxy_coalesce::InflightMap::new(),
             manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
+            maven_settled: std::sync::Arc::new(crate::registry::maven_origin::Settled::default()),
             digest_store: ctx.state.digest_store.clone(),
             signer: ctx.state.signer.clone(),
             leak_finders: ctx.state.leak_finders.clone(),

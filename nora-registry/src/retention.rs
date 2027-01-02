@@ -84,6 +84,8 @@ pub struct DeletionPlan {
     /// The version's `modified` the plan was made from: a version whose writers hold a lock
     /// other than its keys' is deleted only if it still reads the same under that lock.
     pub modified: u64,
+    /// Maven only: what the version was when it was planned.
+    pub(crate) maven: Option<MavenPlanned>,
 }
 
 impl DeletionPlan {
@@ -108,9 +110,20 @@ impl DeletionPlan {
 ///
 /// A version is deleted only if ALL conditions agree it should go.
 pub fn plan_deletions(
+    versions: Vec<VersionEntry>,
+    rule: &RetentionRule,
+    now_secs: u64,
+) -> Vec<DeletionPlan> {
+    plan_deletions_counting(versions, rule, now_secs, |_| true)
+}
+
+/// [`plan_deletions`] where only the versions `counts` accepts use up `keep_last`: any other one
+/// is deleted once `keep_last` newer versions that count are there.
+fn plan_deletions_counting(
     mut versions: Vec<VersionEntry>,
     rule: &RetentionRule,
     now_secs: u64,
+    counts: impl Fn(&VersionEntry) -> bool,
 ) -> Vec<DeletionPlan> {
     if versions.is_empty() {
         return vec![];
@@ -176,9 +189,12 @@ pub fn plan_deletions(
                 size: version.size,
                 reason: reason_parts.join(", "),
                 modified: version.modified,
+                maven: None,
             });
         }
-        non_excluded_pos += 1;
+        if counts(version) {
+            non_excluded_pos += 1;
+        }
     }
 
     deletions
@@ -359,6 +375,84 @@ async fn listed_as_read(
         });
     }
     Ok(keys)
+}
+
+/// A Maven version as [`plan_maven_deletions`] found it, compared again before it is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MavenPlanned {
+    origin: crate::registry::maven_origin::Origin,
+    /// The SHA-256 of the version's own `maven-metadata.xml`, if it has one.
+    document: Option<[u8; 32]>,
+}
+
+async fn maven_planned(
+    storage: &Storage,
+    artifact: &str,
+    version: &str,
+) -> std::result::Result<MavenPlanned, ListingFailed> {
+    use sha2::Digest;
+    let dir = format!("maven/{artifact}/{version}/");
+    let (group_path, artifact_id) = artifact.rsplit_once('/').unwrap_or(("", artifact));
+    let origin = crate::registry::maven_origin::VersionDir::new(group_path, artifact_id, version)
+        .origin(storage)
+        .await
+        .map_err(|e| listing_failed(&dir, &e))?;
+    let document = match storage.get(&format!("{dir}maven-metadata.xml")).await {
+        Ok(data) => Some(sha2::Sha256::digest(&data).into()),
+        Err(crate::storage::StorageError::NotFound) => None,
+        // Not the bytes that were stored: whatever replaces them reads differently.
+        Err(crate::storage::StorageError::IntegrityViolation) => Some([0; 32]),
+        Err(e) => return Err(listing_failed(&dir, &e)),
+    };
+    Ok(MavenPlanned { origin, document })
+}
+
+/// The deletions of one Maven artifact. Versions deployed here and versions cached from an
+/// upstream each have their own `keep_last`, so that a download never pushes out a deploy. Of the
+/// versions stored before NORA recorded which is which, one with a deploy's checksums is deleted
+/// once enough newer versions are known to be deployed here, and it uses up no place of theirs;
+/// one that nothing is known of is left alone by `keep_last`.
+async fn plan_maven_deletions(
+    storage: &Storage,
+    artifact: &str,
+    versions: Vec<VersionEntry>,
+    rule: &RetentionRule,
+    now: u64,
+) -> std::result::Result<Vec<DeletionPlan>, ListingFailed> {
+    use crate::registry::maven_origin::Origin;
+    let mut planned = std::collections::HashMap::new();
+    let (mut own, mut cached, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+    for version in versions {
+        let found = maven_planned(storage, artifact, &version.name).await?;
+        let origin = found.origin;
+        planned.insert(version.name.clone(), found);
+        match origin {
+            Origin::Hosted | Origin::LegacyHosted => own.push(version),
+            Origin::Cached => cached.push(version),
+            Origin::Unknown => unknown.push(version),
+            // A deploy is under way, or the version is gone.
+            Origin::Unfinished | Origin::Empty => {}
+        }
+    }
+    let mut plans = plan_deletions_counting(own, rule, now, |version| {
+        planned
+            .get(&version.name)
+            .is_some_and(|found| found.origin == Origin::Hosted)
+    });
+    plans.extend(plan_deletions(cached, rule, now));
+    if rule.keep_last.is_none() {
+        plans.extend(plan_deletions(unknown, rule, now));
+    } else if !unknown.is_empty() {
+        info!(
+            artifact = %artifact,
+            versions = unknown.len(),
+            "Retention: Maven versions of unknown origin (stored by an earlier release) are left alone by keep_last"
+        );
+    }
+    for plan in &mut plans {
+        plan.maven = planned.get(&plan.version_name).cloned();
+    }
+    Ok(plans)
 }
 
 /// Collect Maven versions for a given group/artifact.
@@ -1327,7 +1421,21 @@ pub async fn run_retention(
             None => continue,
         };
 
-        let mut plans = plan_deletions(versions, rule, now);
+        let mut plans = match group_name.strip_prefix("maven:") {
+            Some(artifact) => {
+                match plan_maven_deletions(storage, artifact, versions, rule, now).await {
+                    Ok(plans) => plans,
+                    Err(why) => {
+                        skipped.push(Skipped::Registry(
+                            crate::registry_type::RegistryType::Maven,
+                            why,
+                        ));
+                        continue;
+                    }
+                }
+            }
+            None => plan_deletions(versions, rule, now),
+        };
         if plans.is_empty() {
             continue;
         }
@@ -1754,7 +1862,12 @@ async fn plan_still_current(
                         && entry.modified == plan.modified
                 })
         }
-        Writers::MavenArtifact { .. } => maven_version_unchanged(storage, plan).await?,
+        Writers::MavenArtifact { .. } => {
+            let artifact = group_name.strip_prefix("maven:").unwrap_or(group_name);
+            let now = maven_planned(storage, artifact, &plan.version_name).await?;
+            plan.maven.as_ref().is_none_or(|planned| *planned == now)
+                && maven_version_unchanged(storage, plan).await?
+        }
         Writers::PypiFile { project, .. } => pypi_file_unchanged(storage, project, plan).await?,
     })
 }
@@ -1791,6 +1904,9 @@ async fn delete_plan_keys(
             return Ok(None);
         }
     }
+    mark_deployed_before_marks(storage, group_name, plan)
+        .await
+        .map_err(|why| (crate::registry_type::RegistryType::Maven, why))?;
     let writer_lock_key = writers.as_ref().map(Writers::lock_key);
     let mut keys = 0;
     for key in plan.finding_key_last() {
@@ -1814,6 +1930,15 @@ async fn delete_plan_keys(
             }
         }
     }
+    // The version's own document goes under the same lock: one deployed after it is kept.
+    if let (Some(Writers::MavenArtifact { .. }), Some((group_path, artifact_id))) = (
+        &writers,
+        group_name
+            .strip_prefix("maven:")
+            .and_then(|artifact| artifact.rsplit_once('/')),
+    ) {
+        retire_maven_version(storage, group_path, artifact_id, &plan.version_name).await;
+    }
     Ok(Some(Deletion { keys, failed: None }))
 }
 
@@ -1822,13 +1947,75 @@ struct Deletion {
     failed: Option<(String, crate::storage::StorageError)>,
 }
 
+/// Mark a Maven version that only its checksums tell for a deployed one before they are deleted:
+/// without the mark nothing would tell it any more, and an upstream's version would take its
+/// place. On an error nothing may be deleted.
+async fn mark_deployed_before_marks(
+    storage: &Storage,
+    group_name: &str,
+    plan: &DeletionPlan,
+) -> std::result::Result<(), ListingFailed> {
+    use crate::registry::maven_origin::{Origin, VersionDir};
+    let (Some(planned), Some((group_path, artifact_id))) = (
+        &plan.maven,
+        group_name
+            .strip_prefix("maven:")
+            .and_then(|artifact| artifact.rsplit_once('/')),
+    ) else {
+        return Ok(());
+    };
+    if planned.origin != Origin::LegacyHosted {
+        return Ok(());
+    }
+    let version = &plan.version_name;
+    VersionDir::new(group_path, artifact_id, version)
+        .claim(storage)
+        .await
+        .map_err(|e| {
+            let detail = e.operator_detail();
+            tracing::error!(registry = "maven", group = %group_path, artifact = %artifact_id, version = %version, error = %detail,
+                "retention: version not marked as deployed here; it is kept");
+            ListingFailed {
+                prefix: format!("maven/{group_path}/{artifact_id}/{version}/"),
+                detail,
+            }
+        })
+}
+
+/// Remove what is left of a version whose files retention deleted: a SNAPSHOT's own document and
+/// the mark that the version was cached. Fail-open: a failure logs. The caller holds the artifact's
+/// lock.
+async fn retire_maven_version(
+    storage: &Storage,
+    group_path: &str,
+    artifact_id: &str,
+    version: &str,
+) {
+    if let Err(e) = crate::registry::maven_reconcile_version_metadata_after_retention(
+        storage,
+        group_path,
+        artifact_id,
+        version,
+    )
+    .await
+    {
+        tracing::error!(registry = "maven", group = %group_path, artifact = %artifact_id, version = %version, error = %e,
+            "retention: version-level maven-metadata.xml removal failed — it stays under the version");
+    }
+    let dir = crate::registry::maven_origin::VersionDir::new(group_path, artifact_id, version);
+    if let Err(e) = dir.forget_cached(storage).await {
+        tracing::warn!(registry = "maven", group = %group_path, artifact = %artifact_id, version = %version, error = %e,
+            "retention: the mark of a cached version was not removed");
+    }
+}
+
 /// Reconcile the Maven documents of the artifacts retention touched (#1281), `regen` mapping each
 /// artifact (`group/path/artifact`) to the versions it lost. The document is derived too, and a
 /// client resolving RELEASE, LATEST or a range from one that still lists a deleted version gets a
-/// 404. Under the artifact's metadata lock, the lock its deploys take: a retired SNAPSHOT's
-/// version-level document goes first (once no file of the version is left), then the artifact's
-/// document drops the deleted versions; versions a hosted+proxy read merged in from an upstream
-/// stay (#885). Fail-open per artifact: the deletions are already durable, a failure logs and
+/// 404. Under the artifact's metadata lock, the lock its deploys take, the document drops the
+/// deleted versions; versions a hosted+proxy read merged in from an upstream stay (#885). What a
+/// deleted version itself left went with its files ([`delete_plan_keys`]): what its directory
+/// holds now was deployed since. Fail-open per artifact: the deletions are already durable, a failure logs and
 /// leaves the document as it was.
 pub(crate) async fn reconcile_maven_metadata(
     storage: &Storage,
@@ -1842,19 +2029,6 @@ pub(crate) async fn reconcile_maven_metadata(
         let lock_key = crate::registry::maven_artifact_metadata_lock_key(group_path, artifact_id);
         let lock = crate::acquire_publish_lock(publish_locks, &lock_key);
         let _guard = lock.lock().await;
-        for version in retired {
-            if let Err(e) = crate::registry::maven_reconcile_version_metadata_after_retention(
-                storage,
-                group_path,
-                artifact_id,
-                version,
-            )
-            .await
-            {
-                tracing::error!(registry = "maven", artifact = %artifact, version = %version, error = %e,
-                    "retention: version-level maven-metadata.xml removal failed — it stays under the version");
-            }
-        }
         match crate::registry::maven_reconcile_metadata_after_retention(
             storage,
             group_path,
@@ -2390,6 +2564,7 @@ mod tests {
                     size: version.size,
                     reason: reason_parts.join(", "),
                     modified: version.modified,
+                    maven: None,
                 });
             }
         }
@@ -2773,24 +2948,23 @@ mod tests {
 
     // -- Integration tests with storage --
 
+    /// Stores a file of a Maven version as a deploy does: the version is marked first.
+    async fn deployed(storage: &Storage, key: &str, data: &[u8]) {
+        crate::registry::maven_claim_imported(storage, &tokio::sync::Mutex::new(()), key)
+            .await
+            .unwrap();
+        storage.put(key, data).await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_retention_maven_keep_last() {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
 
         // Create 3 Maven versions (same mtime is fine — tiebreaker is name desc)
-        storage
-            .put("maven/com/example/lib/1.0/lib-1.0.jar", b"v1")
-            .await
-            .unwrap();
-        storage
-            .put("maven/com/example/lib/2.0/lib-2.0.jar", b"v2")
-            .await
-            .unwrap();
-        storage
-            .put("maven/com/example/lib/3.0/lib-3.0.jar", b"v3")
-            .await
-            .unwrap();
+        deployed(&storage, "maven/com/example/lib/1.0/lib-1.0.jar", b"v1").await;
+        deployed(&storage, "maven/com/example/lib/2.0/lib-2.0.jar", b"v2").await;
+        deployed(&storage, "maven/com/example/lib/3.0/lib-3.0.jar", b"v3").await;
 
         let rules = vec![RetentionRule {
             registry: "maven".to_string(),
@@ -2867,14 +3041,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
 
-        storage
-            .put("maven/com/test/a/1.0/a.jar", b"data")
-            .await
-            .unwrap();
-        storage
-            .put("maven/com/test/a/2.0/a.jar", b"data")
-            .await
-            .unwrap();
+        deployed(&storage, "maven/com/test/a/1.0/a.jar", b"data").await;
+        deployed(&storage, "maven/com/test/a/2.0/a.jar", b"data").await;
 
         let rules = vec![RetentionRule {
             registry: "maven".to_string(),
@@ -2924,14 +3092,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
 
-        storage
-            .put("maven/com/test/a/1.0/a.jar", b"data")
-            .await
-            .unwrap();
-        storage
-            .put("maven/com/test/a/2.0/a.jar", b"data")
-            .await
-            .unwrap();
+        deployed(&storage, "maven/com/test/a/1.0/a.jar", b"data").await;
+        deployed(&storage, "maven/com/test/a/2.0/a.jar", b"data").await;
 
         let rules = vec![RetentionRule {
             registry: "*".to_string(),
@@ -5211,9 +5373,8 @@ mod format_retention_tests {
     /// reconciliation both take.
     const LOCK_KEY: &str = "maven/com/example/lock/maven-metadata.xml";
 
-    /// A retired SNAPSHOT whose files are gone keeps only its document, until reconciliation
-    /// removes it. Reconciliation waits for the artifact's metadata lock while another writer
-    /// holds it (#1281).
+    /// A retired SNAPSHOT goes with its document, under the artifact's metadata lock: the
+    /// deletion waits while another writer holds it (#1281).
     #[tokio::test]
     async fn test_maven_version_document_removal_waits_for_the_artifact_lock() {
         let ctx = create_test_context();
@@ -5224,16 +5385,26 @@ mod format_retention_tests {
             .put(doc, snapshot_document("lock", "20261117.120000").as_bytes())
             .await
             .unwrap();
-        let regen = std::collections::BTreeMap::from([(
-            "com/example/lock".to_string(),
-            std::collections::BTreeSet::from(["1.0-SNAPSHOT".to_string()]),
-        )]);
+        let jar = "maven/com/example/lock/1.0-SNAPSHOT/lock-1.0-SNAPSHOT.jar";
+        storage.put(jar, b"jar").await.unwrap();
+        let plan = DeletionPlan {
+            version_name: "1.0-SNAPSHOT".to_string(),
+            keys: vec![jar.to_string()],
+            size: 3,
+            reason: String::new(),
+            modified: storage.stat(jar).await.unwrap().modified,
+            maven: None,
+        };
 
         let held_lock = crate::acquire_publish_lock(&locks, LOCK_KEY);
         let held = held_lock.lock().await;
         let task = tokio::spawn({
             let (storage, locks) = (storage.clone(), locks.clone());
-            async move { reconcile_maven_metadata(&storage, &locks, &regen).await }
+            async move {
+                delete_plan_keys(&storage, &locks, "maven:com/example/lock", &plan)
+                    .await
+                    .unwrap()
+            }
         });
         // Yield until the task ends or the bound is spent: a blocked task never ends, an unlocked
         // one ends well inside the bound (the HTTP path of a deploy takes ~18k turns).
@@ -5246,14 +5417,14 @@ mod format_retention_tests {
         // first polls, before any of the yields above end.
         assert!(
             !task.is_finished(),
-            "reconciliation ran while the artifact lock was held"
+            "the version was deleted while the artifact lock was held"
         );
         assert!(
             storage.stat(doc).await.is_some(),
-            "reconciliation removed the document while the artifact lock was held"
+            "the document was removed while the artifact lock was held"
         );
         drop(held);
-        task.await.unwrap();
+        assert_eq!(task.await.unwrap().map(|done| done.keys), Some(1));
         assert!(
             storage.stat(doc).await.is_none(),
             "retired version's document left behind"
@@ -5261,7 +5432,7 @@ mod format_retention_tests {
     }
 
     /// A deploy of a version-level document takes the artifact's metadata lock, the lock the
-    /// reconciliation of that document takes: it waits while the lock is held (#1281).
+    /// removal of that document takes: it waits while the lock is held (#1281).
     #[tokio::test]
     async fn test_maven_version_document_deploy_waits_for_the_artifact_lock() {
         let ctx = create_test_context();
@@ -5434,13 +5605,13 @@ mod maven_proxy_document_and_retention {
     use axum::body::Bytes;
     use axum::http::{Method, StatusCode};
     use sha2::Digest as _;
-    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tokio::sync::Notify;
 
     const DIR: &str = "maven/com/example/lib/1.0-SNAPSHOT/";
     const DOCUMENT: &str = "maven/com/example/lib/1.0-SNAPSHOT/maven-metadata.xml";
+    const JAR: &str = "maven/com/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar";
     const ARTIFACT_LOCK: &str = "maven/com/example/lib/maven-metadata.xml";
 
     /// Holds the first `put` of `key` until released: the proxy write has stored the document
@@ -5509,10 +5680,9 @@ mod maven_proxy_document_and_retention {
         }
     }
 
-    /// A GET through the proxy stores the document of retired `com.example:lib:1.0-SNAPSHOT` (no
-    /// file of the version is left) and is held before its checksums; retention's reconciliation
-    /// of the artifact starts; the GET goes on once the reconciliation has finished or waits
-    /// behind it. Every checksum left in the version directory has its document beside it and
+    /// A GET through the proxy stores the document of `com.example:lib:1.0-SNAPSHOT` and is held
+    /// before its checksums; retention's deletion of the version starts; the GET goes on once the
+    /// deletion has finished or waits behind it. Every checksum left in the version directory has its document beside it and
     /// matches it.
     async fn no_checksum_outlives_its_document(inner: Arc<dyn StorageBackend>) {
         use wiremock::matchers::{method, path};
@@ -5543,6 +5713,8 @@ mod maven_proxy_document_and_retention {
             },
         );
 
+        ctx.state.storage.put(JAR, b"jar").await.unwrap();
+
         let app = ctx.app.clone();
         let fetch = tokio::spawn(async move {
             crate::test_helpers::send(
@@ -5568,24 +5740,32 @@ mod maven_proxy_document_and_retention {
 
         let locks = ctx.state.publish_locks.clone();
         let artifact_lock = crate::acquire_publish_lock(&locks, ARTIFACT_LOCK);
-        let regen = BTreeMap::from([(
-            "com/example/lib".to_string(),
-            BTreeSet::from(["1.0-SNAPSHOT".to_string()]),
-        )]);
+        let plan = super::DeletionPlan {
+            version_name: "1.0-SNAPSHOT".to_string(),
+            keys: vec![JAR.to_string()],
+            size: 3,
+            reason: String::new(),
+            modified: storage.stat(JAR).await.unwrap().modified,
+            maven: None,
+        };
         let retention = tokio::spawn({
             let (storage, locks) = (storage.clone(), locks.clone());
-            async move { super::reconcile_maven_metadata(&storage, &locks, &regen).await }
+            async move {
+                super::delete_plan_keys(&storage, &locks, "maven:com/example/lib", &plan)
+                    .await
+                    .unwrap()
+            }
         });
-        // The reconciliation either finishes (it does not wait for the proxy write) or queues on
-        // the artifact lock the proxy write holds: then four handles of that lock are out (the
-        // lock map, this test, the proxy write, the reconciliation).
+        // The deletion either finishes (it does not wait for the proxy write) or queues on the
+        // artifact lock the proxy write holds: then four handles of that lock are out (the lock
+        // map, this test, the proxy write, the deletion).
         let mut turns = 0u64;
         while !retention.is_finished() && Arc::strong_count(&artifact_lock) < 4 {
             tokio::task::yield_now().await;
             turns += 1;
             assert!(
                 turns < 10_000_000,
-                "the reconciliation neither finished nor queued on the artifact lock"
+                "the deletion neither finished nor queued on the artifact lock"
             );
         }
         release.notify_one();
@@ -5594,10 +5774,11 @@ mod maven_proxy_document_and_retention {
             .expect("the proxy GET never finished")
             .unwrap();
         assert_eq!(status, StatusCode::OK);
-        tokio::time::timeout(deadline, retention)
+        let deleted = tokio::time::timeout(deadline, retention)
             .await
-            .expect("the reconciliation never finished")
+            .expect("the deletion never finished")
             .unwrap();
+        assert_eq!(deleted.map(|done| done.keys), Some(1));
 
         let left = storage.list(DIR).await.unwrap();
         for key in &left {
@@ -8117,5 +8298,396 @@ mod stat_error_is_not_age_zero {
                 rule: "docker al*".into(),
             })]
         );
+    }
+}
+
+#[cfg(test)]
+mod hosted_release_tests {
+    use crate::config::MavenProxyEntry;
+    use crate::test_helpers::{create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+
+    /// Whether a deployed 1.0 is stored after `keep_last = 1`, with or without the
+    /// upstream's 2.0 downloaded once before.
+    async fn deployed_release_survives(download_upstream: bool) -> bool {
+        let up = MockServer::start().await;
+        Mock::given(path("/com/example/team/lib/2.0/lib-2.0.jar"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("theirs"))
+            .mount(&up)
+            .await;
+        let url = up.uri();
+        let ctx = create_test_context_with_config(move |c| {
+            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+        });
+        let ours = "/maven2/com/example/team/lib/1.0/lib-1.0.jar";
+        let put = send(&ctx.app, Method::PUT, ours, "ours").await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        if download_upstream {
+            // Ages are whole seconds.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let theirs = "/maven2/com/example/team/lib/2.0/lib-2.0.jar";
+            let got = send(&ctx.app, Method::GET, theirs, "").await;
+            assert_eq!(got.status(), StatusCode::OK);
+            let key = "maven/com/example/team/lib/2.0/lib-2.0.jar";
+            // Up to 30 s: a cache write waits for the disk.
+            for _ in 0..1500 {
+                if ctx.state.storage.stat(key).await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(ctx.state.storage.stat(key).await.is_some(), "not cached");
+        }
+        let rules: Vec<crate::config::RetentionRule> =
+            serde_json::from_value(serde_json::json!([{"registry": "maven", "keep_last": 1}]))
+                .unwrap();
+        super::run_retention(
+            &ctx.state.storage,
+            &crate::PublishLocks::default(),
+            None,
+            super::hosted(&rules, false),
+        )
+        .await;
+        ctx.state
+            .storage
+            .get("maven/com/example/team/lib/1.0/lib-1.0.jar")
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn control_a_deployed_release_alone_is_kept() {
+        assert!(deployed_release_survives(false).await);
+    }
+    #[tokio::test]
+    async fn a_downloaded_version_does_not_push_out_a_deployed_release() {
+        assert!(deployed_release_survives(true).await);
+    }
+
+    /// A version deployed to an earlier release has no mark. Once retention has deleted it, the
+    /// upstream's version of the same coordinates must not take its place.
+    #[tokio::test]
+    async fn a_deleted_version_of_an_earlier_release_does_not_come_back_from_the_upstream() {
+        let file = "com/example/team/lib/1.0/lib-1.0.jar";
+        let up = MockServer::start().await;
+        Mock::given(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("theirs"))
+            .mount(&up)
+            .await;
+        let url = up.uri();
+        let ctx = create_test_context_with_config(move |c| {
+            c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+        });
+        let storage = &ctx.state.storage;
+        let key = format!("maven/{file}");
+        storage.put(&key, b"ours").await.unwrap();
+        for sum in ["md5", "sha1", "sha256", "sha512"] {
+            storage.put(&format!("{key}.{sum}"), b"0").await.unwrap();
+        }
+        let rules: Vec<crate::config::RetentionRule> =
+            serde_json::from_value(serde_json::json!([{"registry": "maven", "keep_last": 0}]))
+                .unwrap();
+        super::run_retention(
+            storage,
+            &crate::PublishLocks::default(),
+            None,
+            super::hosted(&rules, false),
+        )
+        .await;
+        assert!(storage.stat(&key).await.is_none(), "not deleted");
+        let got = send(&ctx.app, Method::GET, &format!("/maven2/{file}"), "").await;
+        assert_eq!(got.status(), StatusCode::NOT_FOUND);
+        assert!(up.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Such a version is kept, and the run says so, while its mark cannot be written.
+    #[tokio::test]
+    async fn a_version_of_an_earlier_release_is_kept_while_it_cannot_be_marked() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let key = "maven/com/example/team/lib/1.0/lib-1.0.jar";
+        storage.put(key, b"ours").await.unwrap();
+        for sum in ["md5", "sha1", "sha256", "sha512"] {
+            storage.put(&format!("{key}.{sum}"), b"0").await.unwrap();
+        }
+        let rules: Vec<crate::config::RetentionRule> =
+            serde_json::from_value(serde_json::json!([{"registry": "maven", "keep_last": 0}]))
+                .unwrap();
+        let locks = crate::PublishLocks::default();
+        outage.begin();
+        outage.fail_writes_of(".hosted");
+        let run = super::run_retention(&storage, &locks, None, super::hosted(&rules, false)).await;
+        outage.end();
+        assert!(storage.stat(key).await.is_some(), "deleted without a mark");
+        assert_eq!(run.skipped.len(), 1);
+        super::run_retention(&storage, &locks, None, super::hosted(&rules, false)).await;
+        assert!(storage.stat(key).await.is_none(), "not deleted");
+    }
+
+    use crate::registry::maven_origin::{Admit, Origin, VersionDir};
+    use crate::storage::Storage;
+
+    /// Versions of `com.example:lib`, oldest first, as `(version, origin)`; what a run of
+    /// `rule` leaves.
+    async fn left(versions: &[(&str, Origin)], rule: serde_json::Value) -> Vec<String> {
+        let ctx = crate::test_helpers::create_test_context();
+        let storage = &ctx.state.storage;
+        let mut entries = Vec::new();
+        for (i, (version, origin)) in versions.iter().enumerate() {
+            let dir = VersionDir::new("com/example", "lib", version);
+            let key = format!("maven/com/example/lib/{version}/lib-{version}.jar");
+            match origin {
+                Origin::Hosted => dir.claim(storage).await.unwrap(),
+                Origin::Cached => assert_eq!(dir.admit(storage).await.unwrap(), Admit::Store),
+                Origin::Unfinished => {
+                    dir.set_mark(storage, "cached").await.unwrap();
+                    dir.set_mark(storage, "hosted").await.unwrap();
+                }
+                _ => {}
+            }
+            storage.put(&key, b"jar").await.unwrap();
+            if *origin == Origin::LegacyHosted {
+                for sum in ["md5", "sha1", "sha256", "sha512"] {
+                    storage.put(&format!("{key}.{sum}"), b"0").await.unwrap();
+                }
+            }
+            assert_eq!(dir.origin(storage).await.unwrap(), *origin);
+            entries.push(super::VersionEntry {
+                name: version.to_string(),
+                keys: vec![key],
+                modified: 1000 + i as u64,
+                size: 3,
+            });
+        }
+        let rule: crate::config::RetentionRule = serde_json::from_value(rule).unwrap();
+        let plans =
+            super::plan_maven_deletions(storage, "com/example/lib", entries, &rule, 10_000_000)
+                .await
+                .unwrap();
+        versions
+            .iter()
+            .map(|(version, _)| version.to_string())
+            .filter(|version| !plans.iter().any(|plan| plan.version_name == *version))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn keep_last_counts_deployed_and_cached_versions_apart() {
+        use Origin::{Cached, Hosted, LegacyHosted, Unknown};
+        let one = serde_json::json!({"registry": "maven", "keep_last": 1});
+        let runs: [(&[(&str, Origin)], &[&str]); 7] = [
+            // Nothing tells which of them may go: one place does not decide between them.
+            (&[("1", Unknown), ("2", Unknown)], &["1", "2"]),
+            (&[("1", Hosted), ("2", Cached), ("3", Cached)], &["1", "3"]),
+            (&[("1", Cached), ("2", Hosted), ("3", Hosted)], &["1", "3"]),
+            // Taken for deployed by its checksums only: pushes out nothing.
+            (&[("1", Hosted), ("2", LegacyHosted)], &["1", "2"]),
+            // Goes once a version known to be deployed is newer.
+            (&[("1", LegacyHosted), ("2", Hosted)], &["2"]),
+            (&[("1", LegacyHosted), ("2", Cached)], &["1", "2"]),
+            (
+                &[("1", Unknown), ("2", Hosted), ("3", Cached)],
+                &["1", "2", "3"],
+            ),
+        ];
+        for (versions, want) in runs {
+            assert_eq!(left(versions, one.clone()).await, want, "{versions:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_age_rule_covers_versions_of_any_origin() {
+        use Origin::{Cached, Hosted, LegacyHosted, Unknown};
+        let rule = serde_json::json!({"registry": "maven", "older_than_days": 1});
+        let all = [
+            ("1", Hosted),
+            ("2", Cached),
+            ("3", LegacyHosted),
+            ("4", Unknown),
+        ];
+        assert!(left(&all, rule).await.is_empty());
+    }
+
+    /// A version whose deploy has not finished is deleted by no rule and uses up no place.
+    #[tokio::test]
+    async fn a_version_being_deployed_is_left_alone() {
+        let versions = [("1", Origin::Hosted), ("2", Origin::Unfinished)];
+        for (rule, want) in [
+            (
+                serde_json::json!({"registry": "maven", "keep_last": 1}),
+                &["1", "2"][..],
+            ),
+            (
+                serde_json::json!({"registry": "maven", "keep_last": 0}),
+                &["2"][..],
+            ),
+            (
+                serde_json::json!({"registry": "maven", "older_than_days": 1}),
+                &["2"][..],
+            ),
+        ] {
+            assert_eq!(left(&versions, rule.clone()).await, want, "{rule}");
+        }
+    }
+
+    /// A plan is dropped when the version's document or origin changed after it was made.
+    #[tokio::test]
+    async fn a_version_that_changed_since_it_was_planned_is_kept() {
+        async fn planned(storage: &Storage) -> super::DeletionPlan {
+            let groups = super::collect_maven_versions(storage).await.unwrap();
+            let rule: crate::config::RetentionRule =
+                serde_json::from_value(serde_json::json!({"registry": "maven", "keep_last": 0}))
+                    .unwrap();
+            let (_, versions) = groups.into_iter().next().unwrap();
+            super::plan_maven_deletions(storage, "com/example/lib", versions, &rule, 0)
+                .await
+                .unwrap()
+                .remove(0)
+        }
+        let dir = VersionDir::new("com/example", "lib", "1-SNAPSHOT");
+        let jar = "maven/com/example/lib/1-SNAPSHOT/lib.jar";
+        let document = "maven/com/example/lib/1-SNAPSHOT/maven-metadata.xml";
+        for change in [
+            "none",
+            "same document",
+            "document",
+            "new document",
+            "origin",
+        ] {
+            // The same document again changes nothing a version is judged by.
+            let stands = matches!(change, "none" | "same document");
+            let (storage, outage) = crate::test_helpers::outage_storage();
+            let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+            let storage = &ctx.state.storage;
+            // Told by what the document says: one deployed within the same second is another.
+            outage.fail_stats_of("/maven-metadata.xml");
+            if change == "origin" {
+                dir.admit(storage).await.unwrap();
+            } else {
+                dir.claim(storage).await.unwrap();
+            }
+            storage.put(jar, b"jar").await.unwrap();
+            if matches!(change, "document" | "same document") {
+                storage.put(document, b"old").await.unwrap();
+            }
+            let plan = planned(storage).await;
+            match change {
+                "same document" => storage.put(document, b"old").await.unwrap(),
+                "document" | "new document" => storage.put(document, b"new").await.unwrap(),
+                "origin" => dir.set_mark(storage, "hosted").await.unwrap(),
+                _ => {}
+            }
+            let deleted = super::delete_plan_keys(
+                storage,
+                &ctx.state.publish_locks,
+                "maven:com/example/lib",
+                &plan,
+            )
+            .await
+            .unwrap();
+            assert_eq!(deleted.is_some(), stands, "{change}");
+            assert_eq!(storage.stat(jar).await.is_none(), stands);
+            if stands {
+                assert_eq!(dir.origin(storage).await.unwrap(), Origin::Hosted);
+            }
+        }
+    }
+
+    /// Nothing of a version is deleted while its document cannot be read.
+    #[tokio::test]
+    async fn a_version_whose_document_cannot_be_read_is_kept() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+        let storage = &ctx.state.storage;
+        let jar = "maven/com/example/lib/1-SNAPSHOT/lib.jar";
+        let document = "maven/com/example/lib/1-SNAPSHOT/maven-metadata.xml";
+        VersionDir::new("com/example", "lib", "1-SNAPSHOT")
+            .claim(storage)
+            .await
+            .unwrap();
+        storage.put(jar, b"jar").await.unwrap();
+        let body = b"<metadata><groupId>com.example</groupId><artifactId>lib</artifactId>\
+            <version>1-SNAPSHOT</version></metadata>";
+        storage.put(document, body).await.unwrap();
+        let rule: crate::config::RetentionRule =
+            serde_json::from_value(serde_json::json!({"registry": "maven", "keep_last": 0}))
+                .unwrap();
+        outage.fail_reads_of("/maven-metadata.xml");
+        let run = async || {
+            let rules = std::slice::from_ref(&rule);
+            super::run_retention(
+                storage,
+                &ctx.state.publish_locks,
+                None,
+                super::hosted(rules, false),
+            )
+            .await;
+        };
+        run().await;
+        assert!(storage.stat(jar).await.is_some());
+        outage.end();
+        run().await;
+        assert!(storage.stat(jar).await.is_none());
+        assert!(storage.stat(document).await.is_none());
+    }
+
+    /// A document whose bytes are not the stored ones does not stop retention of the version's
+    /// files, nor of the artifacts after it.
+    #[tokio::test]
+    async fn a_damaged_document_does_not_stop_retention() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+        let storage = &ctx.state.storage;
+        let jars = ["a", "b"].map(|name| format!("maven/com/example/{name}/1-SNAPSHOT/x.jar"));
+        for (name, jar) in ["a", "b"].iter().zip(&jars) {
+            let dir = VersionDir::new("com/example", name, "1-SNAPSHOT");
+            dir.claim(storage).await.unwrap();
+            storage.put(jar, b"jar").await.unwrap();
+        }
+        let document = "maven/com/example/a/1-SNAPSHOT/maven-metadata.xml";
+        storage.put(document, b"document").await.unwrap();
+        outage.fault_reads_of(document, crate::test_helpers::ReadFault::Tampered);
+        assert!(matches!(
+            storage.get(document).await,
+            Err(crate::storage::StorageError::IntegrityViolation)
+        ));
+        let rule: crate::config::RetentionRule =
+            serde_json::from_value(serde_json::json!({"registry": "maven", "keep_last": 0}))
+                .unwrap();
+        super::run_retention(
+            storage,
+            &ctx.state.publish_locks,
+            None,
+            super::hosted(&[rule], false),
+        )
+        .await;
+        for jar in &jars {
+            assert!(storage.stat(jar).await.is_none(), "{jar}");
+        }
+    }
+
+    /// A document deployed after retention deleted the version, and before it brought the
+    /// artifact's document in line, stays: its files may follow it.
+    #[tokio::test]
+    async fn a_document_deployed_after_the_deletion_stays() {
+        let ctx = crate::test_helpers::create_test_context();
+        let storage = &ctx.state.storage;
+        let document = "maven/com/example/lib/1-SNAPSHOT/maven-metadata.xml";
+        let body = "<metadata><groupId>com.example</groupId><artifactId>lib</artifactId>\
+                    <version>1-SNAPSHOT</version></metadata>";
+        let put = crate::test_helpers::send(
+            &ctx.app,
+            axum::http::Method::PUT,
+            "/maven2/com/example/lib/1-SNAPSHOT/maven-metadata.xml",
+            body,
+        )
+        .await;
+        assert_eq!(put.status(), axum::http::StatusCode::CREATED);
+        let regen = std::collections::BTreeMap::from([(
+            "com/example/lib".to_string(),
+            std::collections::BTreeSet::from(["1-SNAPSHOT".to_string()]),
+        )]);
+        super::reconcile_maven_metadata(storage, &ctx.state.publish_locks, &regen).await;
+        assert!(storage.stat(document).await.is_some());
     }
 }

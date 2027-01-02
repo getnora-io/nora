@@ -351,10 +351,12 @@ async fn run_import(
     let resume = resume::ResumeStore::open(&state_root, &args.url).await?;
 
     let public_base = config.server.public_base_url();
+    let maven_claims = tokio::sync::Mutex::new(());
     let opts = transfer::TransferOpts {
         dry_run: args.dry_run,
         allow_sha1: args.allow_sha1,
         public_base: &public_base,
+        maven_claims: &maven_claims,
     };
 
     let repos = filter_repos(source.list_repositories().await?, &args.repos);
@@ -622,13 +624,18 @@ async fn under_key(
     }
     let own = match layout::own_by(rt, key) {
         layout::Own::Record(record) => storage.stat(&record).await.is_some(),
-        layout::Own::Pin => match source_sha256 {
-            Some(want) => storage
-                .pin(key)
-                .await
-                .is_some_and(|pin| pin.eq_ignore_ascii_case(want)),
-            None => false,
-        },
+        // The bytes alone do not make the version NORA's own: an upstream may have served the same.
+        // Transferred again, the artifact is marked as the import's.
+        layout::Own::Pin => {
+            let same = match source_sha256 {
+                Some(want) => storage
+                    .pin(key)
+                    .await
+                    .is_some_and(|pin| pin.eq_ignore_ascii_case(want)),
+                None => false,
+            };
+            same && crate::registry::maven_is_marked_hosted(storage, key).await
+        }
         layout::Own::Unknown => false,
     };
     if own {
@@ -823,6 +830,7 @@ mod integration_tests {
             dry_run,
             allow_sha1: false,
             public_base: "http://nora.example",
+            maven_claims: crate::test_helpers::maven_claims(),
         }
     }
 
@@ -1179,6 +1187,7 @@ mod integration_tests {
                 dry_run: false,
                 allow_sha1: false,
                 public_base: "http://nora.example",
+                maven_claims: crate::test_helpers::maven_claims(),
             },
             4,
             false,
@@ -1212,6 +1221,7 @@ mod integration_tests {
                 dry_run: false,
                 allow_sha1: true,
                 public_base: "http://nora.example",
+                maven_claims: crate::test_helpers::maven_claims(),
             },
             4,
             false,
@@ -4920,6 +4930,141 @@ mod integration_tests {
         assert_eq!(asked(&upstream).await, Vec::<String>::new());
     }
 
+    /// The marks that say whose a Maven version is.
+    async fn maven_marks(storage: &crate::storage::Storage) -> Vec<String> {
+        storage
+            .list_internal(".nora-origins/maven-versions/")
+            .await
+            .unwrap()
+    }
+
+    /// A version imported before versions were marked is NORA's own once the import has run again
+    /// without its journal: until then a file it lacks comes from the upstream, after it does not.
+    async fn an_import_run_again_makes_an_earlier_one_its_own(on_s3: bool) {
+        use crate::test_helpers::{
+            create_test_context_in_memory, create_test_context_with_config, send,
+        };
+        use axum::http::{Method, StatusCode};
+
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("theirs"))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let proxied = move |cfg: &mut crate::config::Config| {
+            cfg.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(uri)];
+        };
+        let ctx = if on_s3 {
+            create_test_context_in_memory(proxied)
+        } else {
+            create_test_context_with_config(proxied)
+        };
+        let storage = &ctx.state.storage;
+        let jar = ("com/corp/lib/1.0/lib-1.0.jar".to_string(), b"ours".to_vec());
+        let import = |state: std::path::PathBuf| {
+            let arts = vec![jar.clone()];
+            async move {
+                let maven = crate::registry_type::RegistryType::Maven;
+                import_as_on(storage, maven, "maven", arts, &state, on_s3).await
+            }
+        };
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let res = import(first.path().to_path_buf()).await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        for mark in maven_marks(storage).await {
+            storage.delete(&mark).await.unwrap();
+        }
+        let sources = |n: u32| format!("/maven2/com/corp/lib/1.0/lib-1.0-sources{n}.jar");
+        let before = send(&ctx.app, Method::GET, &sources(1), "").await;
+        assert_eq!(before.status(), StatusCode::OK, "the control");
+
+        let res = import(second.path().to_path_buf()).await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        assert!(
+            crate::registry::maven_is_marked_hosted(storage, "maven/com/corp/lib/1.0/lib-1.0.jar")
+                .await
+        );
+        let after = send(&ctx.app, Method::GET, &sources(2), "").await;
+        assert_eq!(after.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_import_run_again_makes_an_earlier_one_its_own_local() {
+        an_import_run_again_makes_an_earlier_one_its_own(false).await;
+    }
+
+    #[tokio::test]
+    async fn an_import_run_again_makes_an_earlier_one_its_own_object_store() {
+        an_import_run_again_makes_an_earlier_one_its_own(true).await;
+    }
+
+    /// An import into a version that held only files cached from an upstream leaves none of them.
+    async fn an_import_into_a_cached_version_leaves_no_cached_file(on_s3: bool) {
+        use crate::test_helpers::{
+            body_bytes, create_test_context_in_memory, create_test_context_with_config, send,
+        };
+        use axum::http::{Method, StatusCode};
+
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("theirs"))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let proxied = move |cfg: &mut crate::config::Config| {
+            cfg.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(uri)];
+        };
+        let ctx = if on_s3 {
+            create_test_context_in_memory(proxied)
+        } else {
+            create_test_context_with_config(proxied)
+        };
+        let storage = &ctx.state.storage;
+        let files = ["lib-1.0.jar", "lib-1.0-sources.jar"];
+        for file in files {
+            let uri = format!("/maven2/com/corp/lib/1.0/{file}");
+            let resp = send(&ctx.app, Method::GET, &uri, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{file}");
+            let key = format!("maven/com/corp/lib/1.0/{file}");
+            // CANCEL-SAFETY: a poll of a key; dropped at the deadline, the test fails.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while storage.stat(&key).await.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{file} was not cached"));
+        }
+        let state = tempfile::tempdir().unwrap();
+        let arts = vec![("com/corp/lib/1.0/lib-1.0.jar".to_string(), b"ours".to_vec())];
+        let maven = crate::registry_type::RegistryType::Maven;
+        let res = import_as_on(storage, maven, "maven", arts, state.path(), on_s3).await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        let jar = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/corp/lib/1.0/lib-1.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(&body_bytes(jar).await[..], b"ours");
+        let uri = "/maven2/com/corp/lib/1.0/lib-1.0-sources.jar";
+        let sources = send(&ctx.app, Method::GET, uri, "").await;
+        assert_eq!(sources.status(), StatusCode::NOT_FOUND);
+        assert_eq!(maven_marks(storage).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_import_into_a_cached_version_leaves_no_cached_file_local() {
+        an_import_into_a_cached_version_leaves_no_cached_file(false).await;
+    }
+
+    #[tokio::test]
+    async fn an_import_into_a_cached_version_leaves_no_cached_file_object_store() {
+        an_import_into_a_cached_version_leaves_no_cached_file(true).await;
+    }
+
     /// A store that fails, once armed, every write of an artifact under the key a client reads it
     /// from (a `.whl` under `pypi/`, a `.nupkg` under the flat container): an import or an upload
     /// that stops between making a name hosted and storing its first file.
@@ -5844,7 +5989,7 @@ mod storage_read_tests {
     use std::path::{Path, PathBuf};
 
     /// What the import sees under a key: nothing looked at on S3, else the object and whether it
-    /// is the import's own — for npm its version document, for Maven its pin.
+    /// is the import's own — for npm its version document, for Maven its pin and its version's mark.
     #[tokio::test]
     async fn what_lies_under_a_key_is_looked_at_on_local_storage_only() {
         use super::layout::UnderKey;
@@ -5867,9 +6012,17 @@ mod storage_read_tests {
             under_key(&storage, RegistryType::Maven, false, jar, None).await,
             UnderKey::Unrecorded
         );
-        // A Maven artifact pinned to the digest the source advertises is the import's own.
+        // A Maven artifact pinned to the digest the source advertises is the import's own once its
+        // version is recorded as hosted: before, an upstream may have served the same bytes.
         use sha2::Digest;
         let digest = hex::encode(sha2::Sha256::digest(b"jar"));
+        assert_eq!(
+            under_key(&storage, RegistryType::Maven, false, jar, Some(&digest)).await,
+            UnderKey::Unrecorded
+        );
+        crate::registry::maven_claim_imported(&storage, &tokio::sync::Mutex::new(()), jar)
+            .await
+            .unwrap();
         assert_eq!(
             under_key(&storage, RegistryType::Maven, false, jar, Some(&digest)).await,
             UnderKey::Recorded

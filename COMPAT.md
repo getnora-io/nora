@@ -108,6 +108,7 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | `maven-metadata.xml` | Partial | Stored as-is, no auto-generation |
 | SNAPSHOT versions | — | No SNAPSHOT resolution |
 | Multi-proxy fallback | Full | Tries proxies in order |
+| Deployed and proxied versions of one artifact | Full | A version deployed or imported here is served from here only; a file it lacks is `404` |
 | Content-Type by extension | Full | .jar, .pom, .xml, .sha1, .md5 |
 
 ### Known Limitations

@@ -15851,6 +15851,66 @@ mod stream_spool_tests {
             "still held from the cache"
         );
     }
+
+    /// A blob held after its proxy fetch stays held after a restart, also when another
+    /// entry was appended to the ledger at the same moment as its own.
+    #[tokio::test]
+    async fn a_held_blob_stays_held_after_a_restart_with_a_concurrent_append() {
+        use crate::config::DockerUpstream;
+        use crate::digest_quarantine::{DigestStore, QuarantineMode};
+        let blob: Vec<u8> = (0..(64 * 1024 + 9)).map(|i| (i % 241) as u8).collect();
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&blob)));
+        let upstream = slow_blob_upstream(blob.clone(), 2, Duration::from_millis(50)).await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.docker.upstreams = vec![DockerUpstream {
+                metadata_ttl: None,
+                url: upstream,
+                auth: None,
+                namespace: None,
+                prefix: None,
+                namespaces: Vec::new(),
+            }];
+            cfg.curation.quarantine = Some(QuarantineMode::Enforce);
+            cfg.curation.quarantine_ttl = Some("1h".to_string());
+        });
+        let response = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/v2/library/test/blobs/{digest}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let ledger = std::path::Path::new(&ctx.state.config.storage.path).join("quarantine.jsonl");
+        let (l, d) = (ledger.clone(), digest.clone());
+        assert!(
+            wait_until(Duration::from_secs(5), move || {
+                let found = std::fs::read_to_string(&l).is_ok_and(|t| t.contains(&d));
+                Box::pin(async move { found })
+            })
+            .await,
+            "the first-seen entry reaches the ledger"
+        );
+        assert!(super::quarantine_cache_serve_gate(&ctx.state, &digest).is_some());
+
+        // Two appends at the same moment: each writes its entry, then its newline.
+        let own = std::fs::read_to_string(&ledger).unwrap();
+        let other = serde_json::json!({
+            "registry": "docker", "digest": "sha256:other",
+            "first_seen": crate::datetime::now_unix(), "upstream": "https://other.example",
+        });
+        std::fs::write(&ledger, format!("{}{other}\n\n", own.trim_end())).unwrap();
+
+        let restarted = crate::AppState {
+            digest_store: Arc::new(DigestStore::load(&ctx.state.config.storage.path)),
+            ..ctx.state.clone()
+        };
+        assert!(
+            super::quarantine_cache_serve_gate(&restarted, &digest).is_some(),
+            "a cached blob inside its cooldown is still held after the restart"
+        );
+    }
 }
 
 #[cfg(test)]
