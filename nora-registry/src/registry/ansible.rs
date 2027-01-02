@@ -687,7 +687,11 @@ async fn proxy_json(
             with_json(rewritten.into_bytes())
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.ansible.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if had_validators {
                 crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL

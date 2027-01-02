@@ -1381,7 +1381,6 @@ impl RepoProxyFile<'_> {
                 state.spawn_cache(self.registry, self.key, data.clone());
                 Ok(ServedMetadata::Current(data))
             }
-            Err(ProxyError::CircuitOpen(reg)) => Err(circuit_open_response(&reg)),
             Err(e) => match cached {
                 Some(data) => {
                     tracing::warn!(registry = self.registry, url = %self.url, error = ?e, "upstream failed, serving stale cached copy");
@@ -5614,5 +5613,220 @@ mod repo_proxy_upstream_429 {
             }
         }
         assert!(logged, "the rate limit is logged");
+    }
+}
+
+/// An open breaker says the upstream is down without asking it: a format that serves its stored
+/// metadata copy when the upstream fails serves it then too, marked stale, and does not ask.
+#[cfg(test)]
+mod open_breaker_serves_the_copy {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::config::{Config, RepoProxyEntry};
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{header, Method, StatusCode};
+    use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+    /// One metadata document: its breaker, the request for it, and the key and bytes of its copy.
+    struct Document {
+        breaker: &'static str,
+        path: &'static str,
+        key: &'static str,
+        copy: &'static str,
+    }
+
+    const fn document(
+        breaker: &'static str,
+        path: &'static str,
+        key: &'static str,
+        copy: &'static str,
+    ) -> Document {
+        Document {
+            breaker,
+            path,
+            key,
+            copy,
+        }
+    }
+
+    const DOCUMENTS: &[Document] = &[
+        document(
+            "rpm",
+            "/rpm/a/repodata/repomd.xml",
+            "rpm/a/repodata/repomd.xml",
+            "<repomd>held</repomd>",
+        ),
+        document(
+            "rpm",
+            "/rpm/a/repodata/primary.xml.gz",
+            "rpm/a/repodata/primary.xml.gz",
+            "held",
+        ),
+        document(
+            "deb",
+            "/deb/a/dists/stable/InRelease",
+            "deb/a/dists/stable/InRelease",
+            "held",
+        ),
+        document(
+            "deb",
+            "/deb/a/dists/stable/Release",
+            "deb/a/dists/stable/Release",
+            "held",
+        ),
+        document("gems", "/gems/specs.4.8.gz", "gems/specs.4.8.gz", "held"),
+        document("gems", "/gems/info/rails", "gems/info/rails", "held"),
+        document(
+            "pub",
+            "/pub/api/packages/http",
+            "pub/api/packages/http.json",
+            r#"{"name":"held"}"#,
+        ),
+        document(
+            "pub",
+            "/pub/api/packages/http/versions/1.0.0",
+            "pub/api/packages/http/versions/1.0.0.json",
+            r#"{"version":"held"}"#,
+        ),
+        document(
+            "pub",
+            "/pub/api/packages/http/advisories",
+            "pub/api/packages/http/advisories.json",
+            r#"{"advisories":["held"]}"#,
+        ),
+        document(
+            "pub",
+            "/pub/api/packages",
+            // The sha256 of the empty query.
+            "pub/search/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.json",
+            r#"{"packages":["held"]}"#,
+        ),
+        document(
+            "conan",
+            "/conan/v2/conans/zlib/1.3/_/_/latest",
+            "conan/zlib/1.3/_/_/latest.json",
+            r#"{"revision":"held"}"#,
+        ),
+        document(
+            "nuget",
+            "/nuget/v3/flatcontainer/held/index.json",
+            "nuget/flatcontainer/held/index.json",
+            r#"{"versions":["1.0.0"],"from":"held"}"#,
+        ),
+        document(
+            "nuget",
+            "/nuget/v3/registration/held/index.json",
+            "nuget/registration/held/index.json",
+            r#"{"items":[],"from":"held"}"#,
+        ),
+        document(
+            "nuget",
+            "/nuget/v3/registration/held/page/1.0.0/2.0.0.json",
+            "nuget/registration/held/page/1.0.0/2.0.0.json",
+            r#"{"items":[],"from":"held"}"#,
+        ),
+        document(
+            "ansible",
+            "/ansible/v3/collections/community/general/",
+            "ansible/metadata/community/general.json",
+            r#"{"name":"held","namespace":{"name":"community"}}"#,
+        ),
+        document(
+            "cpan",
+            "/cpan/modules/02packages.details.txt.gz",
+            "cpan/modules/02packages.details.txt.gz",
+            "held",
+        ),
+        document(
+            "go",
+            "/go/example.com/mod/@v/list",
+            "go/example.com/mod/@v/list",
+            "held",
+        ),
+    ];
+
+    /// Every format above proxies `up`, with its copies always past their TTL.
+    fn configure(cfg: &mut Config, up: &str, serve_stale: bool) {
+        cfg.circuit_breaker.enabled = true;
+        cfg.circuit_breaker.reset_timeout = 3600;
+        let repo = || [("a".to_string(), RepoProxyEntry::Simple(up.to_string()))];
+        cfg.rpm.enabled = true;
+        cfg.rpm.metadata_ttl = 0;
+        cfg.rpm.proxies.extend(repo());
+        cfg.deb.enabled = true;
+        cfg.deb.metadata_ttl = 0;
+        cfg.deb.proxies.extend(repo());
+        macro_rules! proxied {
+            ($($section:ident),+) => {$(
+                cfg.$section.enabled = true;
+                cfg.$section.proxy = Some(up.to_string());
+                cfg.$section.metadata_ttl = 0;
+                cfg.$section.serve_stale = serve_stale;
+            )+};
+        }
+        proxied!(gems, pub_dart, conan, nuget, ansible, cpan);
+        cfg.go.enabled = true;
+        cfg.go.proxy = Some(up.to_string());
+        cfg.go.metadata_ttl = 0;
+    }
+
+    /// The status, the stale mark, whether `Retry-After` is there, and the body.
+    async fn get(ctx: &TestContext, path: &str) -> (StatusCode, bool, bool, String) {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        let stale = resp.headers().get("x-nora-stale").map(|v| v.as_bytes()) == Some(b"true");
+        let retry = resp.headers().contains_key(header::RETRY_AFTER);
+        let status = resp.status();
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+        (status, stale, retry, body)
+    }
+
+    /// Every document: with a copy, the copy marked stale, the upstream not asked; with no copy,
+    /// or with `serve_stale` off where the format has it, the 503 with `Retry-After` as before.
+    /// The upstream answers every request, so a request that reached it would be seen.
+    #[tokio::test]
+    async fn a_held_copy_is_served_and_a_missing_one_is_503() {
+        let up = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&up)
+            .await;
+        let context = |serve_stale| {
+            let uri = up.uri();
+            let ctx = create_test_context_with_config(move |cfg| configure(cfg, &uri, serve_stale));
+            for d in DOCUMENTS {
+                ctx.state.circuit_breaker.open_for_test(d.breaker);
+            }
+            ctx
+        };
+        let (on, off) = (context(true), context(false));
+        let mut wrong = Vec::new();
+        for d in DOCUMENTS {
+            let mut cases = vec![(&on, false, false), (&on, true, true)];
+            if !matches!(d.breaker, "rpm" | "deb" | "go") {
+                cases.push((&off, true, false));
+            }
+            for (ctx, held, served) in cases {
+                if held {
+                    let copy = d.copy.as_bytes();
+                    ctx.state.storage.put(d.key, copy).await.unwrap();
+                }
+                let (status, stale, retry, body) = get(ctx, d.path).await;
+                let right = if served {
+                    status == StatusCode::OK && stale && body.contains("held")
+                } else {
+                    status == StatusCode::SERVICE_UNAVAILABLE && !stale && retry
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{} held={held} served={served}: {status} stale={stale} \
+                         retry-after={retry} {body:?}",
+                        d.path
+                    ));
+                }
+            }
+        }
+        let asked = up.received_requests().await.unwrap().len();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(asked, 0, "an open breaker asks no upstream");
     }
 }

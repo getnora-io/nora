@@ -969,7 +969,11 @@ async fn registration_index(
             with_json_gzip(rewritten.into_bytes())
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.nuget.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if had_validators {
                 crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
@@ -1116,7 +1120,11 @@ async fn registration_page(
             with_json_gzip(rewritten.into_bytes())
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.nuget.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             tracing::debug!(error = ?e, "NuGet registration page error");
             let rewrite = Some((upstream.as_str(), base_url.as_str()));
@@ -1297,7 +1305,11 @@ async fn version_list(state: AppState, id: &str) -> Response {
             with_json(raw.to_vec())
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        Err(ProxyError::CircuitOpen(reg))
+            if !(cached_data.is_some() && state.config.nuget.serve_stale) =>
+        {
+            circuit_open_response(&reg)
+        }
         Err(e) => {
             if had_validators {
                 crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
