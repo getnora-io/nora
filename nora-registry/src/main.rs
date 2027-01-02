@@ -3819,7 +3819,7 @@ async fn run_server(
     // the enabled registries (matching the dashboard body). Set once, immutable.
     ui::components::set_enabled_registries(enabled_registries.clone());
 
-    // NuGet push stays on only over a store whose conditional create holds (#1210).
+    // NuGet push stays on only over a store whose conditional writes hold (#1210).
     registry::nuget::settle_push(&mut config, &storage).await;
     let nuget_push_slots = config.nuget.push_limits.slots;
 
