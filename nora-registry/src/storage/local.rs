@@ -11,7 +11,8 @@ use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::{
-    ConditionalCreate, Created, FileMeta, Result, ServerPresence, StorageBackend, StorageError,
+    ConditionalCreate, Created, FileMeta, PinRecord, Result, ServerPresence, StorageBackend,
+    StorageError,
 };
 use crate::hash_pin_store::HashPinStore;
 
@@ -1019,20 +1020,20 @@ impl LocalStorage {
     async fn open_version(
         &self,
         key: &str,
-    ) -> Result<(fs::File, std::fs::Metadata, Option<String>)> {
+    ) -> Result<(fs::File, std::fs::Metadata, Option<PinRecord>)> {
         let path = self.key_to_path(key);
         let held = || self.commit_locks.lock().get(key).cloned();
         if held().is_none() {
             let (file, meta) = open_object(&path).await?;
-            let pin = self.pins.get(key);
+            let record = self.pins.get_record(key);
             if held().is_none() {
-                return Ok((file, meta, pin));
+                return Ok((file, meta, record));
             }
         }
         let lock = self.commit_lock(key);
         let _commit = lock.lock().await;
         let (file, meta) = open_object(&path).await?;
-        Ok((file, meta, self.pins.get(key)))
+        Ok((file, meta, self.pins.get_record(key)))
     }
 
     /// Record `sha256` for `key`, on the blocking pool (the append is
@@ -1043,11 +1044,14 @@ impl LocalStorage {
     /// On an immutable registry the client's retry hits the 409 guard and never
     /// re-runs this, so the orphaned body stays unpinned until an operator
     /// `repin`s it — still strictly better than a silent success.
-    async fn record_pin(&self, key: &str, sha256: &str) -> Result<()> {
+    async fn record_pin(&self, key: &str, record: &PinRecord) -> Result<()> {
         let pins = Arc::clone(&self.pins);
         let key_owned = key.to_string();
-        let hash = sha256.to_ascii_lowercase();
-        tokio::task::spawn_blocking(move || pins.record_hash(&key_owned, &hash))
+        let record = PinRecord {
+            sha256: record.sha256.to_ascii_lowercase(),
+            annotations: record.annotations.clone(),
+        };
+        tokio::task::spawn_blocking(move || pins.record(&key_owned, record))
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
             .map_err(|e| {
@@ -1165,7 +1169,7 @@ impl LocalStorage {
             }
             Err(e) => return Err(write_failure(&self.base_path, path, e).await),
         }
-        self.record_pin(key, sha256).await?;
+        self.record_pin(key, &PinRecord::bare(sha256)).await?;
         self.sync_key(key).await?;
         Ok(Created::New)
     }
@@ -1246,6 +1250,11 @@ impl LocalStorage {
 #[async_trait]
 impl StorageBackend for LocalStorage {
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()> {
+        self.put_annotated(key, data, &PinRecord::bare(sha256))
+            .await
+    }
+
+    async fn put_annotated(&self, key: &str, data: &[u8], record: &PinRecord) -> Result<()> {
         let path = self.key_to_path(key);
 
         // Create parent directories
@@ -1282,7 +1291,7 @@ impl StorageBackend for LocalStorage {
         tmp.published();
         // Durability: make the rename's directory entry survive power-loss.
         sync_parent_dir(&path).await?;
-        self.record_pin(key, sha256).await
+        self.record_pin(key, record).await
     }
 
     fn conditional_create(&self) -> ConditionalCreate {
@@ -1363,7 +1372,7 @@ impl StorageBackend for LocalStorage {
         // `open_version` returns the pin with the file (#1153). A pin looked up after the read
         // can belong to the previous body, because a write renames the new body into place
         // before it records the new pin.
-        let (mut file, meta, pin) = self.open_version(key).await?;
+        let (mut file, meta, record) = self.open_version(key).await?;
 
         // Sized from the file at hand (a write replaces it by a rename, so its length holds):
         // read to its end, the buffer is the file once, not grown by doubling to twice its
@@ -1371,11 +1380,15 @@ impl StorageBackend for LocalStorage {
         let mut buffer = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
         file.read_to_end(&mut buffer).await?;
 
-        Ok((Bytes::from(buffer), pin))
+        Ok((Bytes::from(buffer), record.map(|record| record.sha256)))
     }
 
     async fn pin(&self, key: &str) -> Option<String> {
         self.pins.get(key)
+    }
+
+    async fn pin_record(&self, key: &str) -> Option<PinRecord> {
+        self.pins.get_record(key)
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -1551,6 +1564,16 @@ impl StorageBackend for LocalStorage {
     }
 
     async fn put_from_path(&self, key: &str, src: &Path, sha256: Option<&str>) -> Result<()> {
+        self.put_from_path_annotated(key, src, sha256.map(PinRecord::bare).as_ref())
+            .await
+    }
+
+    async fn put_from_path_annotated(
+        &self,
+        key: &str,
+        src: &Path,
+        record: Option<&PinRecord>,
+    ) -> Result<()> {
         let dest = self.key_to_path(key);
         if let Some(parent) = dest.parent() {
             if let Err(e) = fs::create_dir_all(parent).await {
@@ -1593,8 +1616,8 @@ impl StorageBackend for LocalStorage {
             }
             Err(e) => return Err(write_failure(&self.base_path, &dest, e).await),
         }
-        match sha256 {
-            Some(hash) => self.record_pin(key, hash).await,
+        match record {
+            Some(record) => self.record_pin(key, record).await,
             None => self.forget_pin(key).await,
         }
     }
@@ -1662,7 +1685,7 @@ impl StorageBackend for LocalStorage {
             .map(str::to_ascii_lowercase)
             .or_else(|| self.pins.get(src))
         {
-            Some(hash) => self.record_pin(dst, &hash).await,
+            Some(hash) => self.record_pin(dst, &PinRecord::bare(&hash)).await,
             None => self.forget_pin(dst).await,
         }
     }
@@ -1671,8 +1694,20 @@ impl StorageBackend for LocalStorage {
         &self,
         key: &str,
     ) -> Result<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)> {
-        let (file, meta, pin) = self.open_version(key).await?;
-        Ok((meta.len(), pin, Box::pin(file)))
+        let (size, record, reader) = self.get_reader_annotated(key).await?;
+        Ok((size, record.map(|record| record.sha256), reader))
+    }
+
+    async fn get_reader_annotated(
+        &self,
+        key: &str,
+    ) -> Result<(
+        u64,
+        Option<PinRecord>,
+        Pin<Box<dyn AsyncRead + Send + Unpin>>,
+    )> {
+        let (file, meta, record) = self.open_version(key).await?;
+        Ok((meta.len(), record, Box::pin(file)))
     }
 
     async fn get_range(
@@ -1682,7 +1717,8 @@ impl StorageBackend for LocalStorage {
         end: u64,
     ) -> Result<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let (mut file, meta, pin) = self.open_version(key).await?;
+        let (mut file, meta, record) = self.open_version(key).await?;
+        let pin = record.map(|record| record.sha256);
         let size = meta.len();
         if start > 0 {
             file.seek(std::io::SeekFrom::Start(start)).await?;
@@ -3754,7 +3790,10 @@ mod tests {
                 "{read}: the read waits for the write"
             );
             std::fs::write(dir.path().join("raw/k"), next).unwrap();
-            storage.record_pin("raw/k", &sha(next)).await.unwrap();
+            storage
+                .record_pin("raw/k", &PinRecord::bare(&sha(next)))
+                .await
+                .unwrap();
             drop(commit);
             let (bytes, pin) = reader.await.unwrap();
             assert_eq!(bytes, next, "{read}");

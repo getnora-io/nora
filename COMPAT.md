@@ -168,12 +168,13 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Upload (PUT) | Full | Any file type; body streams to disk (O(frame) memory), so upload size is bounded by `raw.max_file_size` alone — `server.body_limit_mb` does not apply |
 | Download (GET) | Full | Content-Type by extension |
 | Delete (DELETE) | Full | |
-| Exists check (HEAD) | Full | Returns size + Content-Type |
+| Exists check (HEAD) | Full | Returns size, Content-Type, ETag and annotations |
 | Max file size | Full | Configurable `raw.max_file_size` (default 100MB), enforced incrementally mid-stream |
 | Conditional overwrite (`If-Match`) | Full | ETag-based, returns 200 on success |
 | Create-only (`If-None-Match: *`) | Full | Returns 412 if resource exists |
+| Annotations (`X-Nora-Meta-<key>: <value>`) | Full | Request headers of the `PUT` that writes the file, sent back on `HEAD` and `GET` (full, ranged and `304`). Kept with the pin: object user metadata on S3/GCS, the pin record on local storage. Key: 1–64 characters from `a-z`, `0-9` and `-`, not `sha256`; value: 1–1024 printable ASCII characters; at most 32 per file and 1978 bytes of keys and values. A header outside these limits is a `400` and nothing is stored. A file under a `[raw.proxies]` prefix keeps the annotations its upstream sent with the download; when one is outside these limits, the file is stored without annotations and a warning names the upstream URL. A new `PUT` replaces bytes and annotations together; no request changes the annotations alone. The ETag is the SHA-256 of the bytes and does not cover them, so a `304` can carry other annotations than the client has. `nora backup`, `nora restore` and `nora migrate` carry them |
 | Directory listing | — | Not implemented |
-| Immutability | Full | Default; re-upload returns 409 unless conditional headers used |
+| Immutability | Full | Default; re-upload returns 409 unless conditional headers used, or bytes and annotations are the stored ones |
 | Pull-through proxy | Full | Per path prefix via `[raw.proxies]` / `NORA_RAW_PROXIES`; off by default |
 
 Pull-through: `[raw.proxies]` maps a path prefix to an upstream URL, in the form of

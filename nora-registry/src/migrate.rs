@@ -112,10 +112,10 @@ pub async fn migrate(
         }
 
         // Fetch from source
-        match from.get(key).await {
-            Ok(data) => {
+        match from.get_annotated(key).await {
+            Ok((data, annotations)) => {
                 // Write to destination
-                match to.put(key, &data).await {
+                match to.put_annotated(key, &data, &annotations).await {
                     Ok(()) => {
                         stats.migrated += 1;
                         stats.total_bytes += data.len() as u64;
@@ -236,6 +236,37 @@ mod tests {
             &dst.get(&first_seen_key(key)).await.unwrap()[..],
             br#"{"1.0.0":1700000000}"#
         );
+    }
+
+    #[tokio::test]
+    async fn a_migration_carries_the_annotations_between_each_pair_of_backends() {
+        use crate::annotations::Annotations;
+        use crate::test_helpers::storage_on_each_backend;
+        let dir = TempDir::new().unwrap();
+        let annotations = Annotations::from_stored([("commit", "abc"), ("build-id", "42")]);
+        for (from, source) in storage_on_each_backend(&dir.path().join("source")) {
+            source
+                .put_annotated("raw/a/1.bin", b"release", &annotations)
+                .await
+                .unwrap();
+            source.put("raw/a/plain.bin", b"plain").await.unwrap();
+
+            for (to, target) in storage_on_each_backend(&dir.path().join(from)) {
+                let stats = migrate(&source, &target, MigrateOptions::default())
+                    .await
+                    .unwrap();
+                assert_eq!((stats.migrated, stats.failed), (2, 0), "{from} to {to}");
+                for key in ["raw/a/1.bin", "raw/a/plain.bin"] {
+                    let record = target.pin_record(key).await;
+                    assert!(record.is_some(), "{from} to {to}: {key}");
+                    assert_eq!(
+                        record,
+                        source.pin_record(key).await,
+                        "{from} to {to}: {key}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

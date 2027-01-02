@@ -10,7 +10,8 @@
 //! bypassing NORA).
 //!
 //! Persistence: append-only NDJSON file (`.nora-pins.ndjson`) compacted on
-//! startup. Each line: `{"k":"storage/key","h":"sha256hex"}`. An empty `h`
+//! startup. Each line: `{"k":"storage/key","h":"sha256hex"}`, with
+//! `"a":{"key":"value"}` after `h` when the key has annotations. An empty `h`
 //! marks a deletion (tombstone).
 //!
 //! Durability: every pin write **propagates** its I/O result to the caller,
@@ -23,6 +24,8 @@
 //! `fsync` on `put_from_path`, so the pin is never made *more* durable than the
 //! bytes it pins.)
 
+use crate::annotations::Annotations;
+use crate::storage::PinRecord;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -34,10 +37,30 @@ use tracing::warn;
 struct PinEntry {
     k: String,
     h: String,
+    #[serde(default, skip_serializing_if = "Annotations::is_empty")]
+    a: Annotations,
+}
+
+impl PinEntry {
+    fn live(key: &str, record: &PinRecord) -> Self {
+        Self {
+            k: key.to_string(),
+            h: record.sha256.clone(),
+            a: record.annotations.clone(),
+        }
+    }
+
+    fn tombstone(key: &str) -> Self {
+        Self {
+            k: key.to_string(),
+            h: String::new(),
+            a: Annotations::default(),
+        }
+    }
 }
 
 pub struct HashPinStore {
-    pins: RwLock<HashMap<String, String>>,
+    pins: RwLock<HashMap<String, PinRecord>>,
     path: PathBuf,
 }
 
@@ -56,7 +79,11 @@ impl HashPinStore {
                         if entry.h.is_empty() {
                             pins.remove(&entry.k);
                         } else {
-                            pins.insert(entry.k, entry.h);
+                            let record = PinRecord {
+                                sha256: entry.h,
+                                annotations: entry.a,
+                            };
+                            pins.insert(entry.k, record);
                         }
                     }
                 }
@@ -96,32 +123,29 @@ impl HashPinStore {
         store
     }
 
-    /// Record a pre-computed SHA-256 hash for a storage key.
-    ///
-    /// `hash` must be a lowercase hex-encoded SHA-256 (64 chars).
-    ///
     /// Returns the I/O error if the pin append fails, so the caller can fail
     /// closed rather than serve an artifact it could not pin. The in-memory
     /// index is updated only *after* the append succeeds — memory must never
     /// claim a pin the disk does not hold, or a `get()` after a failed `put()`
     /// would verify against a RAM-only pin that vanishes on restart, and a
     /// retried `put()` would skip the (still-missing) append.
-    pub fn record_hash(&self, key: &str, hash: &str) -> io::Result<()> {
+    pub fn record(&self, key: &str, record: PinRecord) -> io::Result<()> {
+        let hash = &record.sha256;
         debug_assert!(
             hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()),
-            "record_hash: expected 64-char hex SHA-256, got: {hash}"
+            "record: expected 64-char hex SHA-256, got: {hash}"
         );
 
         // Atomic per key: hold the write lock across check → append → insert.
         // The disk append happens before the in-memory update (durability), and
-        // no concurrent record_hash() for the same key can interleave its append
+        // no concurrent record() for the same key can interleave its append
         // and insert with ours, so disk and memory cannot diverge. (An earlier
         // two-lock version — read-check, release, append, write-insert — had a
         // TOCTOU where two same-key writers' append and insert orders disagreed.)
         let mut pins = self.pins.write();
-        if pins.get(key).is_none_or(|existing| *existing != hash) {
-            Self::append_to_file(&self.path, key, hash)?;
-            pins.insert(key.to_string(), hash.to_string());
+        if pins.get(key) != Some(&record) {
+            Self::append_to_file(&self.path, &PinEntry::live(key, &record))?;
+            pins.insert(key.to_string(), record);
         }
         Ok(())
     }
@@ -134,10 +158,10 @@ impl HashPinStore {
     /// before verification, and a later `put()` of the key overwrites the pin —
     /// so callers may treat a remove failure as non-fatal.
     pub fn remove(&self, key: &str) -> io::Result<()> {
-        // Atomic tombstone: append + drop under one write lock (see record_hash()).
+        // Atomic tombstone: append + drop under one write lock (see record()).
         let mut pins = self.pins.write();
         if pins.contains_key(key) {
-            Self::append_to_file(&self.path, key, "")?;
+            Self::append_to_file(&self.path, &PinEntry::tombstone(key))?;
             pins.remove(key);
         }
         Ok(())
@@ -145,6 +169,10 @@ impl HashPinStore {
 
     /// Look up the stored SHA-256 hash for a key, if pinned.
     pub fn get(&self, key: &str) -> Option<String> {
+        self.pins.read().get(key).map(|r| r.sha256.clone())
+    }
+
+    pub fn get_record(&self, key: &str) -> Option<PinRecord> {
         self.pins.read().get(key).cloned()
     }
 
@@ -164,12 +192,9 @@ impl HashPinStore {
 
         let temp_path = self.path.with_extension("ndjson.tmp");
         let mut file = std::fs::File::create(&temp_path)?;
-        for (key, hash) in pins.iter() {
-            let entry = PinEntry {
-                k: key.clone(),
-                h: hash.clone(),
-            };
-            let line = serde_json::to_string(&entry).map_err(io::Error::other)?;
+        for (key, record) in pins.iter() {
+            let line =
+                serde_json::to_string(&PinEntry::live(key, record)).map_err(io::Error::other)?;
             writeln!(file, "{line}")?;
         }
         std::fs::rename(&temp_path, &self.path)?;
@@ -179,16 +204,12 @@ impl HashPinStore {
     /// Append a single entry to the NDJSON file (static, safe to call from any
     /// thread). Propagates any open/serialize/write error to the caller instead
     /// of swallowing it.
-    fn append_to_file(path: &std::path::Path, key: &str, hash: &str) -> io::Result<()> {
+    fn append_to_file(path: &std::path::Path, entry: &PinEntry) -> io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
-        let entry = PinEntry {
-            k: key.to_string(),
-            h: hash.to_string(),
-        };
-        let line = serde_json::to_string(&entry).map_err(io::Error::other)?;
+        let line = serde_json::to_string(entry).map_err(io::Error::other)?;
         writeln!(file, "{line}")?;
         Ok(())
     }
@@ -209,13 +230,17 @@ mod tests {
         hex::encode(Sha256::digest(data))
     }
 
+    fn pin(data: &[u8]) -> PinRecord {
+        PinRecord::bare(&sha(data))
+    }
+
     #[test]
     fn test_record_and_get() {
         let dir = TempDir::new().unwrap();
         let store = HashPinStore::new(pin_path(&dir));
         let key = "maven/com/example/1.0/app.jar";
 
-        store.record_hash(key, &sha(b"jar-content")).unwrap();
+        store.record(key, pin(b"jar-content")).unwrap();
         assert_eq!(
             store.get(key).as_deref(),
             Some(sha(b"jar-content").as_str())
@@ -229,9 +254,9 @@ mod tests {
         let store = HashPinStore::new(pin_path(&dir));
         let key = "npm/meta/express";
 
-        store.record_hash(key, &sha(b"v1")).unwrap();
+        store.record(key, pin(b"v1")).unwrap();
         // Metadata update — pin is updated
-        store.record_hash(key, &sha(b"v2")).unwrap();
+        store.record(key, pin(b"v2")).unwrap();
         assert_eq!(store.get(key).as_deref(), Some(sha(b"v2").as_str()));
     }
 
@@ -240,7 +265,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = HashPinStore::new(pin_path(&dir));
 
-        store.record_hash("key", &sha(b"data")).unwrap();
+        store.record("key", pin(b"data")).unwrap();
         store.remove("key").unwrap();
         assert_eq!(store.get("key"), None);
     }
@@ -252,8 +277,8 @@ mod tests {
 
         {
             let store = HashPinStore::new(&path);
-            store.record_hash("a", &sha(b"data-a")).unwrap();
-            store.record_hash("b", &sha(b"data-b")).unwrap();
+            store.record("a", pin(b"data-a")).unwrap();
+            store.record("b", pin(b"data-b")).unwrap();
             store.remove("b").unwrap();
         }
 
@@ -270,8 +295,8 @@ mod tests {
 
         {
             let store = HashPinStore::new(&path);
-            store.record_hash("keep", &sha(b"data")).unwrap();
-            store.record_hash("remove", &sha(b"data")).unwrap();
+            store.record("keep", pin(b"data")).unwrap();
+            store.record("remove", pin(b"data")).unwrap();
             store.remove("remove").unwrap();
         }
 
@@ -292,12 +317,12 @@ mod tests {
         let store = HashPinStore::new(&path);
 
         // Same hash twice — should not append duplicate
-        store.record_hash("key", &sha(b"data")).unwrap();
-        store.record_hash("key", &sha(b"data")).unwrap();
+        store.record("key", pin(b"data")).unwrap();
+        store.record("key", pin(b"data")).unwrap();
 
         let content = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 1, "duplicate record_hash should be idempotent");
+        assert_eq!(lines.len(), 1, "duplicate record should be idempotent");
     }
 
     #[test]
@@ -327,7 +352,7 @@ mod tests {
 
         let store = HashPinStore::new(&unwritable);
         assert!(
-            store.record_hash("k", &sha(b"data")).is_err(),
+            store.record("k", pin(b"data")).is_err(),
             "pin write to an unwritable path must return an error, not swallow it"
         );
         // The in-memory index must not claim a pin the disk never accepted.
@@ -338,7 +363,7 @@ mod tests {
         );
     }
 
-    /// Regression for the disk-first TOCTOU: concurrent record_hash() calls for
+    /// Regression for the disk-first TOCTOU: concurrent record() calls for
     /// the SAME key with DIFFERENT hashes must leave the in-memory pin equal to
     /// what a fresh reload from disk sees — disk and memory cannot diverge.
     /// Holding the write lock across check → append → insert makes each call
@@ -356,7 +381,7 @@ mod tests {
             .map(|i| {
                 let s = Arc::clone(&store);
                 std::thread::spawn(move || {
-                    let _ = s.record_hash(key, &sha(format!("data-{i}").as_bytes()));
+                    let _ = s.record(key, pin(format!("data-{i}").as_bytes()));
                 })
             })
             .collect();
@@ -374,5 +399,50 @@ mod tests {
             "in-memory pin must match the durably-recorded pin (no TOCTOU divergence)"
         );
         assert!(in_memory.is_some(), "some writer must have recorded a pin");
+    }
+
+    fn annotated(data: &[u8]) -> PinRecord {
+        PinRecord {
+            sha256: sha(data),
+            annotations: Annotations::from_stored([("commit", "abc")]),
+        }
+    }
+
+    #[test]
+    fn annotations_survive_a_reload_and_compaction() {
+        let dir = TempDir::new().unwrap();
+        let path = pin_path(&dir);
+        let store = HashPinStore::new(&path);
+        store.record("a", annotated(b"a")).unwrap();
+        let line = format!(
+            "{{\"k\":\"a\",\"h\":\"{}\",\"a\":{{\"commit\":\"abc\"}}}}\n",
+            sha(b"a")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), line);
+
+        let reloaded = HashPinStore::new(&path);
+        assert_eq!(reloaded.get_record("a"), Some(annotated(b"a")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), line);
+    }
+
+    #[test]
+    fn a_pin_without_annotations_keeps_its_line() {
+        let dir = TempDir::new().unwrap();
+        let path = pin_path(&dir);
+        let line = format!("{{\"k\":\"old\",\"h\":\"{}\"}}\n", sha(b"old"));
+        std::fs::write(&path, &line).unwrap();
+        let store = HashPinStore::new(&path);
+        assert_eq!(store.get_record("old"), Some(pin(b"old")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), line);
+    }
+
+    #[test]
+    fn a_record_replaces_the_annotations_of_the_same_bytes() {
+        let dir = TempDir::new().unwrap();
+        let store = HashPinStore::new(pin_path(&dir));
+        for record in [annotated(b"data"), pin(b"data"), annotated(b"data")] {
+            store.record("k", record.clone()).unwrap();
+            assert_eq!(store.get_record("k"), Some(record));
+        }
     }
 }

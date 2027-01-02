@@ -14,7 +14,8 @@ use object_store::{
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{FileMeta, ListedAsRead, Result, StorageBackend, StorageError};
+use super::{FileMeta, ListedAsRead, PinRecord, Result, StorageBackend, StorageError};
+use crate::annotations::Annotations;
 
 /// Downloads stream store -> server -> client under backpressure, so a slow
 /// download client paces the store read. object_store's request timeout covers
@@ -486,7 +487,7 @@ fn key_as_read(location: &str) -> Option<String> {
 /// User-defined object metadata carrying the SHA-256 integrity pin — written
 /// atomically with the object and returned with every GET/HEAD, so the pin
 /// travels with the bytes (`x-amz-meta-sha256` / `x-goog-meta-sha256`).
-const PIN_METADATA_KEY: &str = "sha256";
+pub(crate) const PIN_METADATA_KEY: &str = "sha256";
 
 fn pin_attribute() -> Attribute {
     Attribute::Metadata(PIN_METADATA_KEY.into())
@@ -505,6 +506,31 @@ fn read_pin(attributes: &Attributes) -> Option<String> {
     attributes
         .get(&pin_attribute())
         .map(|v| v.as_ref().to_string())
+}
+
+fn record_attributes(record: &PinRecord) -> Attributes {
+    let mut attributes = pin_attributes(&record.sha256);
+    for (key, value) in record.annotations.iter() {
+        attributes.insert(
+            Attribute::Metadata(key.to_string().into()),
+            AttributeValue::from(value.to_string()),
+        );
+    }
+    attributes
+}
+
+fn read_record(attributes: &Attributes) -> Option<PinRecord> {
+    let sha256 = read_pin(attributes)?;
+    let stored = attributes.iter().filter_map(|(attribute, value)| {
+        let Attribute::Metadata(key) = attribute else {
+            return None;
+        };
+        (key != PIN_METADATA_KEY).then_some((key.as_ref(), value.as_ref()))
+    });
+    Some(PinRecord {
+        sha256,
+        annotations: Annotations::from_stored(stored),
+    })
 }
 
 /// A listing of `prefix` that stopped before its last page: incomplete, as a local listing that
@@ -560,11 +586,16 @@ async fn write_parts(file: &mut tokio::fs::File, writer: &mut WriteMultipart) ->
 #[async_trait]
 impl StorageBackend for ObjectStorage {
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()> {
+        self.put_annotated(key, data, &PinRecord::bare(sha256))
+            .await
+    }
+
+    async fn put_annotated(&self, key: &str, data: &[u8], record: &PinRecord) -> Result<()> {
         let encoded = encode_object_key(key);
         let path = Path::from(encoded);
         let payload = PutPayload::from(data.to_vec());
         let opts = PutOptions {
-            attributes: pin_attributes(sha256),
+            attributes: record_attributes(record),
             ..Default::default()
         };
         self.store
@@ -623,6 +654,10 @@ impl StorageBackend for ObjectStorage {
     }
 
     async fn pin(&self, key: &str) -> Option<String> {
+        self.pin_record(key).await.map(|record| record.sha256)
+    }
+
+    async fn pin_record(&self, key: &str) -> Option<PinRecord> {
         let head = || GetOptions {
             head: true,
             ..Default::default()
@@ -637,7 +672,7 @@ impl StorageBackend for ObjectStorage {
             }
             Err(_) => return None,
         };
-        read_pin(&result.attributes)
+        read_record(&result.attributes)
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -895,6 +930,16 @@ impl StorageBackend for ObjectStorage {
         src: &std::path::Path,
         sha256: Option<&str>,
     ) -> Result<()> {
+        self.put_from_path_annotated(key, src, sha256.map(PinRecord::bare).as_ref())
+            .await
+    }
+
+    async fn put_from_path_annotated(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        record: Option<&PinRecord>,
+    ) -> Result<()> {
         let encoded = encode_object_key(key);
         let s3_path = Path::from(encoded);
 
@@ -912,7 +957,7 @@ impl StorageBackend for ObjectStorage {
         // The pin rides on the multipart init, so it lands with the object or
         // not at all — no window where the bytes exist unpinned.
         let opts = PutMultipartOptions {
-            attributes: sha256.map(pin_attributes).unwrap_or_default(),
+            attributes: record.map(record_attributes).unwrap_or_default(),
             ..Default::default()
         };
         let upload = self
@@ -944,6 +989,18 @@ impl StorageBackend for ObjectStorage {
         &self,
         key: &str,
     ) -> Result<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)> {
+        let (size, record, reader) = self.get_reader_annotated(key).await?;
+        Ok((size, record.map(|record| record.sha256), reader))
+    }
+
+    async fn get_reader_annotated(
+        &self,
+        key: &str,
+    ) -> Result<(
+        u64,
+        Option<PinRecord>,
+        Pin<Box<dyn AsyncRead + Send + Unpin>>,
+    )> {
         let encoded = encode_object_key(key);
         let path = Path::from(encoded);
         let result = match self.store.get(&path).await {
@@ -955,10 +1012,10 @@ impl StorageBackend for ObjectStorage {
             Err(e) => return Err(map_err(e)),
         };
         let size = result.meta.size;
-        let pin = read_pin(&result.attributes);
+        let record = read_record(&result.attributes);
         let stream = result.into_stream().map_err(std::io::Error::other);
         let reader = tokio_util::io::StreamReader::new(stream);
-        Ok((size as u64, pin, Box::pin(reader)))
+        Ok((size as u64, record, Box::pin(reader)))
     }
 
     async fn get_range(

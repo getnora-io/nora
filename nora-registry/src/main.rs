@@ -35,6 +35,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod activity_log;
 mod admin;
+mod annotations;
 mod audit;
 mod auth;
 mod backup;

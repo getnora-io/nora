@@ -9,11 +9,13 @@ mod object;
 pub(crate) use local::sync_faults;
 pub(crate) use local::NameTaken;
 pub use local::{create_store_dir, LocalStorage};
+pub(crate) use object::PIN_METADATA_KEY;
 pub use object::{root_certificates, ObjectStorage};
 
 /// A certificate the S3 or GCS client trusts besides the system trust store (`[tls] ca_cert`).
 pub type RootCertificate = object_store::Certificate;
 
+use crate::annotations::Annotations;
 use crate::metrics::{STORAGE_GET_BYTES, STORAGE_OPERATIONS, STORAGE_VERIFY_DURATION_SECONDS};
 use crate::validation::{listing_key, validate_storage_key, ValidationError};
 use async_trait::async_trait;
@@ -23,7 +25,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Reserved storage prefix for the repository signing key
 /// (`<storage.path>/.signing/nora.key`, see `main.rs` / [`crate::config::SigningConfig`]).
@@ -47,6 +49,28 @@ pub(crate) fn is_reserved_signing_key(key: &str) -> bool {
 /// instead of pinning a stale `true` (#872). Shared by every backend whose `health_check`
 /// serves a verdict the maintenance loop took.
 pub(crate) const HEALTH_MAX_STALE_SECS: i64 = 150;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinRecord {
+    pub sha256: String,
+    pub annotations: Annotations,
+}
+
+impl PinRecord {
+    pub(crate) fn bare(sha256: &str) -> Self {
+        Self {
+            sha256: sha256.to_string(),
+            annotations: Annotations::default(),
+        }
+    }
+
+    pub(crate) fn split(record: Option<Self>) -> (Option<String>, Annotations) {
+        match record {
+            Some(record) => (Some(record.sha256), record.annotations),
+            None => (None, Annotations::default()),
+        }
+    }
+}
 
 /// File metadata
 #[derive(Debug, Clone)]
@@ -164,6 +188,16 @@ fn registry_label(key: &str) -> &str {
     }
 }
 
+fn refuse_annotations(key: &str, record: &PinRecord) -> Result<()> {
+    if record.annotations.is_empty() {
+        return Ok(());
+    }
+    Err(StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("{key}: this store keeps no annotations"),
+    )))
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
@@ -244,6 +278,11 @@ pub trait StorageBackend: Send + Sync {
     /// Store `data` under `key`, pinned to `sha256`. Fails closed: a body whose
     /// pin cannot be recorded is reported as a failed write (#582/#604).
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()>;
+    /// The annotations land in the same store operation as the pin, or the write fails (#1397).
+    async fn put_annotated(&self, key: &str, data: &[u8], record: &PinRecord) -> Result<()> {
+        refuse_annotations(key, record)?;
+        self.put(key, data, &record.sha256).await
+    }
     /// Whether [`put_if_absent`](Self::put_if_absent) of this store is known to hold
     /// ([`ConditionalCreate`]). A backend that does not say is `Unknown`.
     fn conditional_create(&self) -> ConditionalCreate {
@@ -288,6 +327,9 @@ pub trait StorageBackend: Send + Sync {
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)>;
     /// The recorded pin for `key` without reading the bytes.
     async fn pin(&self, key: &str) -> Option<String>;
+    async fn pin_record(&self, key: &str) -> Option<PinRecord> {
+        self.pin(key).await.map(|sha256| PinRecord::bare(&sha256))
+    }
     async fn delete(&self, key: &str) -> Result<()>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
     async fn stat(&self, key: &str) -> Option<FileMeta>;
@@ -366,6 +408,18 @@ pub trait StorageBackend: Send + Sync {
     /// Object store: multipart upload from file.
     /// The caller is responsible for deleting `src` on error.
     async fn put_from_path(&self, key: &str, src: &Path, sha256: Option<&str>) -> Result<()>;
+    async fn put_from_path_annotated(
+        &self,
+        key: &str,
+        src: &Path,
+        record: Option<&PinRecord>,
+    ) -> Result<()> {
+        if let Some(record) = record {
+            refuse_annotations(key, record)?;
+        }
+        self.put_from_path(key, src, record.map(|r| r.sha256.as_str()))
+            .await
+    }
 
     /// Server-side copy of `src` to `dst` inside the backend — the bytes never
     /// transit this process. `sha256` is the digest of the copied bytes when the
@@ -390,6 +444,18 @@ pub trait StorageBackend: Send + Sync {
         &self,
         key: &str,
     ) -> Result<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)>;
+    async fn get_reader_annotated(
+        &self,
+        key: &str,
+    ) -> Result<(
+        u64,
+        Option<PinRecord>,
+        Pin<Box<dyn AsyncRead + Send + Unpin>>,
+    )> {
+        let (size, pin, reader) = self.get_reader(key).await?;
+        let record = pin.map(|sha256| PinRecord::bare(&sha256));
+        Ok((size, record, reader))
+    }
 
     /// Stream the inclusive byte range `[start, end]` of an object, returning the object's
     /// total size, its pin and a reader over exactly those bytes — size, pin and bytes of one
@@ -402,7 +468,6 @@ pub trait StorageBackend: Send + Sync {
         start: u64,
         end: u64,
     ) -> Result<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)> {
-        use tokio::io::AsyncReadExt;
         let (size, pin, mut reader) = self.get_reader(key).await?;
         let mut to_skip = start;
         let mut buf = [0u8; 64 * 1024];
@@ -500,25 +565,45 @@ impl Storage {
         Arc::strong_count(&self.inner)
     }
 
-    pub async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
-        validate_storage_key(key)?;
+    async fn hash_for_put(key: &str, data: &[u8]) -> Result<String> {
         // A buffered body can be large; hashing it inline would stall the tokio
         // worker for the hash duration, so the digest is computed on the
         // blocking pool. The backend records it together with the bytes, so a
         // completed `put()` is never readable-but-unpinned (#604).
         let buffered = data.to_vec();
-        let hash = match tokio::task::spawn_blocking(move || sha256_hex(&buffered)).await {
-            Ok(h) => h,
-            Err(e) => {
+        tokio::task::spawn_blocking(move || sha256_hex(&buffered))
+            .await
+            .map_err(|e| {
                 STORAGE_OPERATIONS
                     .with_label_values(&["put", "error"])
                     .inc();
                 tracing::error!(error = %e, key = %key, "hash task for put failed");
-                return Err(StorageError::Io(std::io::Error::other(format!(
-                    "hash task failed: {e}"
-                ))));
-            }
+                StorageError::Io(std::io::Error::other(format!("hash task failed: {e}")))
+            })
+    }
+
+    pub async fn put_annotated(
+        &self,
+        key: &str,
+        data: &[u8],
+        annotations: &Annotations,
+    ) -> Result<()> {
+        validate_storage_key(key)?;
+        let record = PinRecord {
+            sha256: Self::hash_for_put(key, data).await?,
+            annotations: annotations.clone(),
         };
+        let result = self.inner.put_annotated(key, data, &record).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["put", outcome])
+            .inc();
+        result
+    }
+
+    pub async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        validate_storage_key(key)?;
+        let hash = Self::hash_for_put(key, data).await?;
         match self.inner.put(key, data, &hash).await {
             Ok(()) => {
                 STORAGE_OPERATIONS.with_label_values(&["put", "ok"]).inc();
@@ -546,6 +631,14 @@ impl Storage {
                 return Err(e);
             }
         };
+        Self::check_pin(key, data, pin).await
+    }
+
+    async fn check_pin(
+        key: &str,
+        data: Bytes,
+        pin: Option<String>,
+    ) -> Result<(Bytes, Option<String>)> {
         STORAGE_OPERATIONS.with_label_values(&["get", "ok"]).inc();
         let label = registry_label(key);
         STORAGE_GET_BYTES
@@ -592,6 +685,25 @@ impl Storage {
                 Err(StorageError::IntegrityViolation)
             }
         }
+    }
+
+    async fn read_unchecked(&self, key: &str) -> Result<(Bytes, Option<PinRecord>)> {
+        let (size, record, mut reader) = self.inner.get_reader_annotated(key).await?;
+        let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        reader.read_to_end(&mut data).await?;
+        Ok((Bytes::from(data), record))
+    }
+
+    pub async fn get_annotated(&self, key: &str) -> Result<(Bytes, Annotations)> {
+        validate_storage_key(key)?;
+        let (data, record) = self.read_unchecked(key).await.inspect_err(|_| {
+            STORAGE_OPERATIONS
+                .with_label_values(&["get", "error"])
+                .inc();
+        })?;
+        let (pin, annotations) = PinRecord::split(record);
+        let (data, _) = Self::check_pin(key, data, pin).await?;
+        Ok((data, annotations))
     }
 
     pub async fn get(&self, key: &str) -> Result<Bytes> {
@@ -840,6 +952,18 @@ impl Storage {
         pin
     }
 
+    pub async fn pin_record(&self, key: &str) -> Option<PinRecord> {
+        if validate_storage_key(key).is_err() {
+            return None;
+        }
+        let record = self.inner.pin_record(key).await;
+        let outcome = if record.is_some() { "ok" } else { "miss" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["pin", outcome])
+            .inc();
+        record
+    }
+
     /// Operator recovery for an artifact whose hash pin no longer matches its
     /// stored bytes (#601). Reads the raw bytes *bypassing* verification — the
     /// whole point, since [`Storage::get`] fails closed on the very mismatch we
@@ -867,7 +991,8 @@ impl Storage {
         let expected = expected.to_ascii_lowercase();
         // Raw read — deliberately bypasses `Storage::get()`'s verification,
         // which would fail closed on the mismatch we are recovering from.
-        let (data, old) = self.inner.get(key).await?;
+        let (data, record) = self.read_unchecked(key).await?;
+        let (old, annotations) = PinRecord::split(record);
         let disk = sha256_hex(&data);
         if disk != expected {
             // The stored bytes are not the ones the operator vouched for —
@@ -880,7 +1005,11 @@ impl Storage {
         if !apply {
             return Ok(RepinOutcome::WouldUpdate { old, new: expected });
         }
-        self.inner.put(key, &data, &expected).await?;
+        let record = PinRecord {
+            sha256: expected.clone(),
+            annotations,
+        };
+        self.inner.put_annotated(key, &data, &record).await?;
         Ok(RepinOutcome::Updated { old, new: expected })
     }
 
@@ -921,6 +1050,24 @@ impl Storage {
                 Err(e)
             }
         }
+    }
+
+    pub async fn put_from_path_annotated(
+        &self,
+        key: &str,
+        src: &Path,
+        record: &PinRecord,
+    ) -> Result<()> {
+        validate_storage_key(key)?;
+        let result = self
+            .inner
+            .put_from_path_annotated(key, src, Some(record))
+            .await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["put", outcome])
+            .inc();
+        result
     }
 
     /// Whether the store's conditional create is known to hold ([`ConditionalCreate`]).
@@ -1018,6 +1165,23 @@ impl Storage {
                 Err(e)
             }
         }
+    }
+
+    pub async fn get_reader_annotated(
+        &self,
+        key: &str,
+    ) -> Result<(
+        u64,
+        Option<PinRecord>,
+        Pin<Box<dyn AsyncRead + Send + Unpin>>,
+    )> {
+        validate_storage_key(key)?;
+        let result = self.inner.get_reader_annotated(key).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        STORAGE_OPERATIONS
+            .with_label_values(&["get_reader", outcome])
+            .inc();
+        result
     }
 
     /// Stream the inclusive byte range `[start, end]` of an object (see the trait method).
@@ -2028,21 +2192,154 @@ mod tests {
         }
     }
 
+    fn annotated(data: &[u8]) -> PinRecord {
+        PinRecord {
+            sha256: sha_hex(data),
+            annotations: Annotations::from_stored([("commit", "abc"), ("build-id", "42")]),
+        }
+    }
+
+    #[tokio::test]
+    async fn annotations_are_read_back_with_the_bytes_and_leave_with_them() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        for (backend, storage) in
+            crate::test_helpers::storage_on_each_backend(&dir.path().join("store"))
+        {
+            let key = "raw/a/1.bin";
+            let record = annotated(b"v1");
+            std::fs::write(&src, b"v1").unwrap();
+            storage
+                .put_from_path_annotated(key, &src, &record)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                storage.pin_record(key).await,
+                Some(record.clone()),
+                "{backend}"
+            );
+            let (size, opened, _) = storage.get_reader_annotated(key).await.unwrap();
+            assert_eq!((size, opened), (2, Some(record.clone())), "{backend}");
+            assert_eq!(
+                storage.get_annotated(key).await.unwrap(),
+                (Bytes::from_static(b"v1"), record.annotations.clone()),
+                "{backend}"
+            );
+            assert_eq!(storage.pin(key).await, Some(sha_hex(b"v1")), "{backend}");
+
+            storage.put(key, b"v1").await.unwrap();
+            assert_eq!(
+                storage.pin_record(key).await,
+                Some(PinRecord::bare(&sha_hex(b"v1"))),
+                "{backend}: the write without annotations kept the old ones"
+            );
+            storage
+                .put_annotated(key, b"v2", &record.annotations)
+                .await
+                .unwrap();
+            assert_eq!(
+                storage.pin_record(key).await,
+                Some(annotated(b"v2")),
+                "{backend}"
+            );
+            storage.delete(key).await.unwrap();
+            assert_eq!(storage.pin_record(key).await, None, "{backend}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_annotated_read_refuses_bytes_that_miss_their_pin() {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::new_local(dir.path().to_str().unwrap());
+        let annotations = annotated(b"genuine").annotations;
+        storage
+            .put_annotated("raw/a", b"genuine", &annotations)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("raw/a"), b"TAMPERED").unwrap();
+        assert!(matches!(
+            storage.get_annotated("raw/a").await,
+            Err(StorageError::IntegrityViolation)
+        ));
+    }
+
+    #[tokio::test]
+    async fn repin_keeps_the_annotations() {
+        let dir = TempDir::new().unwrap();
+        let local = Arc::new(LocalStorage::new(dir.path().to_str().unwrap()));
+        let object = Arc::new(ObjectStorage::in_memory());
+        let backends: [(&str, Arc<dyn StorageBackend>); 2] = [("local", local), ("object", object)];
+        for (name, backend) in backends {
+            backend
+                .put_annotated("raw/r", b"bytes", &annotated(b"stale"))
+                .await
+                .unwrap();
+            let storage = Storage::from_backend(backend);
+            storage
+                .repin("raw/r", &sha_hex(b"bytes"), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                storage.pin_record("raw/r").await,
+                Some(annotated(b"bytes")),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn object_metadata_that_is_no_annotation_is_skipped() {
+        use object_store::{Attribute, AttributeValue, PutOptions};
+        let (backend, storage) = object_storage();
+        let sha = sha_hex(b"x");
+        let attributes = [
+            ("sha256", sha.as_str()),
+            ("commit", "abc"),
+            ("Odd Key", "x"),
+        ]
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                Attribute::Metadata(key.to_string().into()),
+                AttributeValue::from(value.to_string()),
+            )
+        })
+        .collect();
+        let opts = PutOptions {
+            attributes,
+            ..Default::default()
+        };
+        backend
+            .store()
+            .put_opts(&"raw/odd".into(), b"x".to_vec().into(), opts)
+            .await
+            .unwrap();
+        let (data, annotations) = storage.get_annotated("raw/odd").await.unwrap();
+        assert_eq!(&data[..], b"x");
+        assert_eq!(annotations.iter().collect::<Vec<_>>(), [("commit", "abc")]);
+    }
+
     /// Every method of `impl Storage` that takes a key or a listing prefix.
     const KEY_METHODS: &[&str] = &[
         "copy",
         "delete",
         "get",
+        "get_annotated",
         "get_range",
         "get_reader",
+        "get_reader_annotated",
         "get_verified",
         "list",
         "list_internal",
         "list_with_meta",
         "list_with_meta_as_read",
         "pin",
+        "pin_record",
         "put",
+        "put_annotated",
         "put_from_path",
+        "put_from_path_annotated",
         "put_from_path_if_absent",
         "put_if_absent",
         "repin",
@@ -2077,6 +2374,23 @@ mod tests {
                 let copy_from = refused(&s.copy(key, "raw/c", None).await);
                 let checks = [
                     ("put", refused(&s.put(key, b"x").await)),
+                    (
+                        "put_annotated",
+                        refused(&s.put_annotated(key, b"x", &Annotations::default()).await),
+                    ),
+                    (
+                        "put_from_path_annotated",
+                        refused(
+                            &s.put_from_path_annotated(key, &src_file, &annotated(b"other"))
+                                .await,
+                        ),
+                    ),
+                    ("get_annotated", refused(&s.get_annotated(key).await)),
+                    (
+                        "get_reader_annotated",
+                        refused(&s.get_reader_annotated(key).await),
+                    ),
+                    ("pin_record", s.pin_record(key).await.is_none()),
                     ("put_if_absent", refused(&s.put_if_absent(key, b"x").await)),
                     ("sync_key", refused(&s.sync_key(key).await)),
                     ("get", refused(&s.get(key).await)),

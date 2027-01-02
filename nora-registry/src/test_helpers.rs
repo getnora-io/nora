@@ -101,6 +101,21 @@ pub fn create_test_context_in_memory(customize: impl FnOnce(&mut Config)) -> Tes
     create_test_context_with_storage_and_config(storage, customize)
 }
 
+pub(crate) fn storage_on_each_backend(
+    local_root: &std::path::Path,
+) -> [(&'static str, Storage); 3] {
+    use crate::storage::ObjectStorage;
+    let in_memory = |name| {
+        let store = Box::new(object_store::memory::InMemory::new());
+        Storage::from_backend(Arc::new(ObjectStorage::over_named(store, name)))
+    };
+    [
+        ("local", Storage::new_local(local_root.to_str().unwrap())),
+        ("s3", in_memory("s3")),
+        ("gcs", in_memory("gcs")),
+    ]
+}
+
 /// A Docker upstream at `url` with nothing else set: no credentials, prefix, namespace or
 /// bound namespaces.
 pub fn docker_upstream(url: impl Into<String>) -> DockerUpstream {

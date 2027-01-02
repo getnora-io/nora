@@ -105,9 +105,10 @@ so the gate fails closed.
 The pin itself belongs to the backend, which keeps it with the bytes: an NDJSON
 sidecar (`.nora-pins.ndjson`) on the local filesystem, and the user-defined
 `sha256` object metadata on S3/GCS, written atomically with the object and read
-back on GET/HEAD. The wrapper only validates keys and runs the gate; an object
-stored without a digest (or written before pins existed) simply has none and
-stays open-world.
+back on GET/HEAD. The annotations of a raw file are kept with its pin, in the
+same record or metadata. The wrapper only validates keys and runs the gate; an
+object stored without a digest (or written before pins existed) simply has none
+and stays open-world.
 
 The curation layer is a second trust boundary for proxy traffic. When mode is
 `enforce`, a package must pass all filters (blocklist, allowlist, namespace,
