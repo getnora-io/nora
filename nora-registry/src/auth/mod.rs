@@ -3861,6 +3861,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
             tasks: ctx.state.tasks.clone(),
             maintenance: ctx.state.maintenance.clone(),
             cache_writes: ctx.state.cache_writes.clone(),
+            pins: Default::default(),
             nuget_push_slots: ctx.state.nuget_push_slots.clone(),
         };
 

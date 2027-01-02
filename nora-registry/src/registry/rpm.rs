@@ -21,7 +21,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::registry::RepoProxyEntry;
 use crate::config::UpstreamAuth;
-use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
+use crate::registry::repo_pin::{self, IndexFiles, Kept, RepoPath, Sha256Hex, UnclearIndex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::validation::validate_storage_key;
 use crate::AppState;
@@ -59,7 +59,7 @@ pub fn routes() -> Router<AppState> {
 /// (uploads to it are rejected), so it can never collide with package files.
 const META_DIR: &str = ".nora-meta";
 const REPODATA: &str = "repodata";
-const REPOMD: &str = "repodata/repomd.xml";
+pub(crate) const REPOMD: &str = "repodata/repomd.xml";
 const REPOMD_SIGNATURE: &str = "repodata/repomd.xml.asc";
 
 enum ProxiedFile {
@@ -106,18 +106,6 @@ impl<'a> ProxiedRequest<'a> {
             RepoPath::Pinned(_, REPOMD_SIGNATURE) => Self::PinnedSignature,
             RepoPath::Pinned(_, rest) => Self::Live(rest),
         })
-    }
-}
-
-struct Repomd<'a>(&'a str);
-
-impl KeptIndex for Repomd<'_> {
-    fn key(&self, digest: &Sha256Hex) -> String {
-        format!("rpm/{}/{META_DIR}/repomd/{digest}.xml", self.0)
-    }
-
-    fn location(&self, digest: &Sha256Hex) -> String {
-        format!("/rpm/{}/@sha256:{digest}/{REPOMD}", self.0)
     }
 }
 
@@ -890,16 +878,17 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let asked = std::time::Instant::now();
     match ProxiedFile::of(path) {
         ProxiedFile::Package => file.package(state.config.rpm.max_file_size).await,
         ProxiedFile::Repomd => match file.served_metadata(state.config.rpm.metadata_ttl).await {
             Ok(served) => {
                 repo_pin::keep(
-                    &state.storage,
-                    "rpm",
-                    &Repomd(repo),
+                    state,
+                    |digest| Kept::rpm(repo, digest),
                     served,
                     content_type(path),
+                    asked,
                 )
                 .await
             }
@@ -939,7 +928,7 @@ fn proxy_file<'a>(
 
 /// Why a kept `repomd.xml` cannot be served as a pin.
 #[derive(Debug, thiserror::Error)]
-enum UnservablePin {
+pub(crate) enum UnservablePin {
     #[error("the index is not well-formed XML: {0}")]
     Xml(#[from] quick_xml::Error),
     #[error("an element has a malformed attribute: {0}")]
@@ -1065,13 +1054,42 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<Named>, UnservablePin> {
     Ok(files)
 }
 
+/// The files a `repomd.xml` of `repo` names, as storage keys, for the removal of those no index
+/// names any more: what cannot be told for certain is an error.
+pub(crate) fn index_files(repo: &str, index: &[u8]) -> Result<IndexFiles, UnclearIndex> {
+    use UnclearIndex::Shape;
+    let mut files = IndexFiles::default();
+    let mut sha256_of = std::collections::BTreeMap::new();
+    for Named { href, sha256 } in pinned_repodata(index)? {
+        // Another spelling of a name would be held under a key no request reads.
+        if href.contains('%') || href.split('/').any(|s| matches!(s, "" | "." | "..")) {
+            return Err(Shape(format!(
+                "the name {href} can be written in another way"
+            )));
+        }
+        let key = package_key(repo, &href);
+        if let ProxiedFile::HashedRepodata(named) = ProxiedFile::of(&href) {
+            let listed = sha256.unwrap_or(named);
+            if sha256_of
+                .insert(href.clone(), listed.clone())
+                .is_some_and(|other| other != listed)
+            {
+                return Err(Shape(format!("{href} is listed with two different sha256")));
+            }
+            files.removable.insert(key.clone());
+        }
+        files.held.insert(key);
+    }
+    Ok(files)
+}
+
 async fn pinned_index(
     state: &AppState,
     repo: &str,
     entry: &RepoProxyEntry,
     digest: &Sha256Hex,
 ) -> Response {
-    let body = match repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await {
+    let body = match repo_pin::read_kept(state, &Kept::rpm(repo, digest)).await {
         Ok(Some(body)) => body,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(response) => return response,
@@ -1216,14 +1234,8 @@ async fn check_exists(
         match ProxiedRequest::parse(&path) {
             Some(ProxiedRequest::Live(path)) => path,
             Some(ProxiedRequest::PinnedIndex(digest)) => {
-                return repo_pin::head_kept(
-                    &state.storage,
-                    "rpm",
-                    &Repomd(&repo),
-                    &digest,
-                    content_type(REPOMD),
-                )
-                .await;
+                let kept = Kept::rpm(&repo, &digest);
+                return repo_pin::head_kept(&state, &kept, content_type(REPOMD)).await;
             }
             Some(ProxiedRequest::PinnedSignature) => return StatusCode::NOT_FOUND.into_response(),
             None => return StatusCode::BAD_REQUEST.into_response(),

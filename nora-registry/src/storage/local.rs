@@ -811,6 +811,23 @@ fn sync_up_to_root(
     Ok(())
 }
 
+/// Make the absence of `file` durable: fsync the directory it would be in, or the nearest one
+/// above that is there, up to `root`.
+fn sync_nearest_dir(
+    root: &Path,
+    file: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut dir = file.parent();
+    while let Some(at) = dir {
+        match sync(as_dir(at)) {
+            Err(e) if is_missing(&e) && at != root => dir = at.parent(),
+            other => return other,
+        }
+    }
+    Ok(())
+}
+
 /// Local filesystem storage backend (zero-config default). Hash pins live in an
 /// NDJSON sidecar next to the artifacts.
 pub struct LocalStorage {
@@ -1413,6 +1430,18 @@ impl StorageBackend for LocalStorage {
         }
 
         Ok(())
+    }
+
+    async fn delete_durable(&self, key: &str) -> Result<()> {
+        match self.delete(key).await {
+            Ok(()) | Err(StorageError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let (root, path) = (self.base_path.clone(), self.key_to_path(key));
+        tokio::task::spawn_blocking(move || sync_nearest_dir(&root, &path, &mut |p| sync_path(p)))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+            .map_err(StorageError::Io)
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {

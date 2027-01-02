@@ -432,7 +432,8 @@ sha256 is read from the store with no upstream request. A client that pins a rep
 
 - `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. Each
   file this index names is stored; a missing one was fetched from the upstream and stored first.
-- `404`: NORA never served a `repomd.xml` with this sha256.
+- `404`: NORA never served a `repomd.xml` with this sha256, or has removed it since (see
+  [Removal of pinned repo states](#removal-of-pinned-repo-states)).
 - `502`: a file the index names could not be fetched or stored (an upstream `404` too). The
   files stored before the failure stay, so the next request goes on from there. Also `502`,
   with nothing fetched: the index is not one well-formed XML document with a `repomd` root, an
@@ -449,7 +450,8 @@ Every other path under the pin is the answer of the same path without it.
 - A pin holds what NORA has stored. The files a pinned index names are fetched on the first
   request for it, so ask for the pinned index soon after NORA served it: a file the upstream
   has since removed and NORA never stored is `502`.
-- Nothing is pruned: kept `repomd.xml` copies and old repodata files stay in storage (#1412).
+- States nobody asks for are removed when garbage collection is on, see
+  [Removal of pinned repo states](#removal-of-pinned-repo-states).
 
 Publish: `curl -u user:pass -T pkg.rpm http://nora:4000/rpm/myrepo/pkg.rpm`
 
@@ -522,14 +524,16 @@ name are `502` and not stored. A client that pins a repo state:
 
 - `200`: the kept bytes, unchanged, with `Cache-Control: max-age=31536000, immutable`. No
   upstream request.
-- `404`: NORA never served an `InRelease` with this sha256 at this path.
+- `404`: NORA never served an `InRelease` with this sha256 at this path, or has removed it since
+  (see [Removal of pinned repo states](#removal-of-pinned-repo-states)).
 - `500`: the kept copy does not match its sha256.
 
 An index file that the kept `InRelease` lists in its `SHA256` section is served with the
 listed sha256, never other bytes: from the stored `by-hash/SHA256/{sha256}` copy, else from the
 stored current copy when it still matches, else from the upstream (at `by-hash/SHA256/{sha256}`
 when the `InRelease` says `Acquire-By-Hash: yes`, else at its fixed name). Bytes that do not
-match are `502` and not stored. Every other path under the pin is the answer of the same path
+match are `502` and not stored. With no kept `InRelease` of this sha256 in any directory above
+it, an index file is `404`. Every other path under the pin is the answer of the same path
 without it. `HEAD` of the pinned `InRelease` and of a listed file answers from the store and
 fetches nothing. Limits:
 
@@ -544,8 +548,8 @@ fetches nothing. Limits:
 - A package that was never pulled before the upstream removed it is `404`.
 - A pin holds what NORA has stored. A listed index file is fetched the first time it is asked
   for, so a client that pins a state reads it soon after NORA served the `InRelease`.
-- Nothing is pruned (#1412): kept `InRelease` copies and by-hash files stay in storage, and proxy-cache
-  eviction leaves by-hash files.
+- States nobody asks for are removed when garbage collection is on; proxy-cache eviction leaves
+  by-hash files.
 
 Publish (flat): `curl -u user:pass -T pkg.deb http://nora:4000/deb/myrepo/pkg.deb`
 
@@ -566,6 +570,49 @@ echo "deb [signed-by=/etc/apt/keyrings/nora.asc] http://nora:4000/deb/myrepo jam
 
 With signing disabled (`signing.enabled = false`), use `[trusted=yes]`
 instead of `[signed-by=...]`.
+
+### Removal of pinned repo states
+
+With `[gc] enabled = true` the server removes the pinned states of proxied rpm and deb repos
+that nobody uses (#1412):
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `[gc] pinned_unused_days` (`NORA_GC_PINNED_UNUSED_DAYS`) | `30` | A state nobody asked for in this many days is unused |
+| `[gc] pinned_keep_last` (`NORA_GC_PINNED_KEEP_LAST`) | `10` | The last used states that stay at any age: per rpm repo, and per `InRelease` path of a deb repo |
+
+`0` in either keeps every state. What counts as a use: NORA serves the index as the current one
+or under its pin (`GET` or `HEAD`), or, for deb, a file the kept `InRelease` lists under the pin.
+A use is written down at most once a day, so a state goes a day later than the setting says at
+the earliest.
+
+1. An unused state is retired. For at least a day any use brings it back whole.
+2. After that its pin is `404`.
+3. A later pass removes the index files only that state names: an rpm file in `repodata/` whose
+   name starts with its sha256, a deb file under `by-hash/SHA256/`. A file that the current
+   index or another kept state of the repo names stays. Packages are not touched.
+
+One pass takes a state one step further, so with the default `[gc] interval` of a day the files go
+about two days after the state was retired. A repo with an index that cannot be read loses no
+file: the pass reports it as skipped and goes on with the other repos. `nora gc` only shows what
+the server would do next, also with `--apply`. Limits:
+
+- Uses are counted from the first pass of a version that has this setting, so nothing goes in the
+  first month after the upgrade. The count starts again when no pass has run for longer than
+  two intervals and a day: garbage collection was off, or an earlier version ran.
+- With several instances over one storage, let one remove states and set
+  `pinned_unused_days = 0` on the others: the lock that orders a removal with a request is held
+  within one process.
+- A kept index is answered as `immutable` for a year. A caching proxy in front of NORA may go on
+  answering it after NORA has removed the state, and NORA does not see the requests it answers.
+- A use that the storage refused to write down is tried again every minute, and no state of that
+  repo goes meanwhile; it is lost if the server stops before the storage accepts it.
+- The same `InRelease`, byte for byte, in two directories of a deb repo, one above the other, both
+  listing one file, is two states; a request for that file counts as a use of the nearer one.
+- Index files that no kept state names are not removed.
+- 1.4.16 does not know retired states: after a rollback they are `404`. Live states are served.
+- On object storage with versioning a use adds a version of the index once a day, and a removal
+  frees space only when the lifecycle rule of the bucket removes old versions.
 
 ## CPAN
 
